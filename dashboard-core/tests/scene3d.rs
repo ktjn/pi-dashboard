@@ -1,16 +1,26 @@
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use dashboard_core::daylight::daylight_window;
+use dashboard_core::render::{departures_card_3d_pose, standings_card_3d_pose};
 use dashboard_core::scene3d::{
-    FLIP_DURATION_SECONDS, PANEL_FLIP_DURATION_SECONDS, PanelFlipTransition, SolarPhase,
-    SplitFlapBoard, SplitFlapSlot, WeatherGlyphKind, build_lit_box_mesh, build_lit_cylinder_mesh,
-    build_lit_icosphere_mesh, build_lit_prism_segment_mesh, build_lit_transformed_box_mesh,
-    classify_weather_glyph, compute_diorama_light_dir, compute_flap_pose, compute_solar_scene,
-    digit_half_segment_boxes, digit_segments, diorama_camera, diorama_cloud_centers,
-    diorama_cloud_count, diorama_hill_base_vertices, diorama_moon_position, diorama_night_progress,
-    diorama_night_sky_visibility, diorama_rain_streak_count, is_solar_arc_segment_lit,
+    Card3DPose, DioramaOrbitController, FLIP_DURATION_SECONDS, MAX_PANEL_TEXTURE_DIM,
+    PANEL_FLIP_DURATION_SECONDS, PanelFlipTransition, PanelSurfaceKey, SolarPhase, SplitFlapBoard,
+    SplitFlapSlot, WeatherGlyphKind, build_card_frame_mesh, build_diorama_cloud_shadow_mesh,
+    build_lit_box_mesh, build_lit_cylinder_mesh, build_lit_icosphere_mesh,
+    build_lit_prism_segment_mesh, build_lit_transformed_box_mesh, build_textured_card_face_mesh,
+    card_3d_camera, card_3d_camera_for_viewport, classify_weather_glyph, compute_diorama_light_dir,
+    compute_flap_pose, compute_solar_scene, digit_half_segment_boxes, digit_segments,
+    diorama_camera, diorama_camera_with_orbit, diorama_cloud_centers, diorama_cloud_count,
+    diorama_hill_base_vertices, diorama_moon_position, diorama_night_progress,
+    diorama_night_sky_visibility, diorama_rain_streak_count, diorama_spire_base,
+    is_card_face_visible, is_solar_arc_segment_lit, padded_card_viewport, panel_texture_dimensions,
     shade_triangle_color, solar_horizontal_scale, split_flap_camera, split_flap_layout,
     viewport_rect_to_gl, weather_glyph_camera,
+};
+use dashboard_core::shaders3d::{
+    GLASS_CARD_FRAGMENT, GLASS_CARD_VERTEX, MAT_EMISSIVE, MAT_MATTE, MAT_METAL, MAT_WATER,
+    PBR_SURFACE_FRAGMENT, PBR_SURFACE_VERTEX, SKY_BACKDROP_FRAGMENT, SKY_BACKDROP_VERTEX,
+    ShaderBank, wrap_shader_time,
 };
 use jiff::Timestamp;
 use jiff::civil::date;
@@ -1243,12 +1253,448 @@ fn diorama_moon_glides_along_elevated_arc_through_dusk_night_and_dawn_inside_ndc
 }
 
 #[test]
-fn panel_flip_transition_starts_settled_folds_at_midpoint_and_clamps_invalid_dt() {
+fn shader_sources_conform_to_strict_glsl_es_100_and_macroquad_bindings() {
+    let float_suffix_re =
+        regex::Regex::new(r"(?:\d+\.\d*|\.\d+)[fF]\b").expect("valid float suffix regex");
+    let smoothstep_literals_re = regex::Regex::new(
+        r"smoothstep\s*\(\s*(-?(?:\d+\.\d*|\.\d+|\d+))\s*,\s*(-?(?:\d+\.\d*|\.\d+|\d+))\s*,",
+    )
+    .expect("valid smoothstep regex");
+
+    let all_shaders = [
+        ("PBR_SURFACE_VERTEX", PBR_SURFACE_VERTEX),
+        ("PBR_SURFACE_FRAGMENT", PBR_SURFACE_FRAGMENT),
+        ("SKY_BACKDROP_VERTEX", SKY_BACKDROP_VERTEX),
+        ("SKY_BACKDROP_FRAGMENT", SKY_BACKDROP_FRAGMENT),
+        ("GLASS_CARD_VERTEX", GLASS_CARD_VERTEX),
+        ("GLASS_CARD_FRAGMENT", GLASS_CARD_FRAGMENT),
+    ];
+
+    for (name, src) in all_shaders {
+        assert!(
+            src.starts_with("#version 100"),
+            "{name} must start with #version 100"
+        );
+        assert!(
+            src.contains("precision "),
+            "{name} must declare float precision"
+        );
+        assert!(
+            !float_suffix_re.is_match(src),
+            "{name} must not contain invalid GLSL ES 1.00 f-suffixed float literals"
+        );
+        assert!(
+            !src.contains("//") && !src.contains("/*"),
+            "{name} must not contain code comments"
+        );
+        for cap in smoothstep_literals_re.captures_iter(src) {
+            let edge0: f64 = cap[1].parse().expect("valid edge0 float");
+            let edge1: f64 = cap[2].parse().expect("valid edge1 float");
+            assert!(
+                edge0 < edge1,
+                "{name} contains invalid GLSL ES 1.00 smoothstep({edge0}, {edge1}, ...) where edge0 >= edge1"
+            );
+        }
+    }
+
+    for (name, src) in [
+        ("PBR_SURFACE_FRAGMENT", PBR_SURFACE_FRAGMENT),
+        ("SKY_BACKDROP_FRAGMENT", SKY_BACKDROP_FRAGMENT),
+        ("GLASS_CARD_FRAGMENT", GLASS_CARD_FRAGMENT),
+    ] {
+        assert!(
+            src.contains("#ifdef GL_FRAGMENT_PRECISION_HIGH"),
+            "{name} must guard highp precision with GL_FRAGMENT_PRECISION_HIGH"
+        );
+        assert!(
+            src.contains("precision highp float;") && src.contains("precision mediump float;"),
+            "{name} must provide highp and mediump fallback precision"
+        );
+    }
+
+    assert!(
+        PBR_SURFACE_FRAGMENT.contains("smoothstep(0.0, 0.08, ndotl)")
+            || PBR_SURFACE_FRAGMENT.contains("step(0.0, ndotl)"),
+        "PBR_SURFACE_FRAGMENT must gate metallic specular on ndotl"
+    );
+    assert!(
+        GLASS_CARD_FRAGMENT.contains("smoothstep(0.0, 0.08, ndotl)"),
+        "GLASS_CARD_FRAGMENT must gate glass specular on ndotl"
+    );
+
+    for (name, src) in [
+        ("PBR_SURFACE_VERTEX", PBR_SURFACE_VERTEX),
+        ("SKY_BACKDROP_VERTEX", SKY_BACKDROP_VERTEX),
+        ("GLASS_CARD_VERTEX", GLASS_CARD_VERTEX),
+    ] {
+        assert!(
+            src.contains("color0 / 255.0"),
+            "{name} must normalize color0 / 255.0"
+        );
+        for token in [
+            "attribute vec3 position;",
+            "attribute vec2 texcoord;",
+            "attribute vec4 color0;",
+            "uniform mat4 Model;",
+            "uniform mat4 Projection;",
+        ] {
+            assert!(src.contains(token), "{name} missing expected token {token}");
+        }
+    }
+
+    assert!(PBR_SURFACE_VERTEX.contains("attribute vec4 normal;"));
+    assert!(GLASS_CARD_VERTEX.contains("attribute vec4 normal;"));
+    for token in ["v_world_pos", "v_normal", "v_mat", "v_color"] {
+        assert!(
+            PBR_SURFACE_VERTEX.contains(token),
+            "PBR_SURFACE_VERTEX missing {token}"
+        );
+        assert!(
+            PBR_SURFACE_FRAGMENT.contains(token),
+            "PBR_SURFACE_FRAGMENT missing {token}"
+        );
+    }
+    for token in ["v_world_pos", "v_normal", "v_uv", "v_color"] {
+        assert!(
+            GLASS_CARD_VERTEX.contains(token),
+            "GLASS_CARD_VERTEX missing {token}"
+        );
+        assert!(
+            GLASS_CARD_FRAGMENT.contains(token),
+            "GLASS_CARD_FRAGMENT missing {token}"
+        );
+    }
+    assert!(
+        GLASS_CARD_FRAGMENT.contains("uniform sampler2D Texture;"),
+        "GLASS_CARD_FRAGMENT missing uniform sampler2D Texture;"
+    );
+    for uniform in [
+        "uniform vec3 u_light_dir;",
+        "uniform vec3 u_camera_pos;",
+        "uniform vec3 u_specular_color;",
+        "uniform vec3 u_rim_color;",
+        "uniform float u_opacity;",
+    ] {
+        assert!(
+            GLASS_CARD_FRAGMENT.contains(uniform),
+            "GLASS_CARD_FRAGMENT missing {uniform}"
+        );
+    }
+    assert!(
+        !GLASS_CARD_FRAGMENT.contains("discard;"),
+        "GLASS_CARD_FRAGMENT must not discard opaque FBO fragments"
+    );
+    assert!(
+        GLASS_CARD_FRAGMENT.contains("clamp(u_opacity * v_color.a, 0.0, 1.0)"),
+        "GLASS_CARD_FRAGMENT must derive output alpha from u_opacity * v_color.a"
+    );
+
+    for uniform in [
+        "uniform vec3 u_light_dir;",
+        "uniform vec3 u_camera_pos;",
+        "uniform vec3 u_light_color;",
+        "uniform vec3 u_sky_color;",
+        "uniform vec3 u_fog_color;",
+        "uniform float u_time;",
+    ] {
+        assert!(
+            PBR_SURFACE_FRAGMENT.contains(uniform),
+            "PBR_SURFACE_FRAGMENT missing {uniform}"
+        );
+    }
+
+    for uniform in [
+        "uniform vec2 u_resolution;",
+        "uniform float u_time;",
+        "uniform vec2 u_sun_uv;",
+        "uniform vec3 u_zenith_color;",
+        "uniform vec3 u_horizon_color;",
+        "uniform vec3 u_sun_color;",
+        "uniform float u_night_visibility;",
+        "uniform float u_precip;",
+    ] {
+        assert!(
+            SKY_BACKDROP_FRAGMENT.contains(uniform),
+            "SKY_BACKDROP_FRAGMENT missing {uniform}"
+        );
+    }
+}
+
+#[test]
+fn shader_bank_empty_and_material_tag_constants_are_consistent() {
+    let bank = ShaderBank::empty();
+    assert!(bank.pbr_material().is_none());
+    assert!(bank.sky_material().is_none());
+    assert!(bank.glass_card_material().is_none());
+
+    assert_approx(MAT_MATTE, 0.0, 1e-6);
+    assert_approx(MAT_METAL, 0.5, 1e-6);
+    assert_approx(MAT_EMISSIVE, 1.0, 1e-6);
+    assert_approx(MAT_WATER, 2.0, 1e-6);
+}
+
+#[test]
+fn wrap_shader_time_bounds_large_uptime_and_handles_non_finite() {
+    assert_approx(wrap_shader_time(0.0), 0.0, 1e-6);
+    assert_approx(wrap_shader_time(123.5), 123.5, 1e-6);
+    assert_approx(wrap_shader_time(4096.0), 0.0, 1e-6);
+    assert_approx(wrap_shader_time(4096.25), 0.25, 1e-4);
+
+    let thirty_days_s = 2_592_000.0_f32;
+    let wrapped = wrap_shader_time(thirty_days_s);
+    assert!((0.0..4096.0).contains(&wrapped));
+    assert_approx(wrapped, thirty_days_s.rem_euclid(4096.0), 1e-3);
+
+    let negative_wrapped = wrap_shader_time(-10.5);
+    assert!((0.0..4096.0).contains(&negative_wrapped));
+    assert_approx(negative_wrapped, 4085.5, 1e-4);
+
+    assert_approx(wrap_shader_time(f32::NAN), 0.0, 1e-6);
+    assert_approx(wrap_shader_time(f32::INFINITY), 0.0, 1e-6);
+    assert_approx(wrap_shader_time(f32::NEG_INFINITY), 0.0, 1e-6);
+}
+
+#[test]
+fn diorama_cloud_shadow_mesh_uses_flat_unlit_dark_color_within_shadow_radius() {
+    let center = vec3(1.25, 1.5, -0.8);
+    let mesh = build_diorama_cloud_shadow_mesh(center);
+    assert!(!mesh.vertices.is_empty());
+    assert_eq!(mesh.indices.len() % 3, 0);
+
+    let expected_color: [u8; 4] = Color::new(0.03, 0.05, 0.10, 0.38).into();
+    for v in &mesh.vertices {
+        assert_eq!(v.color, expected_color);
+        let dx = v.position.x - center.x;
+        let dz = v.position.z - center.z;
+        let radial = (dx * dx + dz * dz).sqrt();
+        assert!(radial <= 0.52 + 1e-4);
+        assert!((v.position.y - 0.010).abs() <= 0.005);
+    }
+}
+
+#[test]
+fn mesh_builders_populate_unit_normals_and_smooth_radial_sphere_and_cylinder_normals() {
+    let light_dir = vec3(0.3, 0.85, 0.45).normalize();
+    let view_dir = vec3(0.0, 0.3, 1.0).normalize();
+    let base = Color::new(0.4, 0.5, 0.6, 1.0);
+
+    let box_mesh = build_lit_box_mesh(
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.5, 0.5, 0.5),
+        base,
+        light_dir,
+        view_dir,
+    );
+    for v in &box_mesh.vertices {
+        let n = vec3(v.normal.x, v.normal.y, v.normal.z);
+        assert_approx(n.length(), 1.0, 1e-4);
+        assert_approx(v.normal.w, MAT_MATTE, 1e-6);
+    }
+
+    let rotated = build_lit_transformed_box_mesh(
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.5, 0.5, 0.5),
+        FRAC_PI_2,
+        vec3(0.0, 0.2, 0.0),
+        base,
+        light_dir,
+        view_dir,
+    );
+    let front_normal = vec3(
+        rotated.vertices[0].normal.x,
+        rotated.vertices[0].normal.y,
+        rotated.vertices[0].normal.z,
+    );
+    assert_approx(front_normal.x, 0.0, 1e-4);
+    assert_approx(front_normal.y, -1.0, 1e-4);
+    assert_approx(front_normal.z, 0.0, 1e-4);
+
+    let center = vec3(1.0, 2.0, -0.5);
+    let radius = 0.4;
+    let matte_sphere = build_lit_icosphere_mesh(center, radius, 1, base, light_dir, view_dir, 0.0);
+    for v in &matte_sphere.vertices {
+        let expected = (v.position - center).normalize();
+        let actual = vec3(v.normal.x, v.normal.y, v.normal.z);
+        assert!(
+            expected.dot(actual) > 0.999,
+            "expected smooth radial sphere normal {:?}, got {:?}",
+            expected,
+            actual
+        );
+        assert_approx(v.normal.w, MAT_MATTE, 1e-6);
+    }
+
+    let glowing_sphere =
+        build_lit_icosphere_mesh(center, radius, 1, base, light_dir, view_dir, 0.5);
+    for v in &glowing_sphere.vertices {
+        assert_approx(v.normal.w, MAT_EMISSIVE, 1e-6);
+    }
+
+    let cyl = build_lit_cylinder_mesh(
+        vec3(0.0, 0.0, 0.0),
+        1.2,
+        0.5,
+        16,
+        base,
+        base,
+        light_dir,
+        view_dir,
+    );
+    let mut saw_top = false;
+    let mut saw_bottom = false;
+    let mut saw_smooth_side = false;
+    for v in &cyl.vertices {
+        let n = vec3(v.normal.x, v.normal.y, v.normal.z);
+        assert_approx(n.length(), 1.0, 1e-4);
+        if n.y > 0.99 {
+            saw_top = true;
+        } else if n.y < -0.99 {
+            saw_bottom = true;
+        } else {
+            let radial = vec3(v.position.x, 0.0, v.position.z).normalize();
+            assert!(
+                radial.dot(n) > 0.999,
+                "expected smooth radial cylinder side normal {:?}, got {:?}",
+                radial,
+                n
+            );
+            saw_smooth_side = true;
+        }
+    }
+    assert!(saw_top && saw_bottom && saw_smooth_side);
+
+    let prism = build_lit_prism_segment_mesh(
+        vec3(-1.0, 0.0, 0.0),
+        vec3(1.0, 0.5, 0.2),
+        0.1,
+        base,
+        light_dir,
+        view_dir,
+    );
+    for v in &prism.vertices {
+        let n = vec3(v.normal.x, v.normal.y, v.normal.z);
+        assert_approx(n.length(), 1.0, 1e-4);
+    }
+}
+
+#[test]
+fn diorama_orbit_controller_handles_drag_clamping_release_and_spring_relaxation() {
+    let mut ctrl = DioramaOrbitController::new();
+    assert_approx(ctrl.azimuth_offset(), 0.0, 1e-6);
+    assert_approx(ctrl.pitch_offset(), 0.0, 1e-6);
+
+    ctrl.apply_pointer(100.0, 100.0, true, false);
+    ctrl.apply_pointer(240.0, 140.0, true, false);
+    ctrl.update(0.1);
+    assert_approx(ctrl.azimuth_offset(), 0.0, 1e-6);
+    assert_approx(ctrl.pitch_offset(), 0.0, 1e-6);
+
+    ctrl.apply_pointer(100.0, 100.0, true, true);
+    ctrl.apply_pointer(180.0, 140.0, true, true);
+    ctrl.update(0.05);
+    assert!(ctrl.azimuth_offset() > 0.0);
+    assert!(ctrl.pitch_offset() > 0.0);
+
+    ctrl.apply_pointer(2000.0, 2000.0, true, true);
+    for _ in 0..40 {
+        ctrl.update(0.05);
+    }
+    assert!(ctrl.azimuth_offset() <= 1.1 + 1e-4);
+    assert!(ctrl.azimuth_offset() > 1.0);
+    assert!(ctrl.pitch_offset() <= 0.35 + 1e-4);
+    assert!(ctrl.pitch_offset() > 0.30);
+
+    ctrl.apply_pointer(-2000.0, -2000.0, true, true);
+    for _ in 0..40 {
+        ctrl.update(0.05);
+    }
+    assert!(ctrl.azimuth_offset() >= -1.1 - 1e-4);
+    assert!(ctrl.azimuth_offset() < -1.0);
+    assert!(ctrl.pitch_offset() >= -0.25 - 1e-4);
+    assert!(ctrl.pitch_offset() < -0.20);
+
+    ctrl.apply_pointer(f32::NAN, f32::INFINITY, true, true);
+    ctrl.update(-1.0);
+    ctrl.update(f32::NAN);
+    assert!(ctrl.azimuth_offset().is_finite());
+    assert!(ctrl.pitch_offset().is_finite());
+
+    ctrl.apply_pointer(0.0, 0.0, false, false);
+    let released_az = ctrl.azimuth_offset().abs();
+    let released_pitch = ctrl.pitch_offset().abs();
+    for _ in 0..10 {
+        ctrl.update(0.05);
+    }
+    assert!(ctrl.azimuth_offset().abs() < released_az);
+    assert!(ctrl.pitch_offset().abs() < released_pitch);
+
+    for _ in 0..160 {
+        ctrl.update(0.05);
+    }
+    assert_approx(ctrl.azimuth_offset(), 0.0, 1e-3);
+    assert_approx(ctrl.pitch_offset(), 0.0, 1e-3);
+}
+
+#[test]
+fn diorama_camera_with_orbit_preserves_zero_offset_and_shifts_view_when_orbited() {
+    let base = diorama_camera(1160.0, 174.0, 2.5);
+    let zero_orbit = diorama_camera_with_orbit(1160.0, 174.0, 2.5, (0.0, 0.0));
+    assert_approx(base.position.x, zero_orbit.position.x, 1e-4);
+    assert_approx(base.position.y, zero_orbit.position.y, 1e-4);
+    assert_approx(base.position.z, zero_orbit.position.z, 1e-4);
+
+    let orbited = diorama_camera_with_orbit(1160.0, 174.0, 2.5, (0.45, 0.20));
+    assert!((orbited.position.x - base.position.x).abs() > 1.0);
+    assert!(orbited.position.y > base.position.y + 0.5);
+    assert_eq!(orbited.target, base.target);
+    assert_eq!(orbited.aspect, base.aspect);
+}
+
+#[test]
+fn diorama_spire_sits_on_main_island_ridge_inside_ndc_and_clear_of_noon_sun() {
+    let noon_sun = vec3(0.0, 1.7, 0.2);
+    for (width, height) in [(1160.0_f32, 174.0_f32), (1880.0_f32, 174.0_f32)] {
+        let x_scale = solar_horizontal_scale(width, height);
+        let pedestal_rx = 3.8 * x_scale;
+        let pedestal_rz = 2.15_f32;
+        let spire_base = diorama_spire_base(x_scale);
+        let norm = (spire_base.x / pedestal_rx).powi(2) + (spire_base.z / pedestal_rz).powi(2);
+        assert!(
+            norm < 0.85,
+            "spire base must sit comfortably inside pedestal"
+        );
+
+        let spire_beacon = spire_base + vec3(0.0, 0.56, 0.0);
+        assert!(
+            (spire_beacon - noon_sun).length() > 0.75,
+            "spire beacon must stay clear of noon sun"
+        );
+
+        let cam = diorama_camera(width, height, 0.0);
+        let vp = camera_view_proj(&cam);
+        for pt in [spire_base, spire_beacon] {
+            let ndc = vp.project_point3(pt);
+            assert!(
+                ndc.x.abs() <= 0.92 && ndc.y.abs() <= 0.92,
+                "{width}x{height} spire point {:?} clipped: ndc=({:.3}, {:.3})",
+                pt,
+                ndc.x,
+                ndc.y
+            );
+        }
+    }
+}
+
+#[test]
+fn panel_flip_transition_tracks_previous_and_active_keys_and_eased_flip_angle() {
+    assert_approx(PANEL_FLIP_DURATION_SECONDS, 0.58, 1e-6);
+
     let mut flip = PanelFlipTransition::new("departures");
+    assert_eq!(flip.previous_key(), "departures");
+    assert_eq!(flip.active_key(), "departures");
     assert_approx(flip.progress(), 1.0, 1e-6);
     assert!(!flip.is_animating());
-    assert_approx(flip.horizontal_scale(), 1.0, 1e-6);
-    assert_approx(flip.shade_factor(), 1.0, 1e-6);
+    assert_approx(flip.flip_angle_rad(), PI, 1e-5);
 
     flip.update("departures", 0.1);
     assert!(!flip.is_animating());
@@ -1256,9 +1702,10 @@ fn panel_flip_transition_starts_settled_folds_at_midpoint_and_clamps_invalid_dt(
 
     flip.update("weather", 0.016);
     assert!(flip.is_animating());
+    assert_eq!(flip.previous_key(), "departures");
+    assert_eq!(flip.active_key(), "weather");
     assert_approx(flip.progress(), 0.0, 1e-6);
-    assert_approx(flip.horizontal_scale(), 1.0, 1e-6);
-    assert_approx(flip.shade_factor(), 1.0, 1e-6);
+    assert_approx(flip.flip_angle_rad(), 0.0, 1e-6);
 
     flip.update("weather", -0.5);
     assert_approx(flip.progress(), 0.0, 1e-6);
@@ -1267,15 +1714,603 @@ fn panel_flip_transition_starts_settled_folds_at_midpoint_and_clamps_invalid_dt(
     flip.update("weather", f32::INFINITY);
     assert_approx(flip.progress(), 0.0, 1e-6);
 
-    flip.update("weather", PANEL_FLIP_DURATION_SECONDS * 0.5);
+    flip.update("weather", PANEL_FLIP_DURATION_SECONDS * 0.25);
+    assert!(flip.is_animating());
+    assert_approx(flip.progress(), 0.25, 1e-4);
+    assert_approx(flip.flip_angle_rad(), 0.0625 * PI, 1e-4);
+
+    flip.update("weather", PANEL_FLIP_DURATION_SECONDS * 0.25);
     assert!(flip.is_animating());
     assert_approx(flip.progress(), 0.5, 1e-4);
-    assert_approx(flip.horizontal_scale(), 0.08, 1e-4);
-    assert_approx(flip.shade_factor(), 0.65 + 0.35 * 0.08, 1e-4);
+    assert_approx(flip.flip_angle_rad(), FRAC_PI_2, 1e-4);
 
     flip.update("weather", PANEL_FLIP_DURATION_SECONDS * 0.5);
     assert!(!flip.is_animating());
     assert_approx(flip.progress(), 1.0, 1e-6);
-    assert_approx(flip.horizontal_scale(), 1.0, 1e-6);
-    assert_approx(flip.shade_factor(), 1.0, 1e-6);
+    assert_eq!(flip.previous_key(), "departures");
+    assert_eq!(flip.active_key(), "weather");
+    assert_approx(flip.flip_angle_rad(), PI, 1e-5);
+
+    flip.update("standings", 0.016);
+    assert_eq!(flip.previous_key(), "weather");
+    assert_eq!(flip.active_key(), "standings");
+    assert_approx(flip.flip_angle_rad(), 0.0, 1e-6);
+}
+
+#[test]
+fn panel_texture_dimensions_scales_clamps_and_rejects_invalid_inputs() {
+    assert_eq!(MAX_PANEL_TEXTURE_DIM, 2048);
+    assert_eq!(
+        panel_texture_dimensions(600.0, 260.0, 1.0),
+        Some((600, 260))
+    );
+    assert_eq!(
+        panel_texture_dimensions(600.0, 260.0, 2.0),
+        Some((1200, 520))
+    );
+    assert_eq!(
+        panel_texture_dimensions(1500.0, 400.0, 2.0),
+        Some((MAX_PANEL_TEXTURE_DIM, 800))
+    );
+    assert_eq!(panel_texture_dimensions(0.1, 0.1, 1.0), Some((1, 1)));
+
+    assert_eq!(panel_texture_dimensions(0.0, 260.0, 1.0), None);
+    assert_eq!(panel_texture_dimensions(-10.0, 260.0, 1.0), None);
+    assert_eq!(panel_texture_dimensions(600.0, 0.0, 1.0), None);
+    assert_eq!(panel_texture_dimensions(600.0, -5.0, 1.0), None);
+    assert_eq!(panel_texture_dimensions(600.0, 260.0, 0.0), None);
+    assert_eq!(panel_texture_dimensions(600.0, 260.0, -1.0), None);
+    assert_eq!(panel_texture_dimensions(f32::NAN, 260.0, 1.0), None);
+    assert_eq!(panel_texture_dimensions(600.0, f32::INFINITY, 1.0), None);
+    assert_eq!(panel_texture_dimensions(600.0, 260.0, f32::NAN), None);
+}
+
+#[test]
+fn card_3d_camera_fits_wide_and_tall_cards_across_full_180_degree_flip_without_clipping() {
+    let sizes = [
+        (1176.0_f32, 260.0_f32),
+        (776.0_f32, 260.0_f32),
+        (1176.0_f32, 380.0_f32),
+        (776.0_f32, 380.0_f32),
+    ];
+    let yaws = [0.0_f32, FRAC_PI_4, FRAC_PI_2, 3.0 * FRAC_PI_4, PI];
+    let light_dir = vec3(0.3, 0.7, 0.65).normalize();
+
+    for (w, h) in sizes {
+        let (cam, half_w, half_h) = card_3d_camera(w, h);
+        let vp = camera_view_proj(&cam);
+        let view_dir = (cam.position - cam.target).normalize();
+
+        let rest_pose = Card3DPose {
+            pitch_rad: 0.0,
+            yaw_rad: 0.0,
+            depth_thickness: 0.06,
+            lift_z: 0.0,
+        };
+        let rest_front =
+            build_textured_card_face_mesh(half_w, half_h, 0.03, rest_pose, false, None);
+        let mut max_rest_x = 0.0_f32;
+        let mut max_rest_y = 0.0_f32;
+        for v in &rest_front.vertices {
+            let ndc = vp.project_point3(v.position);
+            max_rest_x = max_rest_x.max(ndc.x.abs());
+            max_rest_y = max_rest_y.max(ndc.y.abs());
+        }
+        let pad_x = (w * 0.04).clamp(8.0, 24.0).round();
+        let pad_y = (h * 0.12).clamp(16.0, 36.0).round();
+        let expected_ndc_x = w / (w + pad_x * 2.0);
+        let expected_ndc_y = h / (h + pad_y * 2.0);
+        assert_approx(max_rest_x, expected_ndc_x, 1e-3);
+        assert_approx(max_rest_y, expected_ndc_y, 1e-3);
+
+        for yaw in yaws {
+            let pose = Card3DPose {
+                pitch_rad: 0.0,
+                yaw_rad: yaw,
+                depth_thickness: 0.06,
+                lift_z: 0.04,
+            };
+            let front = build_textured_card_face_mesh(half_w, half_h, 0.03, pose, false, None);
+            let back = build_textured_card_face_mesh(half_w, half_h, 0.03, pose, true, None);
+            let frame =
+                build_card_frame_mesh(half_w, half_h, 0.03, pose, light_dir, view_dir, true);
+
+            for (part, mesh) in [("front", &front), ("back", &back), ("frame", &frame)] {
+                for v in &mesh.vertices {
+                    let cam_depth = cam.position.z - v.position.z;
+                    assert!(
+                        cam_depth > cam.z_near && cam_depth < cam.z_far,
+                        "{w}x{h} yaw={yaw:.3} {part} vertex {:?} clipped depth plane (cam_depth={cam_depth:.3}, z_near={:.3}, z_far={:.3})",
+                        v.position,
+                        cam.z_near,
+                        cam.z_far
+                    );
+                    let ndc = vp.project_point3(v.position);
+                    assert!(
+                        ndc.x.abs() <= 0.98 && ndc.y.abs() <= 0.98,
+                        "{w}x{h} yaw={yaw:.3} {part} vertex {:?} clipped viewport: ndc=({:.3}, {:.3})",
+                        v.position,
+                        ndc.x,
+                        ndc.y
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn build_textured_card_face_mesh_has_outward_ccw_winding_and_unmirrored_front_and_back_uvs() {
+    let half_w = 2.5_f32;
+    let half_h = 1.0_f32;
+    let half_z = 0.04_f32;
+
+    let pose_zero = Card3DPose {
+        pitch_rad: 0.0,
+        yaw_rad: 0.0,
+        depth_thickness: half_z * 2.0,
+        lift_z: 0.0,
+    };
+    let front = build_textured_card_face_mesh(half_w, half_h, half_z, pose_zero, false, None);
+    assert_eq!(front.vertices.len(), 4);
+    assert_eq!(front.indices.len(), 6);
+    for &[i0, i1, i2] in front.indices.as_chunks::<3>().0 {
+        let p0 = front.vertices[i0 as usize].position;
+        let p1 = front.vertices[i1 as usize].position;
+        let p2 = front.vertices[i2 as usize].position;
+        let geo_n = (p1 - p0).cross(p2 - p0).normalize();
+        assert!(
+            geo_n.z > 0.999,
+            "front face must be CCW facing +Z, got {:?}",
+            geo_n
+        );
+    }
+    for v in &front.vertices {
+        assert_approx(v.normal.z, 1.0, 1e-4);
+        assert_approx(v.position.z, half_z, 1e-4);
+        if v.position.x < 0.0 && v.position.y > 0.0 {
+            assert_approx(v.uv.x, 0.0, 1e-5);
+            assert_approx(v.uv.y, 1.0, 1e-5);
+        } else if v.position.x > 0.0 && v.position.y > 0.0 {
+            assert_approx(v.uv.x, 1.0, 1e-5);
+            assert_approx(v.uv.y, 1.0, 1e-5);
+        } else if v.position.x > 0.0 && v.position.y < 0.0 {
+            assert_approx(v.uv.x, 1.0, 1e-5);
+            assert_approx(v.uv.y, 0.0, 1e-5);
+        } else {
+            assert_approx(v.uv.x, 0.0, 1e-5);
+            assert_approx(v.uv.y, 0.0, 1e-5);
+        }
+    }
+
+    let back_at_zero = build_textured_card_face_mesh(half_w, half_h, half_z, pose_zero, true, None);
+    assert_eq!(back_at_zero.vertices.len(), 4);
+    assert_eq!(back_at_zero.indices.len(), 6);
+    for &[i0, i1, i2] in back_at_zero.indices.as_chunks::<3>().0 {
+        let p0 = back_at_zero.vertices[i0 as usize].position;
+        let p1 = back_at_zero.vertices[i1 as usize].position;
+        let p2 = back_at_zero.vertices[i2 as usize].position;
+        let geo_n = (p1 - p0).cross(p2 - p0).normalize();
+        assert!(
+            geo_n.z < -0.999,
+            "back face at yaw=0 must face -Z, got {:?}",
+            geo_n
+        );
+    }
+
+    let pose_flipped = Card3DPose {
+        pitch_rad: 0.0,
+        yaw_rad: PI,
+        depth_thickness: half_z * 2.0,
+        lift_z: 0.0,
+    };
+    let back_flipped =
+        build_textured_card_face_mesh(half_w, half_h, half_z, pose_flipped, true, None);
+    for &[i0, i1, i2] in back_flipped.indices.as_chunks::<3>().0 {
+        let p0 = back_flipped.vertices[i0 as usize].position;
+        let p1 = back_flipped.vertices[i1 as usize].position;
+        let p2 = back_flipped.vertices[i2 as usize].position;
+        let geo_n = (p1 - p0).cross(p2 - p0).normalize();
+        assert!(
+            geo_n.z > 0.999,
+            "back face at yaw=PI must be CCW facing +Z, got {:?}",
+            geo_n
+        );
+    }
+    for v in &back_flipped.vertices {
+        assert_approx(v.normal.z, 1.0, 1e-4);
+        assert!(v.position.z > 0.0);
+        if v.position.x < 0.0 && v.position.y > 0.0 {
+            assert_approx(v.uv.x, 0.0, 1e-5);
+            assert_approx(v.uv.y, 1.0, 1e-5);
+        } else if v.position.x > 0.0 && v.position.y > 0.0 {
+            assert_approx(v.uv.x, 1.0, 1e-5);
+            assert_approx(v.uv.y, 1.0, 1e-5);
+        } else if v.position.x > 0.0 && v.position.y < 0.0 {
+            assert_approx(v.uv.x, 1.0, 1e-5);
+            assert_approx(v.uv.y, 0.0, 1e-5);
+        } else {
+            assert_approx(v.uv.x, 0.0, 1e-5);
+            assert_approx(v.uv.y, 0.0, 1e-5);
+        }
+    }
+
+    let invalid = build_textured_card_face_mesh(0.0, half_h, half_z, pose_zero, false, None);
+    assert!(invalid.vertices.is_empty());
+}
+
+#[test]
+fn build_card_frame_mesh_builds_four_metallic_outward_side_walls_that_rotate_with_pose() {
+    let light_dir = vec3(0.35, 0.80, 0.48).normalize();
+    let view_dir = vec3(0.0, 0.1, 1.0).normalize();
+    let pose_zero = Card3DPose {
+        pitch_rad: 0.0,
+        yaw_rad: 0.0,
+        depth_thickness: 0.08,
+        lift_z: 0.0,
+    };
+
+    let cpu_frame = build_card_frame_mesh(2.0, 1.0, 0.04, pose_zero, light_dir, view_dir, false);
+    assert_eq!(cpu_frame.vertices.len(), 16);
+    assert_eq!(cpu_frame.indices.len(), 24);
+
+    let mut saw_pos_y = false;
+    let mut saw_neg_y = false;
+    let mut saw_pos_x = false;
+    let mut saw_neg_x = false;
+    let mut unique_cpu_colors = std::collections::HashSet::new();
+
+    for v in &cpu_frame.vertices {
+        let n = vec3(v.normal.x, v.normal.y, v.normal.z);
+        assert_approx(n.length(), 1.0, 1e-4);
+        assert_approx(v.normal.w, MAT_METAL, 1e-6);
+        if n.y > 0.99 {
+            saw_pos_y = true;
+        } else if n.y < -0.99 {
+            saw_neg_y = true;
+        } else if n.x > 0.99 {
+            saw_pos_x = true;
+        } else if n.x < -0.99 {
+            saw_neg_x = true;
+        }
+        unique_cpu_colors.insert(v.color);
+    }
+    assert!(saw_pos_y && saw_neg_y && saw_pos_x && saw_neg_x);
+    assert!(unique_cpu_colors.len() >= 3);
+
+    for &[i0, i1, i2] in cpu_frame.indices.as_chunks::<3>().0 {
+        let p0 = cpu_frame.vertices[i0 as usize].position;
+        let p1 = cpu_frame.vertices[i1 as usize].position;
+        let p2 = cpu_frame.vertices[i2 as usize].position;
+        let geo_n = (p1 - p0).cross(p2 - p0).normalize();
+        let stored_n = vec3(
+            cpu_frame.vertices[i0 as usize].normal.x,
+            cpu_frame.vertices[i0 as usize].normal.y,
+            cpu_frame.vertices[i0 as usize].normal.z,
+        );
+        assert!(
+            geo_n.dot(stored_n) > 0.999,
+            "frame triangle winding must match outward normal: geo={:?}, stored={:?}",
+            geo_n,
+            stored_n
+        );
+    }
+
+    let pose_edge = Card3DPose {
+        pitch_rad: 0.0,
+        yaw_rad: FRAC_PI_2,
+        depth_thickness: 0.08,
+        lift_z: 0.0,
+    };
+    let gpu_edge = build_card_frame_mesh(2.0, 1.0, 0.04, pose_edge, light_dir, view_dir, true);
+    let mut saw_pos_z = false;
+    let mut saw_neg_z = false;
+    let mut unique_gpu_colors = std::collections::HashSet::new();
+    for v in &gpu_edge.vertices {
+        if v.normal.z > 0.99 {
+            saw_pos_z = true;
+        } else if v.normal.z < -0.99 {
+            saw_neg_z = true;
+        }
+        unique_gpu_colors.insert(v.color);
+    }
+    assert!(saw_pos_z && saw_neg_z);
+    assert_eq!(unique_gpu_colors.len(), 1);
+}
+
+#[test]
+fn card_3d_pose_flip_and_hover_keep_all_eight_slab_corners_inside_ndc_and_depth_planes() {
+    let sizes = [
+        (1176.0_f32, 120.0_f32),
+        (1176.0_f32, 350.0_f32),
+        (776.0_f32, 350.0_f32),
+        (1176.0_f32, 336.0_f32),
+    ];
+    let light_dir = vec3(0.3, 0.7, 0.65).normalize();
+
+    let wide_pitch_yaw_pose = Card3DPose {
+        pitch_rad: 0.05,
+        yaw_rad: FRAC_PI_2,
+        depth_thickness: 0.068,
+        lift_z: 0.14,
+    };
+    let wide_front =
+        build_textured_card_face_mesh(9.8, 1.0, 0.034, wide_pitch_yaw_pose, false, None);
+    let max_wide_y = wide_front
+        .vertices
+        .iter()
+        .map(|v| v.position.y.abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_wide_y <= 1.02,
+        "pitch-before-yaw must prevent wide card vertical blowup at yaw=PI/2, got max |y|={max_wide_y:.4}"
+    );
+
+    for (w, h) in sizes {
+        let (cam, half_w, half_h) = card_3d_camera(w, h);
+        let vp = camera_view_proj(&cam);
+        let view_dir = (cam.position - cam.target).normalize();
+
+        for step in 0..=16 {
+            let mut flip = PanelFlipTransition::new("allsvenskan");
+            flip.update("serie-a", 0.0);
+            if step > 0 && step < 16 {
+                flip.update(
+                    "serie-a",
+                    PANEL_FLIP_DURATION_SECONDS * (step as f32 / 16.0),
+                );
+            }
+            let pose = if step == 16 {
+                Card3DPose {
+                    pitch_rad: 0.0,
+                    yaw_rad: PI,
+                    depth_thickness: 0.068,
+                    lift_z: 0.0,
+                }
+            } else {
+                standings_card_3d_pose(1.5, Some(&flip), Some((1.0, 1.0)))
+            };
+            let half_z = pose.depth_thickness * 0.5;
+            let front = build_textured_card_face_mesh(half_w, half_h, half_z, pose, false, None);
+            let back = build_textured_card_face_mesh(half_w, half_h, half_z, pose, true, None);
+            let frame =
+                build_card_frame_mesh(half_w, half_h, half_z, pose, light_dir, view_dir, true);
+
+            for (part, mesh) in [("front", &front), ("back", &back), ("frame", &frame)] {
+                for v in &mesh.vertices {
+                    let cam_depth = cam.position.z - v.position.z;
+                    assert!(
+                        cam_depth > cam.z_near && cam_depth < cam.z_far,
+                        "{w}x{h} standings step={step} {part} clipped depth (cam_depth={cam_depth:.3}, z_near={:.3}, z_far={:.3})",
+                        cam.z_near,
+                        cam.z_far
+                    );
+                    let ndc = vp.project_point3(v.position);
+                    assert!(
+                        ndc.x.abs() <= 0.98 && ndc.y.abs() <= 0.98,
+                        "{w}x{h} standings step={step} yaw={:.3} {part} clipped NDC: ({:.4}, {:.4})",
+                        pose.yaw_rad,
+                        ndc.x,
+                        ndc.y
+                    );
+                }
+            }
+        }
+
+        for expanded in [false, true] {
+            for pointer in [
+                None,
+                Some((-1.0, -1.0)),
+                Some((1.0, -1.0)),
+                Some((1.0, 1.0)),
+                Some((-1.0, 1.0)),
+            ] {
+                for time_s in [0.0_f32, 1.2, 2.7, 4.4] {
+                    let pose = departures_card_3d_pose(time_s, 0, expanded, pointer);
+                    let half_z = pose.depth_thickness * 0.5;
+                    let front =
+                        build_textured_card_face_mesh(half_w, half_h, half_z, pose, false, None);
+                    let back =
+                        build_textured_card_face_mesh(half_w, half_h, half_z, pose, true, None);
+
+                    for (part, mesh) in [("front", &front), ("back", &back)] {
+                        for v in &mesh.vertices {
+                            let cam_depth = cam.position.z - v.position.z;
+                            assert!(
+                                cam_depth > cam.z_near && cam_depth < cam.z_far,
+                                "{w}x{h} departures expanded={expanded} ptr={pointer:?} {part} clipped depth"
+                            );
+                            let ndc = vp.project_point3(v.position);
+                            assert!(
+                                ndc.x.abs() <= 0.98 && ndc.y.abs() <= 0.98,
+                                "{w}x{h} departures expanded={expanded} ptr={pointer:?} {part} clipped NDC: ({:.4}, {:.4})",
+                                ndc.x,
+                                ndc.y
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn padded_card_viewport_pads_clamps_and_rejects_invalid_or_offscreen_cards() {
+    assert_eq!(
+        padded_card_viewport(100.0, 200.0, 400.0, 200.0, 1200.0, 800.0),
+        Some((84.0, 176.0, 432.0, 248.0))
+    );
+
+    assert_eq!(
+        padded_card_viewport(12.0, 96.0, 1176.0, 350.0, 1200.0, 800.0),
+        Some((0.0, 60.0, 1200.0, 422.0))
+    );
+
+    assert_eq!(
+        padded_card_viewport(0.0, 700.0, 300.0, 100.0, 1200.0, 800.0),
+        Some((0.0, 684.0, 312.0, 116.0))
+    );
+
+    assert_eq!(
+        padded_card_viewport(0.0, 0.0, 0.0, 100.0, 1200.0, 800.0),
+        None
+    );
+    assert_eq!(
+        padded_card_viewport(0.0, 0.0, 100.0, -5.0, 1200.0, 800.0),
+        None
+    );
+    assert_eq!(
+        padded_card_viewport(f32::NAN, 0.0, 100.0, 100.0, 1200.0, 800.0),
+        None
+    );
+    assert_eq!(
+        padded_card_viewport(1300.0, 100.0, 200.0, 100.0, 1200.0, 800.0),
+        None
+    );
+}
+
+#[test]
+fn card_3d_camera_for_viewport_projects_resting_front_face_one_to_one_within_half_pixel() {
+    let cases = [
+        (
+            12.0_f32, 96.0_f32, 1176.0_f32, 336.0_f32, 1200.0_f32, 1080.0_f32,
+        ),
+        (
+            12.0_f32, 540.0_f32, 1176.0_f32, 120.0_f32, 1200.0_f32, 800.0_f32,
+        ),
+        (
+            12.0_f32, 430.0_f32, 1176.0_f32, 350.0_f32, 1200.0_f32, 800.0_f32,
+        ),
+        (
+            12.0_f32, 120.0_f32, 776.0_f32, 350.0_f32, 800.0_f32, 600.0_f32,
+        ),
+        (
+            0.0_f32, 0.0_f32, 400.0_f32, 240.0_f32, 1200.0_f32, 800.0_f32,
+        ),
+        (
+            820.0_f32, 580.0_f32, 380.0_f32, 220.0_f32, 1200.0_f32, 800.0_f32,
+        ),
+        (
+            12.0_f32, 100.0_f32, 1176.0_f32, 680.0_f32, 1200.0_f32, 900.0_f32,
+        ),
+    ];
+
+    for (card_x, card_y, card_w, card_h, screen_w, screen_h) in cases {
+        let (vp_x, vp_y, vp_w, vp_h) =
+            padded_card_viewport(card_x, card_y, card_w, card_h, screen_w, screen_h)
+                .expect("valid padded viewport");
+        let (cam, half_w, half_h) =
+            card_3d_camera_for_viewport(card_x, card_y, card_w, card_h, vp_x, vp_y, vp_w, vp_h);
+        let view_proj = camera_view_proj(&cam);
+
+        for half_z in [0.0275_f32, 0.031_f32, 0.034_f32] {
+            let rest_pose = Card3DPose {
+                pitch_rad: 0.0,
+                yaw_rad: 0.0,
+                depth_thickness: half_z * 2.0,
+                lift_z: 0.0,
+            };
+            let front =
+                build_textured_card_face_mesh(half_w, half_h, half_z, rest_pose, false, None);
+            let expected_screen = [
+                (card_x, card_y),
+                (card_x, card_y + card_h),
+                (card_x + card_w, card_y + card_h),
+                (card_x + card_w, card_y),
+            ];
+            for (v, (exp_x, exp_y)) in front.vertices.iter().zip(expected_screen) {
+                let ndc = view_proj.project_point3(v.position);
+                let screen_x = vp_x + (ndc.x + 1.0) * 0.5 * vp_w;
+                let screen_y = vp_y + (1.0 - ndc.y) * 0.5 * vp_h;
+                assert!(
+                    (screen_x - exp_x).abs() < 0.5 && (screen_y - exp_y).abs() < 0.5,
+                    "card ({card_x},{card_y},{card_w}x{card_h}) vp ({vp_x},{vp_y},{vp_w}x{vp_h}) half_z={half_z}: expected ({exp_x:.2},{exp_y:.2}), got ({screen_x:.2},{screen_y:.2})"
+                );
+            }
+
+            let row_top_y = half_h;
+            let row_bot_y = half_h - 48.0 * (2.0 / card_h);
+            let ndc_top = view_proj.project_point3(vec3(0.0, row_top_y, half_z));
+            let ndc_bot = view_proj.project_point3(vec3(0.0, row_bot_y, half_z));
+            let row_px = ((1.0 - ndc_bot.y) - (1.0 - ndc_top.y)) * 0.5 * vp_h;
+            assert!(
+                (row_px - 48.0).abs() < 0.5,
+                "48px row must project to 48.0px within 0.5px, got {row_px:.3}"
+            );
+        }
+    }
+}
+
+#[test]
+fn is_card_face_visible_culls_back_facing_quads_and_swaps_across_midpoint() {
+    let cam_pos = vec3(0.0, 0.0, 60.0);
+    let half_z = 0.034_f32;
+
+    let front_pose = Card3DPose {
+        pitch_rad: 0.0,
+        yaw_rad: 0.0,
+        depth_thickness: half_z * 2.0,
+        lift_z: 0.0,
+    };
+    assert!(is_card_face_visible(front_pose, false, cam_pos, half_z));
+    assert!(!is_card_face_visible(front_pose, true, cam_pos, half_z));
+
+    let pre_mid = Card3DPose {
+        yaw_rad: FRAC_PI_2 - 0.05,
+        ..front_pose
+    };
+    assert!(is_card_face_visible(pre_mid, false, cam_pos, half_z));
+    assert!(!is_card_face_visible(pre_mid, true, cam_pos, half_z));
+
+    let post_mid = Card3DPose {
+        yaw_rad: FRAC_PI_2 + 0.05,
+        ..front_pose
+    };
+    assert!(!is_card_face_visible(post_mid, false, cam_pos, half_z));
+    assert!(is_card_face_visible(post_mid, true, cam_pos, half_z));
+
+    let back_pose = Card3DPose {
+        yaw_rad: PI,
+        ..front_pose
+    };
+    assert!(!is_card_face_visible(back_pose, false, cam_pos, half_z));
+    assert!(is_card_face_visible(back_pose, true, cam_pos, half_z));
+
+    assert!(!is_card_face_visible(front_pose, false, cam_pos, -0.01));
+    assert!(!is_card_face_visible(
+        front_pose,
+        false,
+        vec3(0.0, 0.0, f32::NAN),
+        half_z
+    ));
+}
+
+#[test]
+fn panel_surface_key_variants_are_distinct_hashable_and_copy() {
+    let mut map = std::collections::HashMap::new();
+    let k1 = PanelSurfaceKey::Departures {
+        site_id: 9324,
+        index: 0,
+    };
+    let k1_copy = k1;
+    let k2 = PanelSurfaceKey::Departures {
+        site_id: 9324,
+        index: 1,
+    };
+    let k3 = PanelSurfaceKey::Departures {
+        site_id: 9325,
+        index: 0,
+    };
+    let k4 = PanelSurfaceKey::StandingsFront;
+    let k5 = PanelSurfaceKey::StandingsBack;
+
+    assert_eq!(k1, k1_copy);
+    for (idx, key) in [k1, k2, k3, k4, k5].into_iter().enumerate() {
+        map.insert(key, idx);
+    }
+    assert_eq!(map.len(), 5);
+    assert_eq!(map.get(&k1_copy), Some(&0));
+    assert_eq!(map.get(&PanelSurfaceKey::StandingsFront), Some(&3));
+    assert_eq!(map.get(&PanelSurfaceKey::StandingsBack), Some(&4));
 }

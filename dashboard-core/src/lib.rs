@@ -6,6 +6,7 @@ pub mod render;
 pub mod scene3d;
 pub mod schedule;
 pub mod screensaver;
+pub mod shaders3d;
 pub mod standings;
 pub mod theme;
 pub mod touch;

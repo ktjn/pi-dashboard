@@ -3,6 +3,7 @@
 //! every panel in `render.rs` draws from the same tokens instead of ad hoc
 //! macroquad color constants.
 use crate::board_config::TransitMode;
+use crate::shaders3d::ShaderBank;
 use macroquad::color::Color;
 use macroquad::text::Font;
 
@@ -76,12 +77,6 @@ pub mod palette {
         b: 0.2431,
         a: 1.0,
     };
-    pub const CARD_ALT: Color = Color {
-        r: 0.0745,
-        g: 0.1059,
-        b: 0.1608,
-        a: 1.0,
-    };
     pub const ACCENT_CYAN: Color = Color {
         r: 0.2196,
         g: 0.7412,
@@ -142,6 +137,36 @@ pub mod palette {
         b: 0.6196,
         a: 1.0,
     };
+    pub const GLASS_HEADER: Color = Color {
+        r: 0.0588,
+        g: 0.0863,
+        b: 0.1412,
+        a: 0.84,
+    };
+    pub const GLASS_PANEL: Color = Color {
+        r: 0.0667,
+        g: 0.0980,
+        b: 0.1569,
+        a: 0.80,
+    };
+    pub const GLASS_CARD: Color = Color {
+        r: 0.1137,
+        g: 0.1569,
+        b: 0.2314,
+        a: 0.78,
+    };
+    pub const GLASS_ROW_ALT: Color = Color {
+        r: 0.1490,
+        g: 0.2039,
+        b: 0.2980,
+        a: 0.34,
+    };
+    pub const GLASS_SPECULAR: Color = Color {
+        r: 0.8510,
+        g: 0.9255,
+        b: 1.0000,
+        a: 0.22,
+    };
 }
 
 pub fn mode_badge_color(mode: TransitMode) -> Color {
@@ -178,6 +203,7 @@ pub fn status_color(is_stale: bool, is_unavailable: bool) -> Color {
 pub struct Theme<'a> {
     pub mono: &'a Font,
     pub sans: &'a Font,
+    pub shaders: &'a ShaderBank,
 }
 
 #[cfg(test)]
@@ -203,7 +229,6 @@ mod tests {
 
         for token in [
             palette::SURFACE,
-            palette::CARD_ALT,
             palette::ACCENT_CYAN,
             palette::OK,
             palette::URGENT,
@@ -213,7 +238,6 @@ mod tests {
             assert_eq!(token.a, 1.0);
         }
         assert_ne!(palette::SURFACE, palette::PANEL);
-        assert_ne!(palette::CARD_ALT, palette::INK);
     }
 
     #[test]
@@ -224,5 +248,24 @@ mod tests {
         assert_eq!(mode_label(TransitMode::Bus), "BUS");
         assert_eq!(mode_label(TransitMode::Ferry), "FERRY");
         assert_eq!(mode_label(TransitMode::Ship), "SHIP");
+    }
+
+    #[test]
+    fn glass_palette_tokens_have_translucent_alpha_values() {
+        let tokens = [
+            palette::GLASS_HEADER,
+            palette::GLASS_PANEL,
+            palette::GLASS_CARD,
+            palette::GLASS_ROW_ALT,
+            palette::GLASS_SPECULAR,
+        ];
+        for token in tokens {
+            assert!(token.a > 0.0 && token.a < 1.0);
+        }
+        assert!((palette::GLASS_HEADER.a - 0.84).abs() < 1e-4);
+        assert!((palette::GLASS_PANEL.a - 0.80).abs() < 1e-4);
+        assert!((palette::GLASS_CARD.a - 0.78).abs() < 1e-4);
+        assert!((palette::GLASS_ROW_ALT.a - 0.34).abs() < 1e-4);
+        assert!((palette::GLASS_SPECULAR.a - 0.22).abs() < 1e-4);
     }
 }

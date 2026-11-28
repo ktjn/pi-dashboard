@@ -3,9 +3,10 @@ use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::departures::{Departure, DeparturesPanelState};
 use crate::scene3d::{
-    PanelFlipTransition, SolarSceneState, SplitFlapBoard, classify_weather_glyph,
-    render_screensaver_backdrop_3d, render_solar_diorama_3d, render_split_flap_clock_3d,
-    render_weather_glyph_3d,
+    Card3DPose, PanelFlipTransition, PanelSurfaceCache, PanelSurfaceKey, SolarSceneState,
+    SplitFlapBoard, classify_weather_glyph, render_into_panel_target,
+    render_screensaver_backdrop_3d_shaded, render_solar_diorama_3d_shaded,
+    render_split_flap_clock_3d_shaded, render_textured_slab_3d, render_weather_glyph_3d_shaded,
 };
 use crate::screensaver::CalendarAvailability;
 use crate::standings::{StandingsPanelState, StandingsRow};
@@ -27,16 +28,18 @@ const EXPANDED_DETAIL_PADDING: f32 = 12.0;
 const EXPANDED_DISRUPTION_WRAP_CHARS: usize = 72;
 const STANDINGS_HEADER_HEIGHT: f32 = 48.0;
 const STANDINGS_STALE_HEADER_HEIGHT: f32 = 56.0;
+const STANDINGS_COL_HEADER_HEIGHT: f32 = 24.0;
 const STANDINGS_BODY_HEIGHT: f32 = 680.0;
-const STANDINGS_ROW_HEIGHT: f32 = 27.0;
+const STANDINGS_ROW_HEIGHT: f32 = 32.0;
+const STANDINGS_BOTTOM_PADDING: f32 = 14.0;
+const STANDINGS_MIN_CARD_HEIGHT: f32 = 120.0;
 
 fn with_alpha(color: macroquad::color::Color, alpha: f32) -> macroquad::color::Color {
     macroquad::color::Color::new(color.r, color.g, color.b, alpha.clamp(0.0, 1.0))
 }
 
-fn shade_color(color: macroquad::color::Color, factor: f32) -> macroquad::color::Color {
-    let k = factor.clamp(0.0, 1.0);
-    macroquad::color::Color::new(color.r * k, color.g * k, color.b * k, color.a)
+fn opaque_glass_panel_color() -> macroquad::color::Color {
+    with_alpha(palette::GLASS_PANEL, 1.0)
 }
 
 fn pill_badge_width(
@@ -292,7 +295,8 @@ pub fn render_clock_weather_header(
     use macroquad::window::screen_width;
 
     let screen_w = screen_width();
-    draw_rectangle(0.0, 0.0, screen_w, HEADER_HEIGHT, palette::PANEL);
+    draw_rectangle(0.0, 0.0, screen_w, HEADER_HEIGHT, palette::GLASS_HEADER);
+    draw_rectangle(0.0, 0.0, screen_w, 1.0, palette::GLASS_SPECULAR);
     draw_line(
         0.0,
         HEADER_HEIGHT,
@@ -302,7 +306,7 @@ pub fn render_clock_weather_header(
         palette::RULE,
     );
 
-    render_split_flap_clock_3d(split_flap, 16.0, 6.0, 300.0, 66.0);
+    render_split_flap_clock_3d_shaded(theme.shaders, split_flap, 16.0, 6.0, 300.0, 66.0);
 
     let date_text = format_local_date(clock);
     let date_dims = measure_text(&date_text, Some(theme.sans), 15, 1.0);
@@ -333,7 +337,8 @@ pub fn render_clock_weather_header(
         WeatherPanelState::Fresh { reading, age } | WeatherPanelState::Stale { reading, age } => {
             let is_stale = matches!(weather_state, WeatherPanelState::Stale { .. });
             let glyph_kind = classify_weather_glyph(reading.temp_c, reading.precip_probability_pct);
-            render_weather_glyph_3d(
+            render_weather_glyph_3d_shaded(
+                theme.shaders,
                 glyph_kind,
                 macroquad::time::get_time() as f32,
                 WEATHER_HEADER_X,
@@ -505,10 +510,50 @@ pub fn daylight_cell_bounds(left: f32, total_width: f32) -> [(f32, f32); 5] {
     bounds
 }
 
+pub fn diorama_viewport_rect(screen_width: f32, daylight_top: f32) -> HitRect {
+    let safe_w = if screen_width.is_finite() {
+        (screen_width - 40.0).max(1.0)
+    } else {
+        1.0
+    };
+    let safe_top = if daylight_top.is_finite() {
+        daylight_top
+    } else {
+        0.0
+    };
+    HitRect {
+        x: 20.0,
+        y: safe_top + 6.0,
+        width: safe_w,
+        height: 174.0,
+    }
+}
+
+pub fn select_diorama_pointer(
+    active_touches: &[(f32, f32)],
+    mouse_down: Option<(f32, f32)>,
+    diorama_rect: HitRect,
+) -> (f32, f32, bool, bool) {
+    if let Some(&(tx, ty)) = active_touches
+        .iter()
+        .find(|&&(x, y)| diorama_rect.contains(x, y))
+    {
+        return (tx, ty, true, true);
+    }
+    if let Some(&(tx, ty)) = active_touches.first() {
+        return (tx, ty, true, false);
+    }
+    if let Some((mx, my)) = mouse_down {
+        return (mx, my, true, diorama_rect.contains(mx, my));
+    }
+    (0.0, 0.0, false, false)
+}
+
 pub fn render_daylight_strip_at(
     window: &DaylightWindow,
     solar_scene: &SolarSceneState,
     precip_probability_pct: u8,
+    orbit_offset: (f32, f32),
     top: f32,
     theme: &Theme,
 ) -> f32 {
@@ -518,33 +563,43 @@ pub fn render_daylight_strip_at(
 
     let screen_w = screen_width();
     let bottom = top + DAYLIGHT_STRIP_HEIGHT;
+    let panel_x = 12.0;
+    let panel_w = (screen_w - 24.0).max(1.0);
 
-    draw_rectangle(0.0, top, screen_w, DAYLIGHT_STRIP_HEIGHT, palette::PANEL);
-    draw_line(0.0, top, screen_w, top, 1.0, palette::RULE);
+    draw_rectangle(
+        panel_x,
+        top,
+        panel_w,
+        DAYLIGHT_STRIP_HEIGHT,
+        palette::GLASS_PANEL,
+    );
+    draw_rectangle(panel_x, top, panel_w, 1.0, palette::GLASS_SPECULAR);
 
-    let stage_w = (screen_w - 40.0).max(1.0);
-    render_solar_diorama_3d(
+    let stage = diorama_viewport_rect(screen_w, top);
+    render_solar_diorama_3d_shaded(
+        theme.shaders,
         solar_scene,
         precip_probability_pct,
         macroquad::time::get_time() as f32,
-        20.0,
-        top + 6.0,
-        stage_w,
-        174.0,
+        orbit_offset,
+        stage.x,
+        stage.y,
+        stage.width,
+        stage.height,
     );
 
     let metrics_top = top + 180.0;
     draw_line(
-        20.0,
+        stage.x,
         metrics_top,
-        screen_w - 20.0,
+        stage.x + stage.width,
         metrics_top,
         1.0,
         palette::RULE,
     );
 
     let cells = daylight_metric_cells(window, solar_scene.daylight_fraction);
-    let cell_bounds = daylight_cell_bounds(20.0, stage_w);
+    let cell_bounds = daylight_cell_bounds(stage.x, stage.width);
     let progress_fraction = if solar_scene.daylight_fraction.is_finite() {
         solar_scene.daylight_fraction.clamp(0.0, 1.0)
     } else {
@@ -623,7 +678,14 @@ pub fn render_daylight_strip_at(
         }
     }
 
-    draw_line(0.0, bottom, screen_w, bottom, 1.0, palette::RULE);
+    draw_line(
+        panel_x,
+        bottom,
+        panel_x + panel_w,
+        bottom,
+        1.0,
+        palette::RULE,
+    );
     bottom
 }
 
@@ -917,29 +979,149 @@ pub fn format_departures_panel(state: &DeparturesPanelState) -> DeparturesPanelD
     DeparturesPanelDisplay { lines, stale_note }
 }
 
-pub fn render_departures_panel_rich(
+pub fn normalized_pointer_in_rect(
+    pointer: Option<(f32, f32)>,
+    rect: HitRect,
+) -> Option<(f32, f32)> {
+    let (px, py) = pointer?;
+    if !px.is_finite()
+        || !py.is_finite()
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return None;
+    }
+    if !rect.contains(px, py) {
+        return None;
+    }
+    let nx = (((px - rect.x) / rect.width) * 2.0 - 1.0).clamp(-1.0, 1.0);
+    let ny = (((py - rect.y) / rect.height) * 2.0 - 1.0).clamp(-1.0, 1.0);
+    Some((nx, ny))
+}
+
+fn clamped_pointer_axes(pointer_norm: Option<(f32, f32)>) -> (f32, f32) {
+    match pointer_norm {
+        Some((nx, ny)) => (
+            if nx.is_finite() {
+                nx.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+            if ny.is_finite() {
+                ny.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+        ),
+        None => (0.0, 0.0),
+    }
+}
+
+pub fn departures_card_3d_pose(
+    time_s: f32,
+    station_index: usize,
+    has_expanded: bool,
+    pointer_norm: Option<(f32, f32)>,
+) -> Card3DPose {
+    let safe_time = if time_s.is_finite() { time_s } else { 0.0 };
+    let phase = station_index as f32 * 1.45;
+    let (nx, ny) = clamped_pointer_axes(pointer_norm);
+    Card3DPose {
+        pitch_rad: (safe_time * 0.55 + phase).cos() * 0.025 + ny * 0.045,
+        yaw_rad: (safe_time * 0.42 + phase).sin() * 0.035 + nx * 0.065,
+        depth_thickness: 0.055,
+        lift_z: if has_expanded { 0.075 } else { 0.02 },
+    }
+}
+
+pub fn standings_card_3d_pose(
+    time_s: f32,
+    flip: Option<&PanelFlipTransition>,
+    pointer_norm: Option<(f32, f32)>,
+) -> Card3DPose {
+    if let Some(transition) = flip
+        && transition.is_animating()
+    {
+        let angle = transition.flip_angle_rad();
+        let sin_a = angle.sin();
+        return Card3DPose {
+            pitch_rad: 0.05 * sin_a,
+            yaw_rad: angle,
+            depth_thickness: 0.068,
+            lift_z: 0.14 * sin_a,
+        };
+    }
+
+    let safe_time = if time_s.is_finite() { time_s } else { 0.0 };
+    let (nx, ny) = clamped_pointer_axes(pointer_norm);
+    Card3DPose {
+        pitch_rad: (safe_time * 0.48 + 0.9).cos() * 0.020 + ny * 0.040,
+        yaw_rad: (safe_time * 0.36 + 0.9).sin() * 0.030 + nx * 0.060,
+        depth_thickness: 0.062,
+        lift_z: 0.02,
+    }
+}
+
+pub fn standings_card_height(state: &StandingsPanelState, available_height: f32) -> f32 {
+    let max_h = if available_height.is_finite() {
+        available_height.max(STANDINGS_MIN_CARD_HEIGHT)
+    } else {
+        STANDINGS_MIN_CARD_HEIGHT
+    };
+    let rows_len = match state {
+        StandingsPanelState::Fresh(rows) | StandingsPanelState::Stale { rows, .. } => {
+            rows.len().min(MAX_STANDINGS_ROWS_PER_PANEL)
+        }
+        StandingsPanelState::Unavailable => 0,
+    };
+    let desired = if rows_len == 0 {
+        STANDINGS_STALE_HEADER_HEIGHT + 48.0 + STANDINGS_BOTTOM_PADDING
+    } else {
+        STANDINGS_STALE_HEADER_HEIGHT
+            + STANDINGS_COL_HEADER_HEIGHT
+            + rows_len as f32 * STANDINGS_ROW_HEIGHT
+            + STANDINGS_BOTTOM_PADDING
+    };
+    desired.clamp(STANDINGS_MIN_CARD_HEIGHT, max_h)
+}
+
+fn draw_departures_panel_surface(
     meta: StationHeaderMeta<'_>,
     state: &DeparturesPanelState,
-    top: f32,
+    card_w: f32,
+    card_h: f32,
     expanded_departure: Option<&str>,
     theme: &Theme,
-) -> f32 {
+) {
     use macroquad::shapes::{draw_circle, draw_line, draw_rectangle, draw_rectangle_lines};
     use macroquad::text::{TextParams, draw_text_ex, measure_text};
-    use macroquad::window::screen_width;
 
-    let screen_w = screen_width();
-    let computed = compute_station_layout(meta.site_id, state, top, expanded_departure);
+    let computed = compute_station_layout(meta.site_id, state, 0.0, expanded_departure);
     let is_stale = matches!(state, DeparturesPanelState::Stale { .. });
     let is_unavailable = matches!(state, DeparturesPanelState::Unavailable);
     let color = status_color(is_stale, is_unavailable);
     let mode_color = mode_badge_color(meta.mode);
+    let pad_x = 12.0;
 
-    draw_rectangle(0.0, top, screen_w, STATION_HEADER_HEIGHT, palette::SURFACE);
+    draw_rectangle(0.0, 0.0, card_w, card_h, opaque_glass_panel_color());
+    draw_rectangle(0.0, 0.0, card_w, STATION_HEADER_HEIGHT, palette::GLASS_CARD);
+    draw_rectangle(0.0, 0.0, card_w, 1.5, palette::GLASS_SPECULAR);
+    draw_rectangle_lines(
+        0.5,
+        0.5,
+        (card_w - 1.0).max(1.0),
+        (card_h - 1.0).max(1.0),
+        1.0,
+        with_alpha(palette::GLASS_SPECULAR, 0.45),
+    );
 
     let mode_w = draw_pill_badge(
-        20.0,
-        top + 11.0,
+        pad_x,
+        11.0,
         26.0,
         10.0,
         64.0,
@@ -951,11 +1133,11 @@ pub fn render_departures_panel_rich(
         palette::TEXT,
     );
 
-    let name_x = 20.0 + mode_w + 14.0;
+    let name_x = pad_x + mode_w + 14.0;
     draw_text_ex(
         meta.name,
         name_x,
-        top + 32.0,
+        32.0,
         TextParams {
             font: Some(theme.sans),
             font_size: 24,
@@ -969,7 +1151,7 @@ pub fn render_departures_panel_rich(
     let walk_x = name_x + name_w + 14.0;
     let walk_w = draw_pill_badge(
         walk_x,
-        top + 11.0,
+        11.0,
         26.0,
         10.0,
         0.0,
@@ -984,10 +1166,10 @@ pub fn render_departures_panel_rich(
     if let Some(note) = &computed.stale_note {
         let note_dims = measure_text(note, Some(theme.sans), 14, 1.0);
         let pill_w = 10.0 + 8.0 + 8.0 + note_dims.width + 10.0;
-        let stale_x = (screen_w - 20.0 - pill_w).max(walk_x + walk_w + 12.0);
+        let stale_x = (card_w - pad_x - pill_w).max(walk_x + walk_w + 12.0);
         draw_status_dot_pill(
             stale_x,
-            top + 11.0,
+            11.0,
             26.0,
             note,
             theme.sans,
@@ -999,11 +1181,11 @@ pub fn render_departures_panel_rich(
         );
     }
 
-    let header_bottom = top + STATION_HEADER_HEIGHT;
+    let header_bottom = STATION_HEADER_HEIGHT;
     draw_line(
         0.0,
         header_bottom,
-        screen_w,
+        card_w,
         header_bottom,
         1.0,
         palette::RULE,
@@ -1015,10 +1197,10 @@ pub fn render_departures_panel_rich(
         } else {
             palette::MUTED
         };
-        draw_circle(28.0, header_bottom + 24.0, 4.5, dot_color);
+        draw_circle(pad_x + 8.0, header_bottom + 24.0, 4.5, dot_color);
         draw_text_ex(
             status_text,
-            42.0,
+            pad_x + 22.0,
             header_bottom + 31.0,
             TextParams {
                 font: Some(theme.sans),
@@ -1029,25 +1211,31 @@ pub fn render_departures_panel_rich(
         );
         let row_bottom = header_bottom + DEPARTURE_ROW_HEIGHT;
         draw_line(
-            20.0,
+            pad_x,
             row_bottom,
-            screen_w - 20.0,
+            (card_w - pad_x).max(pad_x),
             row_bottom,
             1.0,
             palette::RULE,
         );
-        return computed.bottom;
+        return;
     }
 
     for (idx, row) in computed.rows.iter().enumerate() {
         let is_expanded = row.expanded.is_some();
         if is_expanded {
-            draw_rectangle(0.0, row.y, screen_w, DEPARTURE_ROW_HEIGHT, palette::SURFACE);
+            draw_rectangle(
+                0.0,
+                row.y,
+                card_w,
+                DEPARTURE_ROW_HEIGHT,
+                palette::GLASS_CARD,
+            );
             draw_rectangle(0.0, row.y, 3.0, DEPARTURE_ROW_HEIGHT, palette::ACCENT_CYAN);
             draw_rectangle_lines(
                 0.0,
                 row.y,
-                screen_w,
+                card_w,
                 DEPARTURE_ROW_HEIGHT,
                 1.0,
                 with_alpha(palette::ACCENT_CYAN, 0.45),
@@ -1056,14 +1244,14 @@ pub fn render_departures_panel_rich(
             draw_rectangle(
                 0.0,
                 row.y,
-                screen_w,
+                card_w,
                 DEPARTURE_ROW_HEIGHT,
-                palette::CARD_ALT,
+                palette::GLASS_ROW_ALT,
             );
         }
 
         let line_w = draw_pill_badge(
-            20.0,
+            pad_x,
             row.y + 9.0,
             30.0,
             10.0,
@@ -1097,7 +1285,7 @@ pub fn render_departures_panel_rich(
         };
         let cd_dims = measure_text(&countdown_text, Some(theme.mono), 17, 1.0);
         let cd_pill_w = (cd_dims.width + 24.0).max(96.0);
-        let cd_x = (screen_w - 20.0 - cd_pill_w).max(220.0);
+        let cd_x = (card_w - pad_x - cd_pill_w).max(208.0);
         draw_pill_badge(
             cd_x,
             row.y + 9.0,
@@ -1112,7 +1300,7 @@ pub fn render_departures_panel_rich(
             cd_text_color,
         );
 
-        let dest_x = 20.0 + line_w + 14.0;
+        let dest_x = pad_x + line_w + 14.0;
         let max_middle_x = (cd_x - 14.0).max(dest_x);
         let middle_span = (max_middle_x - dest_x).max(0.0);
         let dest_max_w = if row.disruption.is_some() {
@@ -1160,17 +1348,23 @@ pub fn render_departures_panel_rich(
         }
 
         let rule_y = if let Some(expanded) = &row.expanded {
-            let card_w = (screen_w - 40.0).max(0.0);
-            draw_rectangle(20.0, expanded.y, card_w, expanded.height, palette::SURFACE);
-            draw_rectangle(20.0, expanded.y, 4.0, expanded.height, palette::URGENT);
+            let detail_w = (card_w - pad_x * 2.0).max(0.0);
+            draw_rectangle(
+                pad_x,
+                expanded.y,
+                detail_w,
+                expanded.height,
+                palette::GLASS_CARD,
+            );
+            draw_rectangle(pad_x, expanded.y, 4.0, expanded.height, palette::URGENT);
 
             let mut detail_y = expanded.y + 24.0;
-            let max_line_w = (card_w - 28.0).max(0.0);
+            let max_line_w = (detail_w - 28.0).max(0.0);
             for detail_line in &expanded.disruption_lines {
                 let clipped_line = truncate_text_to_width(detail_line, max_line_w, theme.sans, 19);
                 draw_text_ex(
                     &clipped_line,
-                    36.0,
+                    pad_x + 16.0,
                     detail_y,
                     TextParams {
                         font: Some(theme.sans),
@@ -1186,7 +1380,7 @@ pub fn render_departures_panel_rich(
                 let chip_row_top = detail_y - 16.0;
                 draw_text_ex(
                     "NEXT",
-                    36.0,
+                    pad_x + 16.0,
                     chip_row_top + 17.0,
                     TextParams {
                         font: Some(theme.sans),
@@ -1195,8 +1389,8 @@ pub fn render_departures_panel_rich(
                         ..Default::default()
                     },
                 );
-                let mut chip_x = 84.0;
-                let max_chip_right = screen_w - 28.0;
+                let mut chip_x = pad_x + 64.0;
+                let max_chip_right = (card_w - pad_x - 8.0).max(chip_x);
                 for upcoming in &expanded.upcoming {
                     let chip_text_w = measure_text(upcoming, Some(theme.mono), 14, 1.0).width;
                     if chip_x + chip_text_w + 20.0 > max_chip_right {
@@ -1224,7 +1418,72 @@ pub fn render_departures_panel_rich(
             row.y + DEPARTURE_ROW_HEIGHT
         };
 
-        draw_line(20.0, rule_y, screen_w - 20.0, rule_y, 1.0, palette::RULE);
+        draw_line(
+            pad_x,
+            rule_y,
+            (card_w - pad_x).max(pad_x),
+            rule_y,
+            1.0,
+            palette::RULE,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_departures_panel_3d(
+    meta: StationHeaderMeta<'_>,
+    state: &DeparturesPanelState,
+    top: f32,
+    station_index: usize,
+    expanded_departure: Option<&str>,
+    pointer: Option<(f32, f32)>,
+    surfaces: &mut PanelSurfaceCache,
+    theme: &Theme,
+) -> f32 {
+    use macroquad::window::{screen_dpi_scale, screen_width};
+
+    let computed = compute_station_layout(meta.site_id, state, top, expanded_departure);
+    let card_x = 12.0;
+    let card_w = (screen_width() - 24.0).max(1.0);
+    let card_h = (computed.bottom - STATION_PANEL_GAP - top).max(1.0);
+    let has_expanded = computed.rows.iter().any(|row| row.expanded.is_some());
+    let pointer_norm = normalized_pointer_in_rect(
+        pointer,
+        HitRect {
+            x: card_x,
+            y: top,
+            width: card_w,
+            height: card_h,
+        },
+    );
+    let time_s = macroquad::time::get_time() as f32;
+    let pose = departures_card_3d_pose(time_s, station_index, has_expanded, pointer_norm);
+    let cache_key = PanelSurfaceKey::Departures {
+        site_id: meta.site_id,
+        index: station_index,
+    };
+
+    if let Some(target) = surfaces.acquire(cache_key, card_w, card_h, screen_dpi_scale()) {
+        render_into_panel_target(
+            &target,
+            card_w,
+            card_h,
+            opaque_glass_panel_color(),
+            |w, h| {
+                draw_departures_panel_surface(meta, state, w, h, expanded_departure, theme);
+            },
+        );
+        render_textured_slab_3d(
+            theme.shaders,
+            target.texture,
+            None,
+            pose,
+            time_s,
+            card_x,
+            top,
+            card_w,
+            card_h,
+        );
     }
 
     computed.bottom
@@ -1315,21 +1574,16 @@ pub fn format_standings_panel(
     }
 }
 
-fn standings_show_text(flip_scale: f32, table_w: f32) -> bool {
-    flip_scale >= 0.45 && table_w >= 320.0
-}
-
-pub fn render_standings_panel_rich(
+fn draw_standings_panel_surface(
     ctx: StandingsRenderContext<'_>,
     state: &StandingsPanelState,
-    top: f32,
+    card_w: f32,
+    card_h: f32,
     theme: &Theme,
 ) {
-    use macroquad::shapes::{draw_circle, draw_line, draw_rectangle};
+    use macroquad::shapes::{draw_circle, draw_line, draw_rectangle, draw_rectangle_lines};
     use macroquad::text::{TextParams, draw_text_ex, measure_text};
-    use macroquad::window::screen_width;
 
-    let screen_w = screen_width();
     let is_stale = matches!(state, StandingsPanelState::Stale { .. });
     let is_unavailable = matches!(state, StandingsPanelState::Unavailable);
     let base_color = status_color(is_stale, is_unavailable);
@@ -1349,29 +1603,39 @@ pub fn render_standings_panel_rich(
         .map(|row| row.season.as_str())
         .filter(|season| !season.is_empty());
 
-    let card_x = 16.0;
-    let card_w = (screen_w - 32.0).max(1.0);
+    let visible_rows: Vec<&StandingsRow> = rows.iter().take(MAX_STANDINGS_ROWS_PER_PANEL).collect();
+
+    draw_rectangle(0.0, 0.0, card_w, card_h, opaque_glass_panel_color());
     draw_rectangle(
-        card_x,
-        top,
+        0.0,
+        0.0,
         card_w,
         STANDINGS_HEADER_HEIGHT,
-        palette::SURFACE,
+        palette::GLASS_CARD,
+    );
+    draw_rectangle(0.0, 0.0, card_w, 1.5, palette::GLASS_SPECULAR);
+    draw_rectangle_lines(
+        0.5,
+        0.5,
+        (card_w - 1.0).max(1.0),
+        (card_h - 1.0).max(1.0),
+        1.0,
+        with_alpha(palette::GLASS_SPECULAR, 0.45),
     );
     draw_line(
-        card_x,
-        top + STANDINGS_HEADER_HEIGHT,
-        card_x + card_w,
-        top + STANDINGS_HEADER_HEIGHT,
+        0.0,
+        STANDINGS_HEADER_HEIGHT,
+        card_w,
+        STANDINGS_HEADER_HEIGHT,
         1.0,
         palette::RULE,
     );
 
-    let mut header_cursor_x = card_x + 16.0;
+    let mut header_cursor_x = 16.0;
     draw_text_ex(
         competition_name,
         header_cursor_x,
-        top + 32.0,
+        32.0,
         TextParams {
             font: Some(theme.sans),
             font_size: 24,
@@ -1384,7 +1648,7 @@ pub fn render_standings_panel_rich(
     if let Some(season) = season_label {
         let season_w = draw_pill_badge(
             header_cursor_x,
-            top + 12.0,
+            12.0,
             24.0,
             10.0,
             0.0,
@@ -1402,7 +1666,7 @@ pub fn render_standings_panel_rich(
         let stale_text = format!("stale {age_min}m");
         draw_status_dot_pill(
             header_cursor_x,
-            top + 12.0,
+            12.0,
             24.0,
             &stale_text,
             theme.sans,
@@ -1414,14 +1678,14 @@ pub fn render_standings_panel_rich(
         );
     }
 
-    let mut right_cursor_x = card_x + card_w - 16.0;
+    let mut right_cursor_x = card_w - 16.0;
     if ctx.is_paused {
         let paused_text = "PAUSED · tap";
         let paused_w = measure_text(paused_text, Some(theme.sans), 14, 1.0).width + 20.0;
         let paused_x = right_cursor_x - paused_w;
         draw_pill_badge(
             paused_x,
-            top + 11.0,
+            11.0,
             26.0,
             10.0,
             0.0,
@@ -1437,7 +1701,7 @@ pub fn render_standings_panel_rich(
         let bar_w = 84.0;
         let bar_h = 6.0;
         let bar_x = right_cursor_x - bar_w;
-        let bar_y = top + (STANDINGS_HEADER_HEIGHT - bar_h) * 0.5;
+        let bar_y = (STANDINGS_HEADER_HEIGHT - bar_h) * 0.5;
         let progress = if ctx.rotation_progress.is_finite() {
             ctx.rotation_progress.clamp(0.0, 1.0)
         } else {
@@ -1454,7 +1718,7 @@ pub fn render_standings_panel_rich(
         let dots_total_w =
             (ctx.panel_count.saturating_sub(1) as f32) * dot_spacing + dot_radius * 2.0;
         let dots_start_x = right_cursor_x - dots_total_w + dot_radius;
-        let dot_y = top + STANDINGS_HEADER_HEIGHT * 0.5;
+        let dot_y = STANDINGS_HEADER_HEIGHT * 0.5;
         for idx in 0..ctx.panel_count {
             let dot_color = if idx == ctx.active_index {
                 palette::ACCENT_CYAN
@@ -1470,14 +1734,7 @@ pub fn render_standings_panel_rich(
         }
     }
 
-    let (flip_scale, flip_shade) = match ctx.flip {
-        Some(flip) if flip.is_animating() => (flip.horizontal_scale(), flip.shade_factor()),
-        _ => (1.0, 1.0),
-    };
-    let table_w = (card_w * flip_scale).max(1.0);
-    let table_x = card_x + (card_w - table_w) * 0.5;
-    let body_top = top + STANDINGS_STALE_HEADER_HEIGHT;
-
+    let body_top = STANDINGS_STALE_HEADER_HEIGHT;
     if is_unavailable || rows.is_empty() {
         let empty_text = if is_unavailable {
             "standings unavailable"
@@ -1489,127 +1746,111 @@ pub fn render_standings_panel_rich(
         } else {
             palette::MUTED
         };
-        draw_rectangle(
-            table_x,
-            body_top,
-            table_w,
-            48.0,
-            shade_color(palette::PANEL, flip_shade),
+        draw_rectangle(0.0, body_top, card_w, 48.0, palette::GLASS_CARD);
+        draw_circle(20.0, body_top + 24.0, 4.5, dot_color);
+        draw_text_ex(
+            empty_text,
+            34.0,
+            body_top + 31.0,
+            TextParams {
+                font: Some(theme.sans),
+                font_size: 20,
+                color: base_color,
+                ..Default::default()
+            },
         );
-        if flip_scale >= 0.35 {
-            draw_circle(
-                table_x + 20.0,
-                body_top + 24.0,
-                4.5,
-                shade_color(dot_color, flip_shade),
-            );
-            draw_text_ex(
-                empty_text,
-                table_x + 34.0,
-                body_top + 31.0,
-                TextParams {
-                    font: Some(theme.sans),
-                    font_size: 20,
-                    color: shade_color(base_color, flip_shade),
-                    ..Default::default()
-                },
-            );
-        }
         return;
     }
 
-    let col_header_h = 24.0;
     draw_rectangle(
-        table_x,
+        0.0,
         body_top,
-        table_w,
-        col_header_h,
-        shade_color(palette::PANEL, flip_shade),
+        card_w,
+        STANDINGS_COL_HEADER_HEIGHT,
+        palette::GLASS_CARD,
     );
     draw_line(
-        table_x,
-        body_top + col_header_h,
-        table_x + table_w,
-        body_top + col_header_h,
+        0.0,
+        body_top + STANDINGS_COL_HEADER_HEIGHT,
+        card_w,
+        body_top + STANDINGS_COL_HEADER_HEIGHT,
         1.0,
-        shade_color(palette::RULE, flip_shade),
+        palette::RULE,
     );
 
-    let table_right = table_x + table_w - 14.0;
-    let pts_pill_w = 54.0;
+    let table_right = card_w - 16.0;
+    let pts_pill_w = 56.0;
     let pts_x = table_right - pts_pill_w;
     let gd_right_x = pts_x - 18.0;
     let played_right_x = gd_right_x - 58.0;
-    let pos_x = table_x + 14.0;
-    let team_x = table_x + 52.0;
-    let show_text = standings_show_text(flip_scale, table_w);
+    let pos_x = 16.0;
+    let team_x = 54.0;
+    let header_y = body_top + 16.0;
 
-    if show_text {
-        let muted = shade_color(palette::MUTED, flip_shade);
-        let header_y = body_top + 16.0;
-        for (label, x) in [("#", pos_x), ("TEAM", team_x)] {
-            draw_text_ex(
-                label,
-                x,
-                header_y,
-                TextParams {
-                    font: Some(theme.sans),
-                    font_size: 12,
-                    color: muted,
-                    ..Default::default()
-                },
-            );
-        }
-        let p_w = measure_text("P", Some(theme.sans), 12, 1.0).width;
+    for (label, x) in [("#", pos_x), ("TEAM", team_x)] {
         draw_text_ex(
-            "P",
-            played_right_x - p_w,
+            label,
+            x,
             header_y,
             TextParams {
                 font: Some(theme.sans),
                 font_size: 12,
-                color: muted,
-                ..Default::default()
-            },
-        );
-        let gd_w = measure_text("GD", Some(theme.sans), 12, 1.0).width;
-        draw_text_ex(
-            "GD",
-            gd_right_x - gd_w,
-            header_y,
-            TextParams {
-                font: Some(theme.sans),
-                font_size: 12,
-                color: muted,
-                ..Default::default()
-            },
-        );
-        let pts_hdr_w = measure_text("PTS", Some(theme.sans), 12, 1.0).width;
-        draw_text_ex(
-            "PTS",
-            pts_x + (pts_pill_w - pts_hdr_w) * 0.5,
-            header_y,
-            TextParams {
-                font: Some(theme.sans),
-                font_size: 12,
-                color: muted,
+                color: palette::MUTED,
                 ..Default::default()
             },
         );
     }
+    let p_w = measure_text("P", Some(theme.sans), 12, 1.0).width;
+    draw_text_ex(
+        "P",
+        played_right_x - p_w,
+        header_y,
+        TextParams {
+            font: Some(theme.sans),
+            font_size: 12,
+            color: palette::MUTED,
+            ..Default::default()
+        },
+    );
+    let gd_w = measure_text("GD", Some(theme.sans), 12, 1.0).width;
+    draw_text_ex(
+        "GD",
+        gd_right_x - gd_w,
+        header_y,
+        TextParams {
+            font: Some(theme.sans),
+            font_size: 12,
+            color: palette::MUTED,
+            ..Default::default()
+        },
+    );
+    let pts_hdr_w = measure_text("PTS", Some(theme.sans), 12, 1.0).width;
+    draw_text_ex(
+        "PTS",
+        pts_x + (pts_pill_w - pts_hdr_w) * 0.5,
+        header_y,
+        TextParams {
+            font: Some(theme.sans),
+            font_size: 12,
+            color: palette::MUTED,
+            ..Default::default()
+        },
+    );
 
-    let visible_rows: Vec<&StandingsRow> = rows.iter().take(MAX_STANDINGS_ROWS_PER_PANEL).collect();
     let total_rows = rows.len();
-    let mut row_y = body_top + col_header_h;
+    let mut row_y = body_top + STANDINGS_COL_HEADER_HEIGHT;
 
     for (idx, row) in visible_rows.iter().enumerate() {
+        if row_y + STANDINGS_ROW_HEIGHT > card_h {
+            break;
+        }
         if idx % 2 == 1 {
             draw_rectangle(
-                table_x,
+                0.0,
                 row_y,
-                table_w,
+                card_w,
                 STANDINGS_ROW_HEIGHT,
-                shade_color(palette::CARD_ALT, flip_shade),
+                palette::GLASS_ROW_ALT,
             );
         }
 
@@ -1621,122 +1862,186 @@ pub fn render_standings_panel_rich(
             StandingsZone::MidTable => None,
         };
         if let Some(accent) = zone_accent {
-            draw_rectangle(
-                table_x,
-                row_y,
-                4.0,
-                STANDINGS_ROW_HEIGHT,
-                shade_color(accent, flip_shade),
-            );
+            draw_rectangle(0.0, row_y, 4.0, STANDINGS_ROW_HEIGHT, accent);
         }
 
-        if show_text {
-            let text_y = row_y + 19.0;
-            let row_text_color = shade_color(base_color, flip_shade);
-            let pos_color = zone_accent
-                .map(|accent| shade_color(accent, flip_shade))
-                .unwrap_or_else(|| shade_color(palette::MUTED, flip_shade));
+        let text_y = row_y + 22.0;
+        let pos_color = zone_accent.unwrap_or(palette::MUTED);
+        let pos_text = format!("{:>2}", row.position);
+        draw_text_ex(
+            &pos_text,
+            pos_x,
+            text_y,
+            TextParams {
+                font: Some(theme.mono),
+                font_size: 16,
+                color: pos_color,
+                ..Default::default()
+            },
+        );
 
-            let pos_text = format!("{:>2}", row.position);
-            draw_text_ex(
-                &pos_text,
-                pos_x,
-                text_y,
-                TextParams {
-                    font: Some(theme.mono),
-                    font_size: 16,
-                    color: pos_color,
-                    ..Default::default()
-                },
-            );
+        let team_max_w = (played_right_x - 36.0 - team_x).max(0.0);
+        let team_text = truncate_text_to_width(&row.team, team_max_w, theme.sans, 17);
+        draw_text_ex(
+            &team_text,
+            team_x,
+            text_y,
+            TextParams {
+                font: Some(theme.sans),
+                font_size: 17,
+                color: base_color,
+                ..Default::default()
+            },
+        );
 
-            let team_max_w = (played_right_x - 36.0 - team_x).max(0.0);
-            let team_text = truncate_text_to_width(&row.team, team_max_w, theme.sans, 17);
-            draw_text_ex(
-                &team_text,
-                team_x,
-                text_y,
-                TextParams {
-                    font: Some(theme.sans),
-                    font_size: 17,
-                    color: row_text_color,
-                    ..Default::default()
-                },
-            );
+        let played_text = format!("{}", row.played);
+        let played_w = measure_text(&played_text, Some(theme.mono), 16, 1.0).width;
+        draw_text_ex(
+            &played_text,
+            played_right_x - played_w,
+            text_y,
+            TextParams {
+                font: Some(theme.mono),
+                font_size: 16,
+                color: palette::MUTED,
+                ..Default::default()
+            },
+        );
 
-            let played_text = format!("{}", row.played);
-            let played_w = measure_text(&played_text, Some(theme.mono), 16, 1.0).width;
-            draw_text_ex(
-                &played_text,
-                played_right_x - played_w,
-                text_y,
-                TextParams {
-                    font: Some(theme.mono),
-                    font_size: 16,
-                    color: shade_color(palette::MUTED, flip_shade),
-                    ..Default::default()
-                },
-            );
+        let gd_text = format!("{:+}", row.goal_difference);
+        let gd_w = measure_text(&gd_text, Some(theme.mono), 16, 1.0).width;
+        let gd_color = if is_stale {
+            base_color
+        } else if row.goal_difference > 0 {
+            palette::OK
+        } else if row.goal_difference < 0 {
+            palette::ALERT
+        } else {
+            palette::MUTED
+        };
+        draw_text_ex(
+            &gd_text,
+            gd_right_x - gd_w,
+            text_y,
+            TextParams {
+                font: Some(theme.mono),
+                font_size: 16,
+                color: gd_color,
+                ..Default::default()
+            },
+        );
 
-            let gd_text = format!("{:+}", row.goal_difference);
-            let gd_w = measure_text(&gd_text, Some(theme.mono), 16, 1.0).width;
-            let gd_color = if is_stale {
-                row_text_color
-            } else if row.goal_difference > 0 {
-                shade_color(palette::OK, flip_shade)
-            } else if row.goal_difference < 0 {
-                shade_color(palette::ALERT, flip_shade)
-            } else {
-                shade_color(palette::MUTED, flip_shade)
-            };
-            draw_text_ex(
-                &gd_text,
-                gd_right_x - gd_w,
-                text_y,
-                TextParams {
-                    font: Some(theme.mono),
-                    font_size: 16,
-                    color: gd_color,
-                    ..Default::default()
-                },
-            );
-
-            let pts_text = format!("{}", row.points);
-            let (pts_bg, pts_border, pts_text_color) = match zone_accent {
-                Some(accent) if !is_stale => (
-                    with_alpha(shade_color(accent, flip_shade), 0.18),
-                    Some(with_alpha(shade_color(accent, flip_shade), 0.50)),
-                    shade_color(palette::TEXT, flip_shade),
-                ),
-                _ => (
-                    shade_color(palette::SURFACE, flip_shade),
-                    Some(shade_color(palette::RULE, flip_shade)),
-                    row_text_color,
-                ),
-            };
-            draw_pill_badge(
-                pts_x,
-                row_y + 3.0,
-                STANDINGS_ROW_HEIGHT - 6.0,
-                6.0,
-                pts_pill_w,
-                &pts_text,
-                theme.mono,
-                16,
-                pts_bg,
-                pts_border,
-                pts_text_color,
-            );
-        }
+        let pts_text = format!("{}", row.points);
+        let (pts_bg, pts_border, pts_text_color) = match zone_accent {
+            Some(accent) if !is_stale => (
+                with_alpha(accent, 0.18),
+                Some(with_alpha(accent, 0.50)),
+                palette::TEXT,
+            ),
+            _ => (palette::SURFACE, Some(palette::RULE), base_color),
+        };
+        draw_pill_badge(
+            pts_x,
+            row_y + 4.0,
+            STANDINGS_ROW_HEIGHT - 8.0,
+            6.0,
+            pts_pill_w,
+            &pts_text,
+            theme.mono,
+            16,
+            pts_bg,
+            pts_border,
+            pts_text_color,
+        );
 
         row_y += STANDINGS_ROW_HEIGHT;
-        draw_line(
-            table_x,
-            row_y,
-            table_x + table_w,
-            row_y,
-            1.0,
-            shade_color(palette::RULE, flip_shade),
+        draw_line(0.0, row_y, card_w, row_y, 1.0, palette::RULE);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_standings_panel_3d(
+    ctx: StandingsRenderContext<'_>,
+    state: &StandingsPanelState,
+    previous_state: Option<(&StandingsRenderContext<'_>, &StandingsPanelState)>,
+    top: f32,
+    pointer: Option<(f32, f32)>,
+    surfaces: &mut PanelSurfaceCache,
+    theme: &Theme,
+) {
+    use macroquad::window::{screen_dpi_scale, screen_height, screen_width};
+
+    let card_x = 12.0;
+    let card_w = (screen_width() - 24.0).max(1.0);
+    let available_h = (screen_height() - top - 32.0).max(STANDINGS_MIN_CARD_HEIGHT);
+    let is_flipping = ctx.flip.is_some_and(PanelFlipTransition::is_animating);
+
+    let active_h = standings_card_height(state, available_h);
+    let card_h = if is_flipping && let Some((_, prev_state)) = previous_state {
+        active_h.max(standings_card_height(prev_state, available_h))
+    } else {
+        active_h
+    };
+
+    let pointer_norm = normalized_pointer_in_rect(
+        pointer,
+        HitRect {
+            x: card_x,
+            y: top,
+            width: card_w,
+            height: card_h,
+        },
+    );
+    let time_s = macroquad::time::get_time() as f32;
+    let pose_flip = if previous_state.is_some() {
+        ctx.flip
+    } else {
+        None
+    };
+    let pose = standings_card_3d_pose(time_s, pose_flip, pointer_norm);
+    let dpi = screen_dpi_scale();
+
+    let clear_color = opaque_glass_panel_color();
+
+    if is_flipping && let Some((prev_ctx, prev_state)) = previous_state {
+        if let (Some(front), Some(back)) = (
+            surfaces.acquire(PanelSurfaceKey::StandingsFront, card_w, card_h, dpi),
+            surfaces.acquire(PanelSurfaceKey::StandingsBack, card_w, card_h, dpi),
+        ) {
+            render_into_panel_target(&front, card_w, card_h, clear_color, |w, h| {
+                draw_standings_panel_surface(*prev_ctx, prev_state, w, h, theme);
+            });
+            render_into_panel_target(&back, card_w, card_h, clear_color, |w, h| {
+                draw_standings_panel_surface(ctx, state, w, h, theme);
+            });
+            render_textured_slab_3d(
+                theme.shaders,
+                front.texture,
+                Some(back.texture),
+                pose,
+                time_s,
+                card_x,
+                top,
+                card_w,
+                card_h,
+            );
+        }
+    } else if let Some(front) =
+        surfaces.acquire(PanelSurfaceKey::StandingsFront, card_w, card_h, dpi)
+    {
+        render_into_panel_target(&front, card_w, card_h, clear_color, |w, h| {
+            draw_standings_panel_surface(ctx, state, w, h, theme);
+        });
+        render_textured_slab_3d(
+            theme.shaders,
+            front.texture,
+            None,
+            pose,
+            time_s,
+            card_x,
+            top,
+            card_w,
+            card_h,
         );
     }
 }
@@ -1816,7 +2121,12 @@ pub fn render_screensaver_view_rich(
     let screen_w = screen_width();
     let screen_h = screen_height();
 
-    render_screensaver_backdrop_3d(macroquad::time::get_time() as f32, screen_w, screen_h);
+    render_screensaver_backdrop_3d_shaded(
+        theme.shaders,
+        macroquad::time::get_time() as f32,
+        screen_w,
+        screen_h,
+    );
 
     let (x, y, width, height) = screensaver_clock_rect(screen_w, screen_h);
 
@@ -1836,7 +2146,7 @@ pub fn render_screensaver_view_rich(
         },
     );
 
-    render_split_flap_clock_3d(split_flap, x, y, width, height);
+    render_split_flap_clock_3d_shaded(theme.shaders, split_flap, x, y, width, height);
 
     let hint = "Focus mode · tap anywhere to peek";
     let hint_dims = measure_text(hint, Some(theme.sans), 20, 1.0);
@@ -3135,15 +3445,6 @@ mod tests {
     }
 
     #[test]
-    fn standings_show_text_requires_both_flip_scale_and_minimum_table_width() {
-        assert!(standings_show_text(0.45, 320.0));
-        assert!(standings_show_text(1.0, 600.0));
-        assert!(!standings_show_text(0.44, 600.0));
-        assert!(!standings_show_text(0.45, 319.9));
-        assert!(!standings_show_text(1.0, 280.0));
-    }
-
-    #[test]
     fn stale_standings_hit_region_matches_48px_header_bar_height_exactly() {
         use crate::touch::TouchTarget;
 
@@ -3186,6 +3487,216 @@ mod tests {
                 panel_count: 2,
                 current_index: 0,
             })
+        );
+    }
+
+    #[test]
+    fn diorama_viewport_rect_matches_solar_stage_bounds_and_clamps_width() {
+        let rect = diorama_viewport_rect(1200.0, 500.0);
+        assert_eq!(
+            rect,
+            HitRect {
+                x: 20.0,
+                y: 506.0,
+                width: 1160.0,
+                height: 174.0,
+            }
+        );
+        assert!(rect.contains(20.0, 506.0));
+        assert!(rect.contains(600.0, 600.0));
+        assert!(!rect.contains(19.9, 506.0));
+        assert!(!rect.contains(20.0, 505.9));
+        assert!(!rect.contains(1180.0, 600.0));
+        assert!(!rect.contains(600.0, 680.0));
+
+        let narrow = diorama_viewport_rect(20.0, 100.0);
+        assert_eq!(narrow.width, 1.0);
+        assert_eq!(narrow.height, 174.0);
+    }
+
+    #[test]
+    fn select_diorama_pointer_prioritizes_touch_in_rect_and_falls_back_to_mouse() {
+        let rect = diorama_viewport_rect(1200.0, 500.0);
+
+        assert_eq!(
+            select_diorama_pointer(&[(10.0, 10.0), (400.0, 560.0)], None, rect),
+            (400.0, 560.0, true, true)
+        );
+        assert_eq!(
+            select_diorama_pointer(&[(10.0, 10.0)], Some((400.0, 560.0)), rect),
+            (10.0, 10.0, true, false)
+        );
+        assert_eq!(
+            select_diorama_pointer(&[], Some((400.0, 560.0)), rect),
+            (400.0, 560.0, true, true)
+        );
+        assert_eq!(
+            select_diorama_pointer(&[], Some((400.0, 40.0)), rect),
+            (400.0, 40.0, true, false)
+        );
+        assert_eq!(
+            select_diorama_pointer(&[], None, rect),
+            (0.0, 0.0, false, false)
+        );
+    }
+
+    #[test]
+    fn normalized_pointer_in_rect_maps_interior_points_and_rejects_outside_or_invalid() {
+        let rect = HitRect {
+            x: 100.0,
+            y: 200.0,
+            width: 400.0,
+            height: 200.0,
+        };
+
+        let center = normalized_pointer_in_rect(Some((300.0, 300.0)), rect).expect("center inside");
+        assert!(center.0.abs() < 1e-6);
+        assert!(center.1.abs() < 1e-6);
+
+        let top_left =
+            normalized_pointer_in_rect(Some((100.0, 200.0)), rect).expect("top-left inside");
+        assert!((top_left.0 - (-1.0)).abs() < 1e-6);
+        assert!((top_left.1 - (-1.0)).abs() < 1e-6);
+
+        let quarter =
+            normalized_pointer_in_rect(Some((400.0, 250.0)), rect).expect("quarter inside");
+        assert!((quarter.0 - 0.5).abs() < 1e-6);
+        assert!((quarter.1 - (-0.5)).abs() < 1e-6);
+
+        assert_eq!(normalized_pointer_in_rect(None, rect), None);
+        assert_eq!(normalized_pointer_in_rect(Some((99.9, 300.0)), rect), None);
+        assert_eq!(normalized_pointer_in_rect(Some((500.0, 300.0)), rect), None);
+        assert_eq!(normalized_pointer_in_rect(Some((300.0, 400.0)), rect), None);
+        assert_eq!(
+            normalized_pointer_in_rect(Some((f32::NAN, 300.0)), rect),
+            None
+        );
+
+        let zero_rect = HitRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 100.0,
+        };
+        assert_eq!(
+            normalized_pointer_in_rect(Some((0.0, 50.0)), zero_rect),
+            None
+        );
+    }
+
+    #[test]
+    fn departures_card_3d_pose_applies_breathing_phase_hover_tilt_and_expand_lift() {
+        let base_a = departures_card_3d_pose(1.25, 0, false, None);
+        let base_b = departures_card_3d_pose(1.25, 1, false, None);
+        assert!(base_a.pitch_rad.abs() <= 0.025 + 1e-6);
+        assert!(base_a.yaw_rad.abs() <= 0.035 + 1e-6);
+        assert!((base_a.depth_thickness - 0.055).abs() < 1e-6);
+        assert!((base_a.lift_z - 0.02).abs() < 1e-6);
+        assert!(
+            (base_a.pitch_rad - base_b.pitch_rad).abs() > 1e-3
+                || (base_a.yaw_rad - base_b.yaw_rad).abs() > 1e-3
+        );
+
+        let expanded = departures_card_3d_pose(1.25, 0, true, None);
+        assert!((expanded.lift_z - 0.075).abs() < 1e-6);
+        assert!((expanded.depth_thickness - 0.055).abs() < 1e-6);
+
+        let hovered = departures_card_3d_pose(1.25, 0, false, Some((1.0, -1.0)));
+        assert!((hovered.yaw_rad - (base_a.yaw_rad + 0.065)).abs() < 1e-6);
+        assert!((hovered.pitch_rad - (base_a.pitch_rad - 0.045)).abs() < 1e-6);
+
+        let sanitized =
+            departures_card_3d_pose(f32::NAN, 0, false, Some((f32::NAN, f32::INFINITY)));
+        assert!(sanitized.pitch_rad.is_finite());
+        assert!(sanitized.yaw_rad.is_finite());
+        assert!(sanitized.depth_thickness.is_finite());
+        assert!(sanitized.lift_z.is_finite());
+    }
+
+    #[test]
+    fn standings_card_3d_pose_flips_180_degrees_with_forward_lift_and_settles_with_hover() {
+        let settled = standings_card_3d_pose(2.0, None, None);
+        assert!((settled.lift_z - 0.02).abs() < 1e-6);
+        assert!((settled.depth_thickness - 0.062).abs() < 1e-6);
+        assert!(settled.pitch_rad.abs() <= 0.03);
+        assert!(settled.yaw_rad.abs() <= 0.04);
+
+        let hovered = standings_card_3d_pose(2.0, None, Some((1.0, 1.0)));
+        assert!(hovered.yaw_rad > settled.yaw_rad + 0.03);
+        assert!(hovered.pitch_rad > settled.pitch_rad + 0.02);
+
+        let mut flip = PanelFlipTransition::new("allsvenskan");
+        let settled_with_flip = standings_card_3d_pose(2.0, Some(&flip), None);
+        assert_eq!(settled_with_flip, settled);
+
+        flip.update("serie-a", 0.0);
+        let flip_start = standings_card_3d_pose(2.0, Some(&flip), Some((1.0, 1.0)));
+        assert!(flip_start.yaw_rad.abs() < 1e-6);
+        assert!(flip_start.pitch_rad.abs() < 1e-6);
+        assert!(flip_start.lift_z.abs() < 1e-6);
+        assert!((flip_start.depth_thickness - 0.068).abs() < 1e-6);
+
+        flip.update("serie-a", crate::scene3d::PANEL_FLIP_DURATION_SECONDS * 0.5);
+        let flip_mid = standings_card_3d_pose(2.0, Some(&flip), Some((1.0, 1.0)));
+        let expected_angle = flip.flip_angle_rad();
+        assert!((flip_mid.yaw_rad - expected_angle).abs() < 1e-6);
+        assert!((flip_mid.pitch_rad - 0.05 * expected_angle.sin()).abs() < 1e-6);
+        assert!((flip_mid.lift_z - 0.14 * expected_angle.sin()).abs() < 1e-6);
+        assert!((flip_mid.depth_thickness - 0.068).abs() < 1e-6);
+        assert!(flip_mid.lift_z > 0.13);
+    }
+
+    #[test]
+    fn standings_card_height_computes_exact_row_budget_and_clamps_safely() {
+        assert_eq!(
+            standings_card_height(&StandingsPanelState::Unavailable, 800.0),
+            120.0
+        );
+        assert_eq!(
+            standings_card_height(&StandingsPanelState::Fresh(Vec::new()), 800.0),
+            120.0
+        );
+
+        let eight_rows: Vec<_> = (1..=8)
+            .map(|pos| standings_row(pos, &format!("Team {pos}"), 40 - pos as i32))
+            .collect();
+        assert_eq!(
+            standings_card_height(&StandingsPanelState::Fresh(eight_rows), 1000.0),
+            350.0
+        );
+
+        let five_rows: Vec<_> = (1..=5)
+            .map(|pos| standings_row(pos, &format!("Team {pos}"), 40 - pos as i32))
+            .collect();
+        assert_eq!(
+            standings_card_height(
+                &StandingsPanelState::Stale {
+                    rows: five_rows,
+                    age: Duration::hours(3),
+                },
+                1000.0
+            ),
+            254.0
+        );
+
+        let thirty_rows: Vec<_> = (1..=30)
+            .map(|pos| standings_row(pos, &format!("Team {pos}"), 100 - pos as i32))
+            .collect();
+        assert_eq!(
+            standings_card_height(&StandingsPanelState::Fresh(thirty_rows.clone()), 2000.0),
+            862.0
+        );
+        assert_eq!(
+            standings_card_height(&StandingsPanelState::Fresh(thirty_rows.clone()), 300.0),
+            300.0
+        );
+        assert_eq!(
+            standings_card_height(&StandingsPanelState::Fresh(thirty_rows.clone()), 60.0),
+            120.0
+        );
+        assert_eq!(
+            standings_card_height(&StandingsPanelState::Fresh(thirty_rows), f32::NAN),
+            120.0
         );
     }
 }
