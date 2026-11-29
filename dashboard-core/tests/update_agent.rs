@@ -13,6 +13,9 @@ fn release(version: &str) -> ReleaseAssets {
     }
 }
 
+const SOME_DIGEST: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+const OTHER_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd";
+
 #[test]
 fn parses_the_github_latest_release_response_shape() {
     let json = r#"{
@@ -44,9 +47,22 @@ fn rejects_a_release_response_missing_the_digest_asset() {
 
 #[test]
 fn parses_the_hex_digest_out_of_a_sha256sum_line() {
-    let line = "abc123\n";
-    let digest = parse_sha256sum_digest(line).expect("must parse");
-    assert_eq!(digest, "abc123");
+    let line = format!("{SOME_DIGEST}  bundle.tar.gz\n");
+    let digest = parse_sha256sum_digest(&line).expect("must parse");
+    assert_eq!(digest, SOME_DIGEST);
+
+    let upper = format!("{}\n", SOME_DIGEST.to_ascii_uppercase());
+    assert_eq!(
+        parse_sha256sum_digest(&upper).expect("must parse and normalize case"),
+        SOME_DIGEST
+    );
+}
+
+#[test]
+fn rejects_a_token_that_is_not_a_well_formed_sha256_hex_digest() {
+    assert!(parse_sha256sum_digest("abc123\n").is_err());
+    assert!(parse_sha256sum_digest("").is_err());
+    assert!(parse_sha256sum_digest(&format!("{SOME_DIGEST}zz")).is_err());
 }
 
 #[test]
@@ -107,11 +123,29 @@ fn a_bundle_whose_digest_matches_the_published_digest_is_staged() {
         candidate_version: Some("v1.1.0".to_string()),
         ..UpdateAgentState::starting_at("v1.0.0")
     };
-    let (next, outcome) =
-        dashboard_core::update_agent::stage_if_digest_matches(&state, "deadbeef", "deadbeef");
+    let (next, outcome) = dashboard_core::update_agent::stage_if_digest_matches(
+        &state,
+        SOME_DIGEST,
+        SOME_DIGEST,
+    );
     assert_eq!(outcome, DigestOutcome::Verified);
     assert_eq!(next.status, UpdateAgentStatus::Staged);
-    assert_eq!(next.candidate_digest, Some("deadbeef".to_string()));
+    assert_eq!(next.candidate_digest, Some(SOME_DIGEST.to_string()));
+}
+
+#[test]
+fn digest_comparison_is_case_insensitive_but_stores_it_normalized() {
+    let state = UpdateAgentState {
+        candidate_version: Some("v1.1.0".to_string()),
+        ..UpdateAgentState::starting_at("v1.0.0")
+    };
+    let (next, outcome) = dashboard_core::update_agent::stage_if_digest_matches(
+        &state,
+        &SOME_DIGEST.to_ascii_uppercase(),
+        SOME_DIGEST,
+    );
+    assert_eq!(outcome, DigestOutcome::Verified);
+    assert_eq!(next.candidate_digest, Some(SOME_DIGEST.to_string()));
 }
 
 #[test]
@@ -120,12 +154,47 @@ fn a_bundle_whose_digest_does_not_match_is_never_staged() {
         candidate_version: Some("v1.1.0".to_string()),
         ..UpdateAgentState::starting_at("v1.0.0")
     };
-    let (next, outcome) =
-        dashboard_core::update_agent::stage_if_digest_matches(&state, "deadbeef", "not-a-match");
+    let (next, outcome) = dashboard_core::update_agent::stage_if_digest_matches(
+        &state,
+        SOME_DIGEST,
+        OTHER_DIGEST,
+    );
     assert_eq!(outcome, DigestOutcome::Mismatch);
     assert_eq!(next.status, UpdateAgentStatus::Idle);
     assert_eq!(next.candidate_version, None);
     assert_eq!(next.candidate_digest, None);
+}
+
+#[test]
+fn malformed_or_empty_digests_never_match_each_other() {
+    let state = UpdateAgentState {
+        candidate_version: Some("v1.1.0".to_string()),
+        ..UpdateAgentState::starting_at("v1.0.0")
+    };
+    let (_, outcome) =
+        dashboard_core::update_agent::stage_if_digest_matches(&state, "", "");
+    assert_eq!(outcome, DigestOutcome::Mismatch);
+
+    let (_, outcome) = dashboard_core::update_agent::stage_if_digest_matches(
+        &state,
+        "not-hex-and-too-short",
+        "not-hex-and-too-short",
+    );
+    assert_eq!(outcome, DigestOutcome::Mismatch);
+}
+
+#[test]
+fn a_matching_digest_with_no_candidate_version_is_never_staged() {
+    let state = UpdateAgentState::starting_at("v1.0.0");
+    assert_eq!(state.candidate_version, None);
+
+    let (next, outcome) = dashboard_core::update_agent::stage_if_digest_matches(
+        &state,
+        SOME_DIGEST,
+        SOME_DIGEST,
+    );
+    assert_eq!(outcome, DigestOutcome::Mismatch);
+    assert_eq!(next.status, UpdateAgentStatus::Idle);
 }
 
 #[test]
