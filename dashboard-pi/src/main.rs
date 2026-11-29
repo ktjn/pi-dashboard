@@ -5,11 +5,12 @@ use dashboard_core::departures::{
     DepartureFetchError, DeparturesBoard, DeparturesPanelState, DeparturesSource, DeviationsSource,
     RawDeparture, RawDeviation, parse_sl_departures_response, parse_sl_deviations_response,
 };
-use dashboard_core::flat::{FlatDashboardFrame, render_flat_dashboard, use_night_palette};
+use dashboard_core::flat::{
+    DESIGN_WIDTH, FlatDashboardFrame, Viewport, render_flat_dashboard, use_night_palette,
+};
 use dashboard_core::render::{
     ScreensaverScene, StandingsRenderContext, StationHeaderMeta, StationLayoutInput,
-    compute_dashboard_layout, hit_test, render_calendar_availability_note,
-    render_screensaver_view_rich, weather_precip_probability,
+    compute_dashboard_layout, hit_test, render_screensaver_view_rich, weather_precip_probability,
 };
 use dashboard_core::scene3d::{SplitFlapBoard, compute_solar_scene};
 use dashboard_core::schedule::{
@@ -1361,8 +1362,9 @@ async fn main() {
                     })
                     .collect();
 
+                let viewport = Viewport::from_screen();
                 let mut layout = compute_dashboard_layout(
-                    macroquad::window::screen_width(),
+                    DESIGN_WIDTH,
                     matches!(weather_state, WeatherPanelState::Stale { .. }),
                     &station_inputs,
                     current_touch.expanded_departure.as_deref(),
@@ -1375,6 +1377,7 @@ async fn main() {
                 if !frame_taps.is_empty() {
                     let mut touched = false;
                     for (tap_x, tap_y) in frame_taps {
+                        let (tap_x, tap_y) = viewport.to_logical(tap_x, tap_y);
                         if let Some(target) = hit_test(&layout, tap_x, tap_y) {
                             let (next_touch, effects) = apply_touch(
                                 &current_touch,
@@ -1407,7 +1410,7 @@ async fn main() {
                             .expect("standings board mutex poisoned")
                             .competition_state(active_competition_id, now_utc);
                         layout = compute_dashboard_layout(
-                            macroquad::window::screen_width(),
+                            DESIGN_WIDTH,
                             matches!(weather_state, WeatherPanelState::Stale { .. }),
                             &station_inputs,
                             current_touch.expanded_departure.as_deref(),
@@ -1448,17 +1451,14 @@ async fn main() {
                                 .as_deref(),
                         },
                         standings_state: &standings_state,
+                        viewport,
+                        calendar_availability: board_config
+                            .screensaver
+                            .is_some()
+                            .then_some(&calendar_availability),
                     },
                     &theme,
                 );
-
-                if board_config.screensaver.is_some() {
-                    render_calendar_availability_note(
-                        &calendar_availability,
-                        macroquad::window::screen_height() - 20.0,
-                        &theme,
-                    );
-                }
             }
             Err(error) => eprintln!("clock computation failed: {error}"),
         }

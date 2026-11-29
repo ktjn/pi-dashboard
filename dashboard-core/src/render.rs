@@ -747,6 +747,7 @@ pub fn format_calendar_availability_note(availability: &CalendarAvailability) ->
 pub fn render_calendar_availability_note(
     availability: &CalendarAvailability,
     y: f32,
+    scale: f32,
     theme: &Theme,
 ) {
     use macroquad::text::{TextParams, draw_text_ex};
@@ -754,11 +755,11 @@ pub fn render_calendar_availability_note(
     if let Some(note) = format_calendar_availability_note(availability) {
         draw_text_ex(
             &note,
-            SCREEN_MARGIN_X,
+            SCREEN_MARGIN_X * scale,
             y,
             TextParams {
                 font: Some(theme.sans),
-                font_size: 30,
+                font_size: (30.0 * scale).round().max(12.0) as u16,
                 color: palette::MUTED,
                 ..Default::default()
             },
@@ -828,6 +829,9 @@ pub fn render_screensaver_view_rich(
     let screen_w = screen_width();
     let screen_h = screen_height();
     let time_s = macroquad::time::get_time();
+    // Text and fixed gaps scale with the window like the glance view does.
+    let k = crate::flat::Viewport::new(screen_w, screen_h).scale;
+    let font = |size: f32| (size * k).round().max(12.0) as u16;
 
     match scene {
         Some(scene) => render_dashboard_sky_backdrop_3d(
@@ -844,16 +848,16 @@ pub fn render_screensaver_view_rich(
     let (x, y, width, height) = screensaver_clock_rect(screen_w, screen_h, scene.is_some());
 
     let date = format_local_date(clock);
-    let date_dims = measure_text(&date, Some(theme.sans), 44, 1.0);
+    let date_dims = measure_text(&date, Some(theme.sans), font(44.0), 1.0);
     let date_x = centered_text_x(screen_w, date_dims.width);
-    let date_y = (y - 40.0).max(48.0);
+    let date_y = (y - 40.0 * k).max(48.0 * k);
     draw_text_ex(
         &date,
         date_x,
         date_y,
         TextParams {
             font: Some(theme.sans),
-            font_size: 44,
+            font_size: font(44.0),
             color: palette::TEXT,
             ..Default::default()
         },
@@ -863,10 +867,10 @@ pub fn render_screensaver_view_rich(
 
     let mut content_bottom = y + height;
     if let Some(scene) = scene {
-        let stage_x = SCREEN_MARGIN_X;
-        let stage_y = content_bottom + 120.0;
-        let stage_w = (screen_w - 2.0 * SCREEN_MARGIN_X).max(1.0);
-        let stage_h = (screen_h - stage_y - 200.0).clamp(1.0, 620.0);
+        let stage_x = SCREEN_MARGIN_X * k;
+        let stage_y = content_bottom + 120.0 * k;
+        let stage_w = (screen_w - 2.0 * SCREEN_MARGIN_X * k).max(1.0);
+        let stage_h = (screen_h - stage_y - 200.0 * k).clamp(1.0, 620.0 * k);
         render_solar_diorama_3d_shaded(
             theme.shaders,
             scene.solar,
@@ -882,22 +886,22 @@ pub fn render_screensaver_view_rich(
     }
 
     let hint = "Focus mode · tap anywhere to peek";
-    let hint_dims = measure_text(hint, Some(theme.sans), 32, 1.0);
+    let hint_dims = measure_text(hint, Some(theme.sans), font(32.0), 1.0);
     let hint_x = centered_text_x(screen_w, hint_dims.width);
-    let hint_y = (content_bottom + 80.0).min(screen_h - 80.0);
+    let hint_y = (content_bottom + 80.0 * k).min(screen_h - 80.0 * k);
     draw_text_ex(
         hint,
         hint_x,
         hint_y,
         TextParams {
             font: Some(theme.sans),
-            font_size: 32,
+            font_size: font(32.0),
             color: palette::TEXT,
             ..Default::default()
         },
     );
 
-    render_calendar_availability_note(availability, screen_h - 32.0, theme);
+    render_calendar_availability_note(availability, screen_h - 32.0 * k, k, theme);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

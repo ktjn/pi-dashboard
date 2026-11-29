@@ -5,11 +5,12 @@ use dashboard_core::departures::{
     DEPARTURES_STALE_AFTER, DeparturesBoard, DeparturesPanelState, DeparturesSource,
     DeviationsSource, FixtureDeparturesSource, FixtureDeviationsSource, RawDeparture, RawDeviation,
 };
-use dashboard_core::flat::{FlatDashboardFrame, render_flat_dashboard, use_night_palette};
+use dashboard_core::flat::{
+    DESIGN_WIDTH, FlatDashboardFrame, Viewport, render_flat_dashboard, use_night_palette,
+};
 use dashboard_core::render::{
     ScreensaverScene, StandingsRenderContext, StationHeaderMeta, StationLayoutInput,
-    compute_dashboard_layout, hit_test, render_calendar_availability_note,
-    render_screensaver_view_rich, weather_precip_probability,
+    compute_dashboard_layout, hit_test, render_screensaver_view_rich, weather_precip_probability,
 };
 use dashboard_core::scene3d::{SplitFlapBoard, compute_solar_scene};
 use dashboard_core::schedule::{DisplayState, reconcile};
@@ -559,7 +560,8 @@ async fn main() {
             }
         }
 
-        let screen_width = macroquad::window::screen_width();
+        let viewport = Viewport::from_screen();
+        let screen_width = DESIGN_WIDTH;
         let auto_competition_id = standings_rotation.active_competition(now_utc);
 
         let mut weather_state = weather_store.state(now_utc);
@@ -597,6 +599,7 @@ async fn main() {
 
         let mut state_updated = false;
         for (tap_x, tap_y) in taps {
+            let (tap_x, tap_y) = viewport.to_logical(tap_x, tap_y);
             if let Some(target) = hit_test(&layout, tap_x, tap_y) {
                 let (next_state, effects) = apply_touch(
                     &touch_state,
@@ -683,13 +686,9 @@ async fn main() {
                     followed_team: playground_followed_team(active_competition_id),
                 },
                 standings_state: &standings_state,
+                viewport,
+                calendar_availability: Some(&calendar_availability),
             },
-            &theme,
-        );
-
-        render_calendar_availability_note(
-            &calendar_availability,
-            macroquad::window::screen_height() - 24.0,
             &theme,
         );
 
