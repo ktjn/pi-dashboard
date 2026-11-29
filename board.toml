@@ -32,11 +32,13 @@ competition_code = "ALLSV"
 # /leagues?leagueName=Allsvenskan&countryCode=SE lookup - no API key
 # available in this environment to confirm the real numeric id.
 highlightly_league_id = 113
+followed_team = "Hammarby"
 
 [[competitions]]
 id = "serie-a"
 provider = "football-data-org"
 competition_code = "SA"
+followed_team = "Milan"
 
 [[display_windows]]
 day_type = "weekday"

@@ -10,9 +10,9 @@ use crate::render::{
     CountdownTone, DISRUPTION_LINE_HEIGHT, DashboardLayout, DepartureRowLayout, HEADER_HEIGHT,
     MAX_STANDINGS_ROWS_PER_PANEL, SCREEN_MARGIN_X, STANDINGS_COL_HEADER_HEIGHT,
     STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT, STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT,
-    StandingsRenderContext, StandingsZone, StationCardLayout, StationHeaderMeta,
+    StandingsLine, StandingsRenderContext, StandingsZone, StationCardLayout, StationHeaderMeta,
     classify_standings_zone, countdown_tone, format_daylight_strip, format_following_countdowns,
-    format_local_date, hero_countdown,
+    format_local_date, hero_countdown, select_standings_lines,
 };
 use crate::scene3d::{SolarPhase, SolarSceneState};
 use crate::standings::{StandingsPanelState, StandingsRow};
@@ -860,9 +860,38 @@ fn draw_standings(
 
     let table_top = top + STANDINGS_HEADER_HEIGHT + STANDINGS_COL_HEADER_HEIGHT;
     let visible = standings_rows_that_fit(top, screen_h);
-    for (index, row) in rows.iter().take(visible).enumerate() {
-        let row_y = table_top + index as f32 * STANDINGS_ROW_HEIGHT;
-        draw_rectangle(left, row_y, right - left, 1.0, colors.rule);
+    let teams: Vec<&str> = rows.iter().map(|row| row.team.as_str()).collect();
+    let lines = select_standings_lines(&teams, visible, context.followed_team);
+    for (slot, line) in lines.iter().enumerate() {
+        let row_y = table_top + slot as f32 * STANDINGS_ROW_HEIGHT;
+        let (index, followed) = match *line {
+            StandingsLine::Gap => {
+                draw_text("…", col_team, row_y + 34.0, theme.sans, 34, colors.muted);
+                continue;
+            }
+            StandingsLine::Row { index, followed } => (index, followed),
+        };
+        let row = &rows[index];
+        if followed {
+            fill_rounded_rect(
+                left - 12.0,
+                row_y + 2.0,
+                right - left + 24.0,
+                STANDINGS_ROW_HEIGHT - 4.0,
+                10.0,
+                colors.surface,
+            );
+            fill_rounded_rect(
+                left - 12.0,
+                row_y + 2.0,
+                6.0,
+                STANDINGS_ROW_HEIGHT - 4.0,
+                3.0,
+                colors.warn,
+            );
+        } else {
+            draw_rectangle(left, row_y, right - left, 1.0, colors.rule);
+        }
         let baseline = row_y + 38.0;
         let zone_color = match classify_standings_zone(row.position, rows.len()) {
             StandingsZone::Leader => colors.sun,
@@ -878,8 +907,9 @@ fn draw_standings(
             32,
             zone_color,
         );
-        let team = fit_text(&row.team, col_played - 80.0 - col_team, theme.sans, 34);
-        draw_text(&team, col_team, baseline, theme.sans, 34, colors.text);
+        let team_font = if followed { theme.display } else { theme.sans };
+        let team = fit_text(&row.team, col_played - 80.0 - col_team, team_font, 34);
+        draw_text(&team, col_team, baseline, team_font, 34, colors.text);
         draw_text_right(
             &row.played.to_string(),
             col_played,

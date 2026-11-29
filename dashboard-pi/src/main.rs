@@ -1443,6 +1443,9 @@ async fn main() {
                             active_index,
                             is_paused: current_touch.football_index.is_some(),
                             rotation_progress: standings_rotation.rotation_progress(now_utc),
+                            followed_team: board_config.competitions[active_index]
+                                .followed_team
+                                .as_deref(),
                         },
                         standings_state: &standings_state,
                     },

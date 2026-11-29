@@ -91,6 +91,14 @@ fn resolve_competition_index(
     }
 }
 
+fn playground_followed_team(competition_id: &str) -> Option<&'static str> {
+    match competition_id {
+        ALLSVENSKAN_ID => Some("Hammarby"),
+        SERIE_A_ID => Some("Milan"),
+        _ => None,
+    }
+}
+
 fn playground_stations() -> [Station; 3] {
     [
         Station {
@@ -672,6 +680,7 @@ async fn main() {
                     active_index: active_competition_index,
                     is_paused: touch_state.football_index.is_some(),
                     rotation_progress: standings_rotation.rotation_progress(now_utc),
+                    followed_team: playground_followed_team(active_competition_id),
                 },
                 standings_state: &standings_state,
             },

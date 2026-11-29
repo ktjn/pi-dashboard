@@ -618,9 +618,75 @@ pub struct StandingsRenderContext<'a> {
     pub active_index: usize,
     pub is_paused: bool,
     pub rotation_progress: f32,
+    pub followed_team: Option<&'a str>,
 }
 
 pub const MAX_STANDINGS_ROWS_PER_PANEL: usize = 24;
+
+fn name_words(name: &str) -> Vec<String> {
+    name.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whole-word, case-insensitive match of a configured team against a
+/// provider team name: "Milan" matches "AC Milan" but not
+/// "FC Internazionale Milano"; "Hammarby" matches "Hammarby IF".
+pub fn team_matches(followed: &str, team: &str) -> bool {
+    let wanted = name_words(followed);
+    if wanted.is_empty() {
+        return false;
+    }
+    name_words(team)
+        .windows(wanted.len())
+        .any(|window| window == wanted.as_slice())
+}
+
+/// One visible line of the standings table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandingsLine {
+    /// Index into the provider's rows, and whether it is the followed team.
+    Row { index: usize, followed: bool },
+    /// Rows omitted between the top of the table and the followed team.
+    Gap,
+}
+
+/// Picks `visible` lines from a table: the top of the table, unless the
+/// followed team falls below it, in which case the bottom lines become a
+/// gap followed by the team and its neighbours. Provider order is kept.
+pub fn select_standings_lines(
+    teams: &[&str],
+    visible: usize,
+    followed_team: Option<&str>,
+) -> Vec<StandingsLine> {
+    let followed_index = followed_team
+        .and_then(|followed| teams.iter().position(|team| team_matches(followed, team)));
+    let row = |index: usize| StandingsLine::Row {
+        index,
+        followed: Some(index) == followed_index,
+    };
+    let visible = visible.min(teams.len());
+
+    match followed_index {
+        Some(target) if target >= visible && visible >= 3 => {
+            let tail_start = target - 1;
+            let tail_end = (target + 1).min(teams.len() - 1);
+            let tail_len = tail_end - tail_start + 1;
+            let top_len = visible - 1 - tail_len;
+            let mut lines: Vec<StandingsLine> = (0..top_len).map(row).collect();
+            if tail_start > top_len {
+                lines.push(StandingsLine::Gap);
+            }
+            lines.extend((tail_start..=tail_end).map(row));
+            lines
+        }
+        Some(target) if target >= visible && visible > 0 => {
+            (target + 1 - visible..=target).map(row).collect()
+        }
+        _ => (0..visible).map(row).collect(),
+    }
+}
 
 pub fn format_standings_panel(
     competition_label: &str,
@@ -2226,5 +2292,78 @@ mod tests {
         };
         let card = compute_station_layout(9325, &state, 0.0, None);
         assert_eq!(card.stale_note.as_deref(), Some("updated 4 min ago"));
+    }
+    #[test]
+    fn team_matching_is_whole_word_and_case_insensitive() {
+        assert!(team_matches("Milan", "AC Milan"));
+        assert!(team_matches("milan", "Milan"));
+        assert!(!team_matches("Milan", "FC Internazionale Milano"));
+        assert!(team_matches("Hammarby", "Hammarby IF"));
+        assert!(team_matches("Hammarby IF", "Hammarby IF"));
+        assert!(!team_matches("", "Hammarby IF"));
+    }
+
+    fn lines(selected: &[StandingsLine]) -> Vec<String> {
+        selected
+            .iter()
+            .map(|line| match line {
+                StandingsLine::Row {
+                    index,
+                    followed: true,
+                } => format!("*{index}"),
+                StandingsLine::Row { index, .. } => index.to_string(),
+                StandingsLine::Gap => "…".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn standings_lines_keep_top_of_table_and_highlight_a_visible_followed_team() {
+        let teams = [
+            "Inter", "Napoli", "Atalanta", "Juventus", "Lazio", "AC Milan", "Como",
+        ];
+        assert_eq!(
+            lines(&select_standings_lines(&teams, 6, Some("Milan"))),
+            vec!["0", "1", "2", "3", "4", "*5"]
+        );
+        assert_eq!(
+            lines(&select_standings_lines(&teams, 6, None)),
+            vec!["0", "1", "2", "3", "4", "5"]
+        );
+        assert_eq!(
+            lines(&select_standings_lines(&teams, 6, Some("Bologna"))),
+            vec!["0", "1", "2", "3", "4", "5"]
+        );
+    }
+
+    #[test]
+    fn standings_lines_pull_a_followed_team_below_the_fold_into_view_in_order() {
+        let teams: Vec<String> = (0..16).map(|i| format!("Team {i}")).collect();
+        let mut names: Vec<&str> = teams.iter().map(String::as_str).collect();
+        names[11] = "Hammarby IF";
+        assert_eq!(
+            lines(&select_standings_lines(&names, 6, Some("Hammarby"))),
+            vec!["0", "1", "…", "10", "*11", "12"]
+        );
+
+        names[11] = "Team 11";
+        names[15] = "Hammarby IF";
+        assert_eq!(
+            lines(&select_standings_lines(&names, 6, Some("Hammarby"))),
+            vec!["0", "1", "2", "…", "14", "*15"]
+        );
+
+        names[15] = "Team 15";
+        names[5] = "Hammarby IF";
+        assert_eq!(
+            lines(&select_standings_lines(&names, 5, Some("Hammarby"))),
+            vec!["0", "…", "4", "*5", "6"]
+        );
+
+        assert_eq!(
+            lines(&select_standings_lines(&names, 2, Some("Hammarby"))),
+            vec!["4", "*5"]
+        );
+        assert!(select_standings_lines(&names, 0, Some("Hammarby")).is_empty());
     }
 }

@@ -42,6 +42,8 @@ struct RawCompetition {
     competition_code: String,
     #[serde(default)]
     highlightly_league_id: Option<u32>,
+    #[serde(default)]
+    followed_team: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,6 +197,11 @@ pub struct Competition {
     /// `provider = "highlightly"` competitions; football-data.org uses
     /// `competition_code` directly instead.
     pub highlightly_league_id: Option<u32>,
+    /// Team to highlight and always keep visible in this competition's
+    /// table, matched against provider team names by whole words,
+    /// case-insensitively (`"Milan"` matches "AC Milan" but not
+    /// "FC Internazionale Milano").
+    pub followed_team: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -336,11 +343,21 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
                 "competitions[{index}].highlightly_league_id: is required when provider is highlightly"
             )));
         }
+        let followed_team = match competition.followed_team {
+            Some(team) if team.trim().is_empty() => {
+                return Err(BoardConfigError::Invalid(format!(
+                    "competitions[{index}].followed_team: must not be empty when set"
+                )));
+            }
+            Some(team) => Some(team.trim().to_string()),
+            None => None,
+        };
         competitions.push(Competition {
             id: competition.id,
             provider,
             competition_code: competition.competition_code,
             highlightly_league_id: competition.highlightly_league_id,
+            followed_team,
         });
     }
 
