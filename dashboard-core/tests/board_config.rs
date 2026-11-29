@@ -258,3 +258,46 @@ fn followed_team_is_optional_and_rejected_when_blank() {
     let err = parse_board_config(&blank).unwrap_err();
     assert!(matches!(err, BoardConfigError::Invalid(message) if message.contains("followed_team")));
 }
+
+#[test]
+fn root_board_toml_shows_tables_only_in_season_plus_a_week() {
+    use jiff::civil::date;
+    let config = load_board_config(Path::new("../board.toml")).expect("root board.toml must load");
+    let active = |day| {
+        config
+            .competitions
+            .iter()
+            .filter(|c| c.is_active_on(day))
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>()
+    };
+    // Allsvenskan 04-04..11-08, Serie A 08-22..05-24 (wraps New Year).
+    assert_eq!(active(date(2026, 11, 29)), vec!["serie-a"]);
+    assert_eq!(active(date(2026, 11, 15)), vec!["allsvenskan", "serie-a"]);
+    assert_eq!(active(date(2026, 11, 16)), vec!["serie-a"]);
+    assert_eq!(active(date(2027, 3, 27)), vec!["serie-a"]);
+    assert_eq!(active(date(2027, 3, 28)), vec!["allsvenskan", "serie-a"]);
+    assert_eq!(active(date(2027, 5, 31)), vec!["allsvenskan", "serie-a"]);
+    assert_eq!(active(date(2027, 6, 1)), vec!["allsvenskan"]);
+    assert_eq!(active(date(2026, 6, 21)), vec!["allsvenskan"]);
+    assert_eq!(active(date(2026, 8, 14)), vec!["allsvenskan"]);
+    assert_eq!(active(date(2026, 8, 15)), vec!["allsvenskan", "serie-a"]);
+}
+
+#[test]
+fn season_window_requires_both_ends_and_valid_dates() {
+    let one = fixture("valid.toml").replace(
+        "competition_code = \"SA\"",
+        "competition_code = \"SA\"\nseason_start = \"08-22\"",
+    );
+    assert!(
+        matches!(parse_board_config(&one), Err(BoardConfigError::Invalid(m)) if m.contains("together"))
+    );
+    let bad = fixture("valid.toml").replace(
+        "competition_code = \"SA\"",
+        "competition_code = \"SA\"\nseason_start = \"13-01\"\nseason_end = \"05-24\"",
+    );
+    assert!(
+        matches!(parse_board_config(&bad), Err(BoardConfigError::Invalid(m)) if m.contains("season_start"))
+    );
+}

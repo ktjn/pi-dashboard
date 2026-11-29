@@ -1,4 +1,6 @@
-use dashboard_core::board_config::{MatchType, ScreensaverRule, Station, TransitMode};
+use dashboard_core::board_config::{
+    MatchType, ScreensaverRule, SeasonWindow, Station, TransitMode,
+};
 use dashboard_core::clock::local_clock;
 use dashboard_core::daylight::daylight_window;
 use dashboard_core::departures::{
@@ -34,7 +36,6 @@ use dashboard_core::weather::{
 use jiff::civil::Date;
 use std::collections::HashMap;
 use time::Duration;
-use time::macros::datetime;
 
 const STOCKHOLM_LAT: f64 = 59.3626;
 const STOCKHOLM_LON: f64 = 17.9158;
@@ -89,6 +90,21 @@ fn resolve_competition_index(
     match override_index {
         Some(index) => index % ids.len(),
         None => ids.iter().position(|&id| id == active_id).unwrap_or(0),
+    }
+}
+
+/// Approximate seasons, mirroring `board.toml`.
+fn playground_season(competition_id: &str) -> Option<SeasonWindow> {
+    match competition_id {
+        ALLSVENSKAN_ID => Some(SeasonWindow {
+            start: (4, 4),
+            end: (11, 8),
+        }),
+        SERIE_A_ID => Some(SeasonWindow {
+            start: (8, 22),
+            end: (5, 24),
+        }),
+        _ => None,
     }
 }
 
@@ -390,7 +406,10 @@ async fn main() {
         shaders: &shaders,
     };
 
-    let base_utc = datetime!(2026-06-21 10:30:00 UTC);
+    // Real wall-clock start, so dates, daylight and season checks match today.
+    let base_utc =
+        time::OffsetDateTime::from_unix_timestamp(macroquad::miniquad::date::now() as i64)
+            .expect("system clock must be a valid timestamp");
     let start_time = macroquad::time::get_time();
 
     let mut weather_store = WeatherSnapshotStore::new();
@@ -404,11 +423,7 @@ async fn main() {
 
     let mut last_demo_phase: Option<DemoPhase> = None;
 
-    let competition_ids = [ALLSVENSKAN_ID, SERIE_A_ID];
-    let standings_rotation = StandingsRotation::new(
-        vec![ALLSVENSKAN_ID.to_string(), SERIE_A_ID.to_string()],
-        STANDINGS_ROTATION_INTERVAL_SECONDS,
-    );
+    let all_competition_ids = [ALLSVENSKAN_ID, SERIE_A_ID];
 
     let screensaver_rules = fixture_screensaver_rules();
     let mut calendar_poll_state = CalendarPollState::new();
@@ -562,7 +577,20 @@ async fn main() {
 
         let viewport = Viewport::from_screen();
         let screen_width = DESIGN_WIDTH;
-        let auto_competition_id = standings_rotation.active_competition(now_utc);
+        let competition_ids: Vec<&str> = all_competition_ids
+            .iter()
+            .copied()
+            .filter(|id| playground_season(id).is_none_or(|season| season.is_active_on(today)))
+            .collect();
+        let standings_rotation = StandingsRotation::new(
+            competition_ids.iter().map(|id| id.to_string()).collect(),
+            STANDINGS_ROTATION_INTERVAL_SECONDS,
+        );
+        let auto_competition_id = if competition_ids.is_empty() {
+            ""
+        } else {
+            standings_rotation.active_competition(now_utc)
+        };
 
         let mut weather_state = weather_store.state(now_utc);
         let mut station_states: Vec<DeparturesPanelState> = stations
@@ -574,7 +602,10 @@ async fn main() {
             auto_competition_id,
             touch_state.football_index,
         );
-        let mut active_competition_id = competition_ids[active_competition_index];
+        let mut active_competition_id = competition_ids
+            .get(active_competition_index)
+            .copied()
+            .unwrap_or("");
         let mut standings_state = standings_board.competition_state(active_competition_id, now_utc);
 
         let layout_inputs: Vec<StationLayoutInput<'_>> = stations
@@ -636,7 +667,10 @@ async fn main() {
                 auto_competition_id,
                 touch_state.football_index,
             );
-            active_competition_id = competition_ids[active_competition_index];
+            active_competition_id = competition_ids
+                .get(active_competition_index)
+                .copied()
+                .unwrap_or("");
             standings_state = standings_board.competition_state(active_competition_id, now_utc);
 
             let updated_inputs: Vec<StationLayoutInput<'_>> = stations
@@ -677,14 +711,14 @@ async fn main() {
                 layout: &layout,
                 daylight: daylight.as_ref(),
                 palette: glance_palette(use_night_palette(solar_scene.as_ref())),
-                standings: StandingsRenderContext {
+                standings: (!competition_ids.is_empty()).then(|| StandingsRenderContext {
                     competition_label: active_competition_id,
                     panel_count: competition_ids.len(),
                     active_index: active_competition_index,
                     is_paused: touch_state.football_index.is_some(),
                     rotation_progress: standings_rotation.rotation_progress(now_utc),
                     followed_team: playground_followed_team(active_competition_id),
-                },
+                }),
                 standings_state: &standings_state,
                 viewport,
                 calendar_availability: Some(&calendar_availability),
@@ -699,6 +733,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::datetime;
 
     #[test]
     fn demo_phase_transitions_at_expected_boundaries() {
