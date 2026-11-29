@@ -130,6 +130,10 @@ struct Entry {
     scheduled: Option<(time::OffsetDateTime, time::Duration)>,
     in_flight: Option<Fetch>,
     backoff: time::Duration,
+    /// Set by `request_refetch`; survives until the entry is next free to
+    /// start a request, so a refetch requested while one is already in
+    /// flight isn't lost when that one completes and reschedules normally.
+    force_due: bool,
 }
 
 impl Poller {
@@ -143,17 +147,18 @@ impl Poller {
                     scheduled: None,
                     in_flight: None,
                     backoff: INITIAL_RETRY_BACKOFF,
+                    force_due: false,
                 })
                 .collect(),
         }
     }
 
     /// Marks `kind` as due immediately (e.g. in response to a touch tap on
-    /// a stale panel). A no-op while that kind already has a request
-    /// in flight — it will be picked up once that one completes.
+    /// a stale panel). If that kind already has a request in flight, the
+    /// refetch is deferred and picked up as soon as that one completes.
     pub fn request_refetch(&mut self, kind: &Kind) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| &entry.kind == kind) {
-            entry.scheduled = None;
+            entry.force_due = true;
         }
     }
 
@@ -182,6 +187,10 @@ impl Poller {
                     }
                 }
                 done.push((entry.kind.clone(), result));
+            }
+            if entry.in_flight.is_none() && entry.force_due {
+                entry.force_due = false;
+                entry.scheduled = None;
             }
             let due = entry.in_flight.is_none()
                 && entry.scheduled.is_none_or(|(reference, wait)| {
@@ -323,5 +332,30 @@ mod tests {
         );
         let refetched = poller.tick(soon_after, 0.0, 0.0);
         assert_eq!(refetched.len(), 1, "the requested refetch should complete");
+    }
+
+    #[test]
+    fn request_refetch_during_an_in_flight_request_is_not_lost() {
+        let t0 = time::OffsetDateTime::UNIX_EPOCH;
+        let mut poller = Poller::new(vec![(Kind::Weather, time::Duration::minutes(10))]);
+        poller.tick(t0, 0.0, 0.0); // starts the first request; still in flight
+
+        // Requested while the first request is in flight: must not be lost
+        // when that request completes and the entry reschedules normally.
+        poller.request_refetch(&Kind::Weather);
+
+        // The original request completing and the deferred refetch starting
+        // both happen within this one tick call: the completion clears
+        // `in_flight` before the due check runs later in the same iteration.
+        let completed_at = t0 + time::Duration::seconds(1);
+        let first_done = poller.tick(completed_at, 0.0, 0.0);
+        assert_eq!(first_done.len(), 1, "the in-flight request completes as normal");
+
+        let refetched = poller.tick(completed_at, 0.0, 0.0);
+        assert_eq!(
+            refetched.len(),
+            1,
+            "the deferred refetch, started right after, now completes despite the 10 minute interval"
+        );
     }
 }
