@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,6 +12,12 @@ pub fn tmp_path_for(path: &Path) -> PathBuf {
     PathBuf::from(tmp)
 }
 
+/// Writes `bytes` to a `path`-adjacent temp file, fsyncs it, renames it onto
+/// `path`, then fsyncs the parent directory so the rename itself survives a
+/// crash. Every state file this app writes (calendar/weather/departures
+/// cache, remote-control override, update-agent staging) may hold data an
+/// unrelated local user shouldn't read, so the temp file — and therefore the
+/// final file, via the rename — is created with `0600` permissions.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -20,10 +26,42 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 
     let tmp_path = tmp_path_for(path);
-    std::fs::write(&tmp_path, bytes)?;
+    if let Err(error) = write_tmp_file(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
     if let Err(error) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(error);
+    }
+    sync_parent_dir(path)
+}
+
+fn write_tmp_file(tmp_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::File::create(tmp_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// A no-op off `unix`: Windows (dev-only; the app only ships for Linux) has
+/// no equivalent of fsync-ing a directory entry through a plain `File`.
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
     Ok(())
 }
@@ -64,6 +102,24 @@ mod tests {
             std::fs::read(&target).expect("written file must be readable"),
             b"hello world"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_bytes_atomic_restricts_permissions_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = unique_test_dir("permissions");
+        let target = root.join("cache.json");
+
+        write_bytes_atomic(&target, b"secret").expect("atomic write must succeed");
+
+        let mode = std::fs::metadata(&target)
+            .expect("written file must have metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&root);
     }
 
