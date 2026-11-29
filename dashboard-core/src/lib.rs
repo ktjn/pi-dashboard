@@ -1,4 +1,5 @@
 pub mod board_config;
+pub mod calendar;
 pub mod clock;
 pub mod daylight;
 pub mod departures;

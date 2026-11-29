@@ -1,4 +1,7 @@
 use dashboard_core::board_config::{SeasonWindow, Station, TransitMode};
+use dashboard_core::calendar::{
+    CALENDAR_PANEL_ID, CALENDAR_STALE_AFTER, CalendarEvent, CalendarStore, EventWhen,
+};
 use dashboard_core::clock::local_clock;
 use dashboard_core::daylight::daylight_window;
 use dashboard_core::departures::{
@@ -6,8 +9,8 @@ use dashboard_core::departures::{
     DeviationsSource, FixtureDeparturesSource, FixtureDeviationsSource, RawDeparture, RawDeviation,
 };
 use dashboard_core::flat::{
-    DESIGN_WIDTH, FlatDashboardFrame, Viewport, local_civil_now, render_flat_dashboard,
-    use_night_palette,
+    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, Viewport, local_civil_now,
+    render_flat_dashboard, use_night_palette,
 };
 use dashboard_core::render::{
     StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
@@ -308,6 +311,41 @@ fn refresh_fixture_standings_for_competition(
     true
 }
 
+fn fixture_calendar_events(now: time::OffsetDateTime) -> Vec<CalendarEvent> {
+    let today = now.unix_timestamp() / 86_400;
+    let all_day_first = jiff::Timestamp::from_second((today + 3) * 86_400)
+        .expect("valid timestamp")
+        .in_tz("UTC")
+        .expect("UTC resolves")
+        .date();
+    let timed = |id: &str, title: &str, from: Duration, length: Duration| CalendarEvent {
+        event_id: id.to_string(),
+        title: title.to_string(),
+        when: EventWhen::Timed {
+            start: now + from,
+            end: now + from + length,
+        },
+    };
+    vec![
+        timed(
+            "e1",
+            "Middag hos Anna",
+            Duration::minutes(40),
+            Duration::hours(2),
+        ),
+        timed("e2", "Tandläkare", Duration::hours(20), Duration::hours(1)),
+        timed("e3", "Padel", Duration::hours(52), Duration::minutes(90)),
+        CalendarEvent {
+            event_id: "e4".to_string(),
+            title: "Semester".to_string(),
+            when: EventWhen::AllDay {
+                first: all_day_first,
+                last: all_day_first.tomorrow().expect("valid date"),
+            },
+        },
+    ]
+}
+
 fn refresh_fixture_standings(board: &mut StandingsBoard, now: time::OffsetDateTime) {
     for competition_id in [ALLSVENSKAN_ID, SERIE_A_ID] {
         refresh_fixture_standings_for_competition(board, competition_id, now);
@@ -378,6 +416,7 @@ async fn main() {
     let mut last_demo_phase: Option<DemoPhase> = None;
 
     let all_competition_ids = [ALLSVENSKAN_ID, SERIE_A_ID];
+    let mut calendar_store = CalendarStore::new();
 
     let touch_config = TouchConfig {
         enabled: true,
@@ -410,6 +449,7 @@ async fn main() {
                     weather_store = WeatherSnapshotStore::new();
                     departures_board = DeparturesBoard::new();
                     standings_board = StandingsBoard::new();
+                    calendar_store = CalendarStore::new();
                 }
                 DemoPhase::Fresh => {
                     refresh_fixture_weather(&mut weather_store, now_utc, now_utc);
@@ -418,6 +458,7 @@ async fn main() {
                     last_departures_refresh = now_utc;
                     refresh_fixture_standings(&mut standings_board, now_utc);
                     last_standings_refresh = now_utc;
+                    calendar_store.record_success(fixture_calendar_events(now_utc), now_utc);
                 }
                 DemoPhase::Stale => {
                     let weather_observed_at = now_utc - WEATHER_STALE_AFTER - Duration::minutes(5);
@@ -431,6 +472,10 @@ async fn main() {
                     );
                     let standings_fetched_at = now_utc - STANDINGS_STALE_AFTER - Duration::hours(1);
                     refresh_fixture_standings(&mut standings_board, standings_fetched_at);
+                    calendar_store.record_success(
+                        fixture_calendar_events(now_utc),
+                        now_utc - CALENDAR_STALE_AFTER - Duration::minutes(5),
+                    );
                 }
             }
         }
@@ -452,6 +497,7 @@ async fn main() {
         {
             refresh_fixture_standings(&mut standings_board, now_utc);
             last_standings_refresh = now_utc;
+            calendar_store.record_success(fixture_calendar_events(now_utc), now_utc);
         }
         let taps = collect_frame_taps();
 
@@ -465,11 +511,12 @@ async fn main() {
         }
         let viewport = Viewport::from_screen();
         let screen_width = DESIGN_WIDTH;
-        let competition_ids: Vec<&str> = all_competition_ids
+        let mut competition_ids: Vec<&str> = all_competition_ids
             .iter()
             .copied()
             .filter(|id| playground_season(id).is_none_or(|season| season.is_active_on(today)))
             .collect();
+        competition_ids.push(CALENDAR_PANEL_ID);
         let standings_rotation = StandingsRotation::new(
             competition_ids.iter().map(|id| id.to_string()).collect(),
             STANDINGS_ROTATION_INTERVAL_SECONDS,
@@ -495,6 +542,7 @@ async fn main() {
             .copied()
             .unwrap_or("");
         let mut standings_state = standings_board.competition_state(active_competition_id, now_utc);
+        let calendar_state = calendar_store.state(now_utc);
 
         let layout_inputs: Vec<StationLayoutInput<'_>> = stations
             .iter()
@@ -611,6 +659,13 @@ async fn main() {
                     followed_team: playground_followed_team(active_competition_id),
                 }),
                 standings_state: &standings_state,
+                calendar: (active_competition_id == CALENDAR_PANEL_ID).then_some(
+                    CalendarPanelView {
+                        state: &calendar_state,
+                        now: now_utc,
+                        time_zone: STOCKHOLM_TZ,
+                    },
+                ),
                 viewport,
             },
             &theme,

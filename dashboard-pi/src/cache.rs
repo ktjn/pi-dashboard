@@ -1,4 +1,5 @@
 use crate::atomic_fs;
+use dashboard_core::calendar::CalendarCacheSnapshot;
 use dashboard_core::departures::DeparturesCacheSnapshot;
 use dashboard_core::standings::StandingsCacheSnapshot;
 use dashboard_core::weather::WeatherCacheSnapshot;
@@ -11,6 +12,9 @@ pub struct DashboardCache {
     pub weather: Option<WeatherCacheSnapshot>,
     pub departures: DeparturesCacheSnapshot,
     pub standings: StandingsCacheSnapshot,
+    /// Absent in caches written before the calendar panel existed.
+    #[serde(default)]
+    pub calendar: CalendarCacheSnapshot,
 }
 
 pub fn save_cache_atomic(path: &Path, cache: &DashboardCache) -> io::Result<()> {
@@ -27,6 +31,9 @@ pub fn load_cache(path: &Path) -> Option<DashboardCache> {
 mod tests {
     use super::*;
     use dashboard_core::board_config::{Station, TransitMode};
+    use dashboard_core::calendar::{
+        CALENDAR_STALE_AFTER, CalendarEvent, CalendarPanelState, CalendarStore, EventWhen,
+    };
     use dashboard_core::departures::{
         DEPARTURES_STALE_AFTER, DeparturesBoard, DeparturesPanelState, RawDeparture, RawDeviation,
     };
@@ -66,7 +73,12 @@ mod tests {
 
     fn populate_stores(
         now: OffsetDateTime,
-    ) -> (WeatherSnapshotStore, DeparturesBoard, StandingsBoard) {
+    ) -> (
+        WeatherSnapshotStore,
+        DeparturesBoard,
+        StandingsBoard,
+        CalendarStore,
+    ) {
         let mut weather = WeatherSnapshotStore::new();
         weather.record_success(
             WeatherReading {
@@ -118,19 +130,33 @@ mod tests {
             now,
         );
 
-        (weather, departures, standings)
+        let mut calendar = CalendarStore::new();
+        calendar.record_success(
+            vec![CalendarEvent {
+                event_id: "evt".to_string(),
+                title: "Tandläkare".to_string(),
+                when: EventWhen::Timed {
+                    start: now + Duration::hours(5),
+                    end: now + Duration::hours(6),
+                },
+            }],
+            now,
+        );
+
+        (weather, departures, standings, calendar)
     }
 
     #[test]
-    fn save_and_load_cache_round_trips_all_three_snapshots() {
+    fn save_and_load_cache_round_trips_all_four_snapshots() {
         let path = unique_cache_path("roundtrip");
         let now = base_time();
-        let (weather, departures, standings) = populate_stores(now);
+        let (weather, departures, standings, calendar) = populate_stores(now);
 
         let original = DashboardCache {
             weather: weather.export_snapshot(),
             departures: departures.export_snapshot(),
             standings: standings.export_snapshot(),
+            calendar: calendar.export_snapshot(),
         };
 
         save_cache_atomic(&path, &original).expect("cache save must succeed");
@@ -141,15 +167,37 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_written_before_the_calendar_panel_still_loads() {
+        let path = unique_cache_path("legacy");
+        let now = base_time();
+        let (weather, departures, standings, _) = populate_stores(now);
+        let cache = DashboardCache {
+            weather: weather.export_snapshot(),
+            departures: departures.export_snapshot(),
+            standings: standings.export_snapshot(),
+            calendar: Default::default(),
+        };
+        let mut json: serde_json::Value = serde_json::to_value(&cache).expect("serializes");
+        json.as_object_mut().expect("object").remove("calendar");
+        std::fs::write(&path, serde_json::to_vec(&json).expect("serializes")).expect("writes");
+
+        let loaded = load_cache(&path).expect("legacy cache must load");
+        assert_eq!(loaded.calendar, Default::default());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn cold_boot_hydration_preserves_fresh_and_stale_states_across_all_stores() {
         let path = unique_cache_path("hydration");
         let fetched_at = base_time();
-        let (weather, departures, standings) = populate_stores(fetched_at);
+        let (weather, departures, standings, calendar) = populate_stores(fetched_at);
 
         let cache = DashboardCache {
             weather: weather.export_snapshot(),
             departures: departures.export_snapshot(),
             standings: standings.export_snapshot(),
+            calendar: calendar.export_snapshot(),
         };
         save_cache_atomic(&path, &cache).expect("cache save must succeed");
 
@@ -163,6 +211,8 @@ mod tests {
         restored_departures.restore_snapshot(loaded.departures);
         let mut restored_standings = StandingsBoard::new();
         restored_standings.restore_snapshot(loaded.standings);
+        let mut restored_calendar = CalendarStore::new();
+        restored_calendar.restore_snapshot(loaded.calendar);
 
         let fresh_now = fetched_at + Duration::seconds(30);
         let station = sample_station();
@@ -179,6 +229,11 @@ mod tests {
             StandingsPanelState::Fresh(_)
         ));
 
+        assert!(matches!(
+            restored_calendar.state(fresh_now),
+            CalendarPanelState::Fresh(events) if events.len() == 1
+        ));
+
         let weather_stale_now = fetched_at + WEATHER_STALE_AFTER + Duration::minutes(1);
         assert!(matches!(
             restored_weather.state(weather_stale_now),
@@ -193,6 +248,12 @@ mod tests {
         assert!(matches!(
             restored_standings.competition_state("serie-a", standings_stale_now),
             StandingsPanelState::Stale { .. }
+        ));
+
+        let calendar_stale_now = fetched_at + CALENDAR_STALE_AFTER + Duration::minutes(1);
+        assert!(matches!(
+            restored_calendar.state(calendar_stale_now),
+            CalendarPanelState::Stale { .. }
         ));
 
         let _ = std::fs::remove_file(&path);

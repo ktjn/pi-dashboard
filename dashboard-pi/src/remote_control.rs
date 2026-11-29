@@ -5,6 +5,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use dashboard_core::calendar::CalendarPanelState;
 use dashboard_core::departures::DeparturesPanelState;
 use dashboard_core::schedule::{
     DisplayState, OverridePower, OverrideState, active_override_power, is_within_display_window,
@@ -147,6 +148,8 @@ pub struct RemoteControlState {
     pub weather_store: Arc<Mutex<dashboard_core::weather::WeatherSnapshotStore>>,
     pub departures_board: Arc<Mutex<dashboard_core::departures::DeparturesBoard>>,
     pub standings_board: Arc<Mutex<dashboard_core::standings::StandingsBoard>>,
+    /// `None` when no calendar is configured.
+    pub calendar_store: Option<Arc<Mutex<dashboard_core::calendar::CalendarStore>>>,
     pub started_at: Instant,
 }
 
@@ -382,7 +385,19 @@ fn build_status_report(
         panel_freshness_label("standings", any_fresh, any_stale)
     };
 
-    let panel_freshness = [weather_label, departures_label, standings_label].join(",");
+    let mut labels = vec![weather_label, departures_label, standings_label];
+    if let Some(store) = &state.calendar_store {
+        let calendar = store
+            .lock()
+            .expect("calendar store mutex poisoned")
+            .state(now_utc);
+        labels.push(panel_freshness_label(
+            "calendar",
+            matches!(calendar, CalendarPanelState::Fresh(_)),
+            matches!(calendar, CalendarPanelState::Stale { .. }),
+        ));
+    }
+    let panel_freshness = labels.join(",");
 
     StatusReport {
         state: state_label.to_string(),
@@ -458,6 +473,7 @@ mod tests {
             weather_store: Arc::new(Mutex::new(WeatherSnapshotStore::new())),
             departures_board: Arc::new(Mutex::new(DeparturesBoard::new())),
             standings_board: Arc::new(Mutex::new(StandingsBoard::new())),
+            calendar_store: None,
             started_at: Instant::now(),
         }
     }
@@ -802,6 +818,27 @@ mod tests {
         assert!(!report.panel_freshness.contains("screensaver"));
         assert!(!report.version.is_empty());
         assert!(report.uptime_s < 60);
+    }
+
+    #[tokio::test]
+    async fn status_reports_calendar_freshness_only_when_a_calendar_is_configured() {
+        let override_path = unique_override_path("status-calendar");
+        let mut state = test_state(override_path, "secret-token");
+        state.calendar_store = Some(Arc::new(Mutex::new(
+            dashboard_core::calendar::CalendarStore::new(),
+        )));
+        let router = remote_control_router(state);
+        let request = Request::builder()
+            .method("GET")
+            .uri("/status")
+            .header("authorization", "Bearer secret-token")
+            .body(Body::empty())
+            .expect("request must build");
+        let response = router.oneshot(request).await.expect("router must respond");
+        let bytes = body_bytes(response).await;
+        let report: StatusReport =
+            serde_json::from_slice(&bytes).expect("response must be a valid status-report");
+        assert!(report.panel_freshness.contains("calendar=unavailable"));
     }
 
     #[tokio::test]

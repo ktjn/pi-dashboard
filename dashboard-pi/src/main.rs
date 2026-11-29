@@ -1,6 +1,7 @@
 use dashboard_core::board_config::{
-    BoardConfig, FootballProvider, active_competition_indices, load_board_config,
+    BoardConfig, CalendarConfig, FootballProvider, active_competition_indices, load_board_config,
 };
+use dashboard_core::calendar::{CALENDAR_PANEL_ID, CalendarSource, CalendarStore};
 use dashboard_core::clock::local_clock;
 use dashboard_core::daylight::daylight_window;
 use dashboard_core::departures::{
@@ -8,8 +9,8 @@ use dashboard_core::departures::{
     RawDeparture, RawDeviation, parse_sl_departures_response, parse_sl_deviations_response,
 };
 use dashboard_core::flat::{
-    DESIGN_WIDTH, FlatDashboardFrame, Viewport, local_civil_now, render_flat_dashboard,
-    use_night_palette,
+    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, Viewport, local_civil_now,
+    render_flat_dashboard, use_night_palette,
 };
 use dashboard_core::render::{
     StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
@@ -40,6 +41,7 @@ use dashboard_core::weather::{
     parse_open_meteo_response,
 };
 use dashboard_pi::cache::DashboardCache;
+use dashboard_pi::google_calendar::{CALENDAR_POLL_INTERVAL, GoogleCalendarSource};
 use dashboard_pi::power::WakeSignal;
 use dashboard_pi::{atomic_fs, cache, power, remote_control, update_agent};
 use jiff::civil::Date;
@@ -82,6 +84,7 @@ struct CachePersister {
     weather_store: Arc<Mutex<WeatherSnapshotStore>>,
     departures_board: Arc<Mutex<DeparturesBoard>>,
     standings_board: Arc<Mutex<StandingsBoard>>,
+    calendar_store: Arc<Mutex<CalendarStore>>,
 }
 
 impl CachePersister {
@@ -102,11 +105,17 @@ impl CachePersister {
             .lock()
             .expect("standings board mutex poisoned")
             .export_snapshot();
+        let calendar = self
+            .calendar_store
+            .lock()
+            .expect("calendar store mutex poisoned")
+            .export_snapshot();
 
         let snapshot = DashboardCache {
             weather,
             departures,
             standings,
+            calendar,
         };
         if let Err(error) = cache::save_cache_atomic(&self.path, &snapshot) {
             eprintln!("dashboard cache save failed: {error}");
@@ -183,6 +192,30 @@ fn dispatch_touch_effects(
             }
         }
     }
+}
+
+fn spawn_calendar_poll_thread(
+    calendar: CalendarConfig,
+    store: Arc<Mutex<CalendarStore>>,
+    cache_persister: CachePersister,
+) {
+    std::thread::spawn(move || {
+        let mut source = GoogleCalendarSource::new(calendar.credential_ref.clone());
+        loop {
+            match source.fetch_events(&calendar.calendar_id) {
+                Ok(events) => {
+                    store
+                        .lock()
+                        .expect("calendar store mutex poisoned")
+                        .record_success(events, OffsetDateTime::now_utc());
+                    cache_persister.save();
+                }
+                // Never log event content; the error text carries none.
+                Err(error) => eprintln!("calendar fetch failed: {error}"),
+            }
+            std::thread::sleep(CALENDAR_POLL_INTERVAL);
+        }
+    });
 }
 
 struct OpenMeteoWeatherSource {
@@ -802,6 +835,7 @@ async fn main() {
     let weather_store = Arc::new(Mutex::new(WeatherSnapshotStore::new()));
     let departures_board = Arc::new(Mutex::new(DeparturesBoard::new()));
     let standings_board = Arc::new(Mutex::new(StandingsBoard::new()));
+    let calendar_store = Arc::new(Mutex::new(CalendarStore::new()));
 
     let cache_path = power::env_path(DASHBOARD_CACHE_PATH_ENV_VAR, DEFAULT_DASHBOARD_CACHE_PATH);
     if let Some(cached) = cache::load_cache(&cache_path) {
@@ -819,6 +853,10 @@ async fn main() {
             .lock()
             .expect("standings board mutex poisoned")
             .restore_snapshot(cached.standings);
+        calendar_store
+            .lock()
+            .expect("calendar store mutex poisoned")
+            .restore_snapshot(cached.calendar);
     }
 
     let cache_persister = CachePersister {
@@ -827,6 +865,7 @@ async fn main() {
         weather_store: Arc::clone(&weather_store),
         departures_board: Arc::clone(&departures_board),
         standings_board: Arc::clone(&standings_board),
+        calendar_store: Arc::clone(&calendar_store),
     };
 
     let power_wake = WakeSignal::new();
@@ -841,6 +880,14 @@ async fn main() {
         .iter()
         .map(|competition| (competition.id.clone(), WakeSignal::new()))
         .collect();
+
+    if let Some(calendar) = board_config.calendar.clone() {
+        spawn_calendar_poll_thread(
+            calendar,
+            Arc::clone(&calendar_store),
+            cache_persister.clone(),
+        );
+    }
 
     spawn_display_power_reconciliation_thread(
         &board_config,
@@ -906,6 +953,10 @@ async fn main() {
                 weather_store: Arc::clone(&weather_store),
                 departures_board: Arc::clone(&departures_board),
                 standings_board: Arc::clone(&standings_board),
+                calendar_store: board_config
+                    .calendar
+                    .is_some()
+                    .then(|| Arc::clone(&calendar_store)),
                 started_at: std::time::Instant::now(),
             });
         }
@@ -1024,10 +1075,13 @@ async fn main() {
                     &board_config.competitions,
                     Date::new(clock.year, clock.month as i8, clock.day as i8).ok(),
                 );
-                let active_ids: Vec<&str> = active_competitions
+                let mut active_ids: Vec<&str> = active_competitions
                     .iter()
                     .map(|&index| board_config.competitions[index].id.as_str())
                     .collect();
+                if board_config.calendar.is_some() {
+                    active_ids.push(CALENDAR_PANEL_ID);
+                }
                 let standings_rotation = StandingsRotation::new(
                     active_ids.iter().map(|id| id.to_string()).collect(),
                     rotation_interval_seconds,
@@ -1050,6 +1104,11 @@ async fn main() {
                     .lock()
                     .expect("standings board mutex poisoned")
                     .competition_state(active_competition_id, now_utc);
+
+                let calendar_state = calendar_store
+                    .lock()
+                    .expect("calendar store mutex poisoned")
+                    .state(now_utc);
 
                 let station_inputs: Vec<StationLayoutInput<'_>> = board_config
                     .stations
@@ -1142,19 +1201,24 @@ async fn main() {
                             daylight.as_ref(),
                             local_civil_now(&clock),
                         )),
-                        standings: active_competitions.get(active_index).map(|&index| {
-                            StandingsRenderContext {
-                                competition_label: active_competition_id,
-                                panel_count: active_ids.len(),
-                                active_index,
-                                is_paused: current_touch.football_index.is_some(),
-                                rotation_progress: standings_rotation.rotation_progress(now_utc),
-                                followed_team: board_config.competitions[index]
-                                    .followed_team
-                                    .as_deref(),
-                            }
+                        standings: (!active_ids.is_empty()).then(|| StandingsRenderContext {
+                            competition_label: active_competition_id,
+                            panel_count: active_ids.len(),
+                            active_index,
+                            is_paused: current_touch.football_index.is_some(),
+                            rotation_progress: standings_rotation.rotation_progress(now_utc),
+                            followed_team: active_competitions.get(active_index).and_then(
+                                |&index| board_config.competitions[index].followed_team.as_deref(),
+                            ),
                         }),
                         standings_state: &standings_state,
+                        calendar: (active_competition_id == CALENDAR_PANEL_ID).then_some(
+                            CalendarPanelView {
+                                state: &calendar_state,
+                                now: now_utc,
+                                time_zone: &board_config.time_zone,
+                            },
+                        ),
                         viewport,
                     },
                     &theme,

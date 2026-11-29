@@ -4,7 +4,7 @@ Reference: `pi-dashboard-spec.md`. Requirements PI-01..13, Runtime, Resolved dec
 
 ## Current status
 - Phases 1–7 software implementation (`dashboard-core`, `dashboard-pi`, `reconcile_power`, `dashboard-web`, systemd units, CI/Pages workflows) is complete and verified locally.
-- Default Macroquad presentation: a flat, glanceable main view (`dashboard-core/src/flat.rs`). The screensaver, Google Calendar integration and all 3D scenes were removed 2026-11-29; screen blanking when idle is left to the OS (display windows, PI-05, remain).
+- Default Macroquad presentation: a flat, glanceable main view (`dashboard-core/src/flat.rs`). The screensaver and all 3D scenes were removed 2026-11-29; screen blanking when idle is left to the OS (display windows, PI-05, remain). The Google Calendar client was kept and now feeds a read-only calendar panel (PI-07) in the league-table rotation.
 - Local preview runner: `uv run scripts/preview.py` (defaults to native release; `--mode web` for the WebGL playground).
 - Phase 0 hardware checks (Macroquad Wayland frame rate, `wlr-randr` from systemd user timer, blanked-panel touch input, on-device first-frame update health check) remain pending Pi 5 + Touch Display 2 hardware verification.
 
@@ -56,8 +56,14 @@ Depends on: Phase 2 (panels exist to show/hide), Phase 0 (`wlr-randr` invocation
 
 Exit criteria: on device, a short display window (e.g. 2-minute test window) demonstrably wakes/sleeps the panel within a minute, survives a reboot mid-window, and triggers a departures refresh on wake.
 
-## Phase 4 — Screensaver (PI-07) — removed 2026-11-29
-The screensaver and its Google Calendar trigger were dropped; idle screen blanking is handled by the OS.
+## Phase 4 — Calendar panel (PI-07)
+Depends on: Phase 3.
+
+1. Google Calendar client using a service-account credential (provisioned manually on the Pi, outside the repo); `events.list` for the shared calendar.
+2. Poll loop (~5 min), cache last-known events (persisted with the dashboard cache); on API failure keep the events and mark the panel stale.
+3. Calendar panel in the league-table rotation: upcoming events with day label and time.
+
+Exit criteria: events of a shared test calendar appear in the panel and in `status`; revoking the credential leaves the last events visible and marked stale.
 
 ## Phase 5 — Remote control & status (PI-08)
 Depends on: Phase 3 (state machine + override file already exist), Phase 1 (HTTP server scaffolding can start earlier in parallel if useful, but wiring to real state needs Phase 3).

@@ -14,10 +14,10 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 | PI-04 | Show the current season's Allsvenskan standings and those of a second configurable competition: competition, season, position, team, played, goal difference, points. A competition may name a followed team, which is highlighted and kept visible (below the visible top of the table it is shown with its neighbours after a gap marker, preserving provider order). | Both competitions readable within one rotation. Rows follow the provider's ranking, including tied points. Each table identifies its season during the off-season. |
 | PI-05 | Support separate weekday and weekend display hours, including multiple windows per day. Switch the physical display into standby outside those windows and wake it automatically. The Pi stays online. | With a 06:00–09:00 window, the backlight wakes at 06:00 and goes dark at 09:00 within one minute. A reboot at 09:15 restores standby. Waking triggers a departures refresh. |
 | PI-06 | Deploy code, assets and validated configuration together from GitHub. Support unattended startup and recovery. | A walking-time-only change reaches the Pi through a release. A release that fails to render its first frame rolls back and is skipped on the next update check. |
-| PI-07 | _Removed 2026-11-29._ There is no screensaver and no calendar integration; blanking the screen when idle is left to the OS. PI-05's display windows remain the app's only power control. | n/a |
+| PI-07 | Show upcoming events of one shared Google Calendar as a panel in the same bottom area (and rotation) as the league tables. There is no screensaver; blanking the screen when idle is left to the OS (PI-05's display windows remain the app's only power control). | With a calendar shared with the app's service account, today's and the coming days' events appear soonest first with a day label and time; events that have ended disappear and one in progress is marked. A Google outage keeps the last events and marks the panel stale. |
 | PI-08 | Allow turning the screen off/on remotely over the LAN, as a temporary override on top of PI-05's schedule, and report current status (which of normal/scheduled-standby/manual-override is active, per-panel data freshness, uptime, deployed version). | Sending an authenticated "off" request blanks the screen immediately and it stays off until the next scheduled window boundary, then resumes normal scheduling. A status request at any time reports the active state and per-panel freshness without needing SSH. |
 | PI-09 | A touch during scheduled standby or manual-override off wakes the screen for a configured duration (default 2 min), then restores the prior power state. Waking triggers a departures refresh. | With the panel blanked, a tap lights it within 1 s and refreshes departures; with no further input it blanks again after the configured duration. A touch in an active window changes nothing. |
-| PI-10 | _Removed 2026-11-29_ with PI-07. | n/a |
+| PI-10 | _Removed 2026-11-29_ together with the screensaver it dismissed. | n/a |
 | PI-11 | Football panel: tap advances or pauses rotation; auto-rotation resumes after the idle timeout. | A tap moves to the next competition and pauses; 45 s idle resumes rotation. |
 | PI-12 | Departures: tap a row to expand deviations and the next three departures; collapses after the idle timeout. | Tapping a row shows detail; with no input it collapses within the timeout. Header taps do nothing. |
 | PI-13 | Tap a stale panel to force a refetch, rate-limited per provider. | Tapping a stale weather panel triggers one fetch; repeated taps within the rate limit trigger none. |
@@ -27,7 +27,7 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 - Single fullscreen Rust application rendered with Macroquad — no Electron/Node/Python runtime on the device.
 - Presentation (decided 2026-11-29, glanceable redesign):
   - Main view is flat and opaque, sized for the panel's ~224 PPI and reading at 2–3 m: per station one large "Gå om N min" hero for the next departure the rider can still catch, colored by urgency (filled amber for "Gå nu", amber text up to 5 min, neutral beyond), further line/destination groups as single rows with their following countdowns, and a station's disruption shown once per card. A warm, dimmed night palette applies between civil dusk and civil dawn.
-  - There are no 3D scenes and no screensaver (removed 2026-11-29): the dashboard is the only view, and idle blanking is the OS's job.
+  - There are no 3D scenes and no screensaver (removed 2026-11-29): the dashboard is the only view, and idle blanking is the OS's job. The bottom panel rotates between the league tables and, when `[calendar]` is configured, the calendar (PI-07).
 - Target panel: official Raspberry Pi Touch Display 2 (10.1", 1200×1920 DSI, natively portrait) on a Raspberry Pi 5. Layout is a vertical stack: clock and weather header, departures as the large middle block, a flat daylight bar (dawn, sunrise, sunset, dusk, duration and now), football in a rotating panel at the bottom. The glance view is laid out in a fixed 1200 px column and scaled uniformly to the window (centered when the window is wider than 1200:1920, extended downward with more standings rows when taller), so the browser playground and other resolutions match the panel; taps are mapped back through the same scale.
 - Fetch data outside the render loop. Keep a timestamped snapshot per provider and per station/league so one failing request only affects its panel. Distinguish a successful-empty result from an unavailable feed. Remove elapsed departures, mark stale values, show an unavailable state when no usable data exists. Compute clock, countdowns and daylight locally, never from a remote clock.
 - Screen power control uses `wlr-randr --output DSI-1 --off/--on` (not `vcgencmd display_power`, which is non-functional on Pi 5 + Wayland/labwc). Any process invoking it (the systemd timer, or indirectly PI-08) must run with the correct `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` for the active graphical session, or the call fails silently.
@@ -40,6 +40,7 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 | Departures and disruptions | SL Transport API. Start with the web app's 30-second departure and 120-second disruption intervals. Fetch once per distinct site, filter locally. |
 | Weather | Open-Meteo candidate. Refresh every 15 minutes. |
 | Football | Two separate adapters, one per competition, since no single free provider covers both: Serie A via football-data.org (free tier, 10 req/min); Allsvenskan via Highlightly Football API (free tier, 100 req/day) — verify Highlightly's attribution/commercial-use terms before relying on it. Hourly refresh, cache the last successful table per competition and season. |
+| Calendar (PI-07) | Google Calendar API `events.list` for one calendar shared with a service account (read-only scope; key provisioned on the Pi, no browser OAuth). Poll every 5 minutes for the next 14 days, cache the last result; a failed poll keeps it and marks it stale after 20 minutes. |
 | Daylight and clock | Configured coordinates, local system time, IANA time zone (initially Europe/Stockholm). Recompute solar events daily. |
 
 ### Reference defaults (from the original React prototype, for continuity — not binding)
@@ -57,6 +58,15 @@ DEFAULT_STATIONS = [
 ]
 ```
 
+## Calendar panel (PI-07)
+
+- Config: optional `[calendar]` in `board.toml` with `calendar_id` and `credential_ref` (the name of the environment variable holding the service-account key file path). Without it there is no calendar panel.
+- The calendar is shared with the service account's email ("See all event details"); the app only reads it. Titles are private: they are never logged.
+- Shown rows: events that have not ended, soonest first, with "Idag" / "Imorgon" / weekday / date, time range (or "Heldag", "till HH:MM" while in progress), in the configured time zone.
+- Part of the same rotation and tap cycling as the league tables; leagues out of season drop out of the rotation, the calendar does not.
+- Failure handling: keep the last events, mark stale, show "calendar unavailable" only if there never was a successful poll.
+- Credentials: never commit them.
+
 ## Remote control and status (PI-08)
 
 - A small HTTP server embedded in the main Rust binary (same process as the renderer — no separate service), reachable over the home LAN. Plain HTTP for v1; add TLS/VPN only if ever exposed beyond the LAN.
@@ -73,8 +83,8 @@ DEFAULT_STATIONS = [
 
 ## Configuration and delivery
 
-- Version `board.toml` in the repo. It defines: station filters and walking times, coordinates, time zone, competitions (each optionally with a followed team), display windows and panel rotation.
-- Provision all provider credentials (SL API key if required, football-provider API keys) separately on the Pi — never in the repo.
+- Version `board.toml` in the repo. It defines: station filters and walking times, coordinates, time zone, competitions (each optionally with a followed team), display windows, an optional calendar and panel rotation.
+- Provision all provider credentials (SL API key if required, football-provider API keys, the Google service-account key for the calendar) separately on the Pi — never in the repo.
 - Default display windows: 06:00–09:00 and 16:00–22:30 on weekdays, 08:00–23:00 on weekends.
 - Evaluate display windows in local civil time, including daylight-saving transitions.
 

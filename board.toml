@@ -61,6 +61,15 @@ day_type = "weekend"
 start = "08:00"
 end = "23:00"
 
+# Shared Google calendar, shown as a panel next to the league tables.
+# Share the calendar with the service account's email ("See all event
+# details"), set `calendar_id` to the calendar's ID (Calendar settings ->
+# Integrate calendar) and point `credential_ref` at the environment variable
+# that holds the service-account key file path. Uncomment to enable.
+# [calendar]
+# calendar_id = "<id>@group.calendar.google.com"
+# credential_ref = "google-service-account"
+
 [panel_rotation]
 interval_seconds = 15
 panels = ["football"]

@@ -14,6 +14,7 @@ struct RawBoardConfig {
     competitions: Vec<RawCompetition>,
     #[serde(default)]
     display_windows: Vec<RawDisplayWindow>,
+    calendar: Option<RawCalendar>,
     panel_rotation: Option<RawPanelRotation>,
     touch: Option<RawTouch>,
 }
@@ -54,6 +55,12 @@ struct RawDisplayWindow {
     day_type: String,
     start: String,
     end: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCalendar {
+    calendar_id: String,
+    credential_ref: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +239,15 @@ pub struct DisplayWindow {
     pub end: Time,
 }
 
+/// A Google calendar shared with a service account, shown as a panel in the
+/// football rotation. `credential_ref` names the environment variable that
+/// holds the path of the service-account key file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalendarConfig {
+    pub calendar_id: String,
+    pub credential_ref: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelRotation {
     pub interval_seconds: u32,
@@ -246,6 +262,7 @@ pub struct BoardConfig {
     pub stations: Vec<Station>,
     pub competitions: Vec<Competition>,
     pub display_windows: Vec<DisplayWindow>,
+    pub calendar: Option<CalendarConfig>,
     pub panel_rotation: Option<PanelRotation>,
     pub touch: Option<TouchConfig>,
 }
@@ -417,6 +434,26 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
         });
     }
 
+    let calendar = match raw.calendar {
+        Some(calendar) => {
+            if calendar.calendar_id.trim().is_empty() {
+                return Err(BoardConfigError::Invalid(
+                    "calendar.calendar_id: must not be blank".to_string(),
+                ));
+            }
+            if calendar.credential_ref.trim().is_empty() {
+                return Err(BoardConfigError::Invalid(
+                    "calendar.credential_ref: must not be blank".to_string(),
+                ));
+            }
+            Some(CalendarConfig {
+                calendar_id: calendar.calendar_id.trim().to_string(),
+                credential_ref: calendar.credential_ref.trim().to_string(),
+            })
+        }
+        None => None,
+    };
+
     let panel_rotation = match raw.panel_rotation {
         Some(panel_rotation) => {
             if panel_rotation.interval_seconds == 0 {
@@ -471,6 +508,7 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
         stations,
         competitions,
         display_windows,
+        calendar,
         panel_rotation,
         touch,
     })

@@ -4,7 +4,7 @@ system:
   version: "0.1"
   status: specified
   layers: [presentation, application, platform]
-  external_sources: [sl-transport-api, open-meteo, football-data-org, highlightly-api, github-releases]
+  external_sources: [sl-transport-api, open-meteo, football-data-org, highlightly-api, google-calendar-api, github-releases]
   quality_attributes: { frame_time: "sustained ~50fps target on Pi 5 + Touch Display 2", legibility: "readable across a room at a glance" }
   verification_categories: [functional, semantic, contract, serialization, concurrency, performance, resilience, security, observability]
   context_budget: { max_owns_data: 5 }
@@ -38,6 +38,13 @@ capabilities:
     postconditions: [standings_rendered]
     invariants: [season_identified_during_offseason]
     failure_modes: [provider_unavailable, provider_rate_limited]
+  - id: show-calendar
+    version: "0.1"
+    status: specified
+    preconditions: [calendar_configured]
+    postconditions: [upcoming_events_rendered]
+    invariants: [calendar_is_read_only]
+    failure_modes: [calendar_api_unavailable]
   - id: schedule-display-power
     version: "0.1"
     status: specified
@@ -86,6 +93,16 @@ components:
     source_paths: [dashboard-core/src, dashboard-pi/src/lib.rs, dashboard-pi/src/main.rs, dashboard-pi/src/atomic_fs.rs, dashboard-pi/src/cache.rs]
     test_paths: [dashboard-core/tests/board_config.rs, dashboard-core/tests/weather.rs, dashboard-core/tests/clock.rs, dashboard-core/tests/daylight.rs, dashboard-core/tests/departures.rs, dashboard-core/tests/standings.rs, dashboard-core/src/render.rs, dashboard-core/src/flat.rs, dashboard-core/src/standings.rs, dashboard-core/src/daylight.rs, dashboard-core/src/theme.rs, dashboard-pi/src/cache.rs, dashboard-pi/src/atomic_fs.rs, dashboard-pi/src/main.rs]
     formal_assessment: { applies: false, rationale: "Pure rendering/data-presentation logic over single-threaded local state; no concurrency, distributed state, financial transactions, safety-critical or protocol concerns." }
+  - id: calendar-panel
+    version: "0.1"
+    status: specified
+    layer: application
+    owner: homelab
+    provides: [show-calendar]
+    owns_data: [calendar-event-cache]
+    source_paths: [dashboard-core/src/calendar.rs, dashboard-pi/src/google_calendar.rs, dashboard-pi/src/main.rs]
+    test_paths: [dashboard-core/src/calendar.rs, dashboard-core/src/flat.rs, dashboard-pi/src/cache.rs, dashboard-pi/src/google_calendar.rs, dashboard-core/tests/board_config.rs]
+    formal_assessment: { applies: false, rationale: "Read-only poll of one calendar into a cached event list; no concurrency or safety-critical behavior." }
   - id: display-power
     version: "0.1"
     status: specified
@@ -176,6 +193,12 @@ data_models:
     classification: internal
     external_source: highlightly-api
     fields: { competition: string, season: string, position: int, team: string, played: int, goal_difference: int, points: int }
+  - id: calendar-event-cache
+    version: "0.1"
+    owner: calendar-panel
+    classification: confidential
+    external_source: google-calendar-api
+    fields: { event_id: string, title: string, start: datetime, end: datetime, all_day: bool }
   - id: power-schedule-state
     version: "0.1"
     owner: display-power
@@ -214,6 +237,8 @@ requirements:
   - { id: req-daylight-func, version: "0.1", status: specified, category: functional, target: show-daylight, criteria: ["daylight duration equals sunset minus sunrise for a fixed date", "all four daylight times update when crossing local midnight"] }
   - { id: req-standings-func, version: "0.1", status: specified, category: functional, target: show-standings, criteria: ["both competitions are readable within one rotation", "rows follow the provider's ranking, including tied points"] }
   - { id: req-deploy-func, version: "0.1", status: specified, category: functional, target: deploy-release, criteria: ["a release that fails to render its first frame rolls back and is skipped on the next update check"] }
+  - { id: req-calendar-func, version: "0.1", status: specified, category: functional, target: show-calendar, criteria: ["upcoming events of the configured shared calendar are listed soonest first with a day label and time, in the configured time zone", "events that have already ended are not listed and an event in progress is marked"] }
+  - { id: req-calendar-resilience, version: "0.1", status: specified, category: resilience, kind: non-functional, target: show-calendar, criteria: ["a failed calendar poll keeps the last events and marks the panel stale rather than clearing it", "a cache written before the calendar panel existed still loads"] }
   - { id: req-schedule-semantic, version: "0.1", status: specified, category: semantic, target: schedule-display-power, criteria: ["a manual override takes priority over the display schedule"] }
   - { id: req-schedule-func, version: "0.1", status: specified, category: functional, target: schedule-display-power, criteria: ["separate weekday and weekend windows, including multiple windows per day, are evaluated in the configured zone's local civil time", "window boundaries are evaluated correctly on a daylight-saving transition date", "with a configured display window the backlight wakes and goes dark within one minute of the window boundary", "waking triggers a departures refresh"] }
   - { id: req-remote-control-contract, version: "0.1", status: specified, category: contract, target: remote-screen-control, criteria: ["POST /control returns 401 for a missing or invalid bearer token", "POST /control returns 200 with the applied state on success", "GET /status returns current state, per-panel freshness, uptime and version"] }
@@ -444,6 +469,12 @@ evidence:
   - { id: ev-ci-yml-release-gated-on-validate-and-publishes-digest, requirement_id: req-ci-validates-release, requirement_version: "0.1", method: inspection, passed: true, criteria: ["a release is only cut from a tag that passed board.toml validation and cross-compilation, with tests, clippy, and spec validation run locally", "a published release includes a verifiable digest for its bundle"], provenance: ".github/workflows/ci.yml", subject_revision: "0.1", timestamp: 2026-11-27, verifier: reviewer }
   - { id: ev-dashboard-pi-src-cache-rs-save_and_load_cache_round_trips_all_three_snapshots, requirement_id: req-resilience-offline, requirement_version: "0.1", method: test, passed: true, criteria: ["a cold boot without network shows the clock and last valid cached data per panel, marking unavailable feeds"], provenance: "dashboard-pi/src/cache.rs::cache::tests::save_and_load_cache_round_trips_all_three_snapshots", subject_revision: "0.1", timestamp: 2026-11-27, verifier: local }
   - { id: ev-dashboard-core-tests-schedule-rs-manual_override_wins_over_scheduled_standby, requirement_id: req-schedule-semantic, requirement_version: "0.1", method: test, passed: true, criteria: ["a manual override takes priority over the display schedule"], provenance: "dashboard-core/tests/schedule.rs::manual_override_wins_over_scheduled_standby", subject_revision: "0.1", timestamp: 2026-11-29, verifier: local }
+  - { id: ev-dashboard-core-src-calendar-rs-parses_timed_all_day_and_offsetless_events_and_skips_cancelled, requirement_id: req-calendar-func, requirement_version: "0.1", method: test, passed: true, criteria: ["upcoming events of the configured shared calendar are listed soonest first with a day label and time, in the configured time zone"], provenance: "dashboard-core/src/calendar.rs::tests::parses_timed_all_day_and_offsetless_events_and_skips_cancelled", subject_revision: "0.1", timestamp: 2026-11-29, verifier: local }
+  - { id: ev-dashboard-core-src-calendar-rs-rows_list_upcoming_events_in_order_with_swedish_day_labels, requirement_id: req-calendar-func, requirement_version: "0.1", method: test, passed: true, criteria: ["upcoming events of the configured shared calendar are listed soonest first with a day label and time, in the configured time zone"], provenance: "dashboard-core/src/calendar.rs::tests::rows_list_upcoming_events_in_order_with_swedish_day_labels", subject_revision: "0.1", timestamp: 2026-11-29, verifier: local }
+  - { id: ev-dashboard-core-src-calendar-rs-rows_list_upcoming_events_in_order_with_swedish_day_labels-ended, requirement_id: req-calendar-func, requirement_version: "0.1", method: test, passed: true, criteria: ["events that have already ended are not listed and an event in progress is marked"], provenance: "dashboard-core/src/calendar.rs::tests::rows_list_upcoming_events_in_order_with_swedish_day_labels", subject_revision: "0.1", timestamp: 2026-11-29, verifier: local }
+  - { id: ev-dashboard-core-src-calendar-rs-store_is_unavailable_fresh_then_stale_and_round_trips_its_snapshot, requirement_id: req-calendar-resilience, requirement_version: "0.1", method: test, passed: true, criteria: ["a failed calendar poll keeps the last events and marks the panel stale rather than clearing it"], provenance: "dashboard-core/src/calendar.rs::tests::store_is_unavailable_fresh_then_stale_and_round_trips_its_snapshot", subject_revision: "0.1", timestamp: 2026-11-29, verifier: local }
+  - { id: ev-dashboard-core-src-calendar-rs-rejects_malformed_json_and_unresolvable_times, requirement_id: req-calendar-resilience, requirement_version: "0.1", method: test, passed: true, criteria: ["a failed calendar poll keeps the last events and marks the panel stale rather than clearing it"], provenance: "dashboard-core/src/calendar.rs::tests::rejects_malformed_json_and_unresolvable_times", subject_revision: "0.1", timestamp: 2026-11-29, verifier: local }
+  - { id: ev-dashboard-pi-src-cache-rs-a_cache_written_before_the_calendar_panel_still_loads, requirement_id: req-calendar-resilience, requirement_version: "0.1", method: test, passed: true, criteria: ["a cache written before the calendar panel existed still loads"], provenance: "dashboard-pi/src/cache.rs::tests::a_cache_written_before_the_calendar_panel_still_loads", subject_revision: "0.1", timestamp: 2026-11-29, verifier: local }
 
 risks:
   - { id: risk-macroquad-wayland-fullscreen, target: dashboard-core, description: "Macroquad/GLFW fullscreen under Wayland is known to cap at ~30fps or panic on some miniquad backend configs; unconfirmed on this hardware.", treatment: mitigation, mitigated_by: [req-performance-framerate] }

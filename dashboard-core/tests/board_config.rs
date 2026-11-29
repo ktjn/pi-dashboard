@@ -266,3 +266,24 @@ fn season_window_requires_both_ends_and_valid_dates() {
         matches!(parse_board_config(&bad), Err(BoardConfigError::Invalid(m)) if m.contains("season_start"))
     );
 }
+
+#[test]
+fn calendar_is_optional_and_validated() {
+    let config = parse_board_config(&fixture("valid.toml")).expect("valid config must parse");
+    assert!(config.calendar.is_none());
+
+    let with_calendar = format!(
+        "{}\n[calendar]\ncalendar_id = \" family@group.calendar.google.com \"\ncredential_ref = \"google-service-account\"\n",
+        fixture("valid.toml")
+    );
+    let config = parse_board_config(&with_calendar).expect("calendar config must parse");
+    let calendar = config.calendar.expect("calendar must be present");
+    assert_eq!(calendar.calendar_id, "family@group.calendar.google.com");
+    assert_eq!(calendar.credential_ref, "google-service-account");
+
+    let blank = with_calendar.replace("family@group.calendar.google.com", "  ");
+    assert!(matches!(
+        parse_board_config(&blank),
+        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.calendar_id")
+    ));
+}
