@@ -1,7 +1,6 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use dashboard_core::daylight::daylight_window;
-use dashboard_core::render::{departures_card_3d_pose, standings_card_3d_pose};
 use dashboard_core::scene3d::{
     Card3DPose, DioramaOrbitController, FLIP_DURATION_SECONDS, MAX_PANEL_TEXTURE_DIM,
     PANEL_FLIP_DURATION_SECONDS, PanelFlipTransition, PanelSurfaceKey, SolarPhase, SplitFlapBoard,
@@ -2039,123 +2038,6 @@ fn build_card_frame_mesh_builds_four_metallic_outward_side_walls_that_rotate_wit
     }
     assert!(saw_pos_z && saw_neg_z);
     assert_eq!(unique_gpu_colors.len(), 1);
-}
-
-#[test]
-fn card_3d_pose_flip_and_hover_keep_all_eight_slab_corners_inside_ndc_and_depth_planes() {
-    let sizes = [
-        (1176.0_f32, 120.0_f32),
-        (1176.0_f32, 350.0_f32),
-        (776.0_f32, 350.0_f32),
-        (1176.0_f32, 336.0_f32),
-    ];
-    let light_dir = vec3(0.3, 0.7, 0.65).normalize();
-
-    let wide_pitch_yaw_pose = Card3DPose {
-        pitch_rad: 0.05,
-        yaw_rad: FRAC_PI_2,
-        depth_thickness: 0.068,
-        lift_z: 0.14,
-    };
-    let wide_front =
-        build_textured_card_face_mesh(9.8, 1.0, 0.034, wide_pitch_yaw_pose, false, None);
-    let max_wide_y = wide_front
-        .vertices
-        .iter()
-        .map(|v| v.position.y.abs())
-        .fold(0.0_f32, f32::max);
-    assert!(
-        max_wide_y <= 1.02,
-        "pitch-before-yaw must prevent wide card vertical blowup at yaw=PI/2, got max |y|={max_wide_y:.4}"
-    );
-
-    for (w, h) in sizes {
-        let (cam, half_w, half_h) = card_3d_camera(w, h);
-        let vp = camera_view_proj(&cam);
-        let view_dir = (cam.position - cam.target).normalize();
-
-        for step in 0..=16 {
-            let mut flip = PanelFlipTransition::new("allsvenskan");
-            flip.update("serie-a", 0.0);
-            if step > 0 && step < 16 {
-                flip.update(
-                    "serie-a",
-                    PANEL_FLIP_DURATION_SECONDS * (step as f32 / 16.0),
-                );
-            }
-            let pose = if step == 16 {
-                Card3DPose {
-                    pitch_rad: 0.0,
-                    yaw_rad: PI,
-                    depth_thickness: 0.068,
-                    lift_z: 0.0,
-                }
-            } else {
-                standings_card_3d_pose(1.5, Some(&flip), Some((1.0, 1.0)))
-            };
-            let half_z = pose.depth_thickness * 0.5;
-            let front = build_textured_card_face_mesh(half_w, half_h, half_z, pose, false, None);
-            let back = build_textured_card_face_mesh(half_w, half_h, half_z, pose, true, None);
-            let frame =
-                build_card_frame_mesh(half_w, half_h, half_z, pose, light_dir, view_dir, true);
-
-            for (part, mesh) in [("front", &front), ("back", &back), ("frame", &frame)] {
-                for v in &mesh.vertices {
-                    let cam_depth = cam.position.z - v.position.z;
-                    assert!(
-                        cam_depth > cam.z_near && cam_depth < cam.z_far,
-                        "{w}x{h} standings step={step} {part} clipped depth (cam_depth={cam_depth:.3}, z_near={:.3}, z_far={:.3})",
-                        cam.z_near,
-                        cam.z_far
-                    );
-                    let ndc = vp.project_point3(v.position);
-                    assert!(
-                        ndc.x.abs() <= 0.98 && ndc.y.abs() <= 0.98,
-                        "{w}x{h} standings step={step} yaw={:.3} {part} clipped NDC: ({:.4}, {:.4})",
-                        pose.yaw_rad,
-                        ndc.x,
-                        ndc.y
-                    );
-                }
-            }
-        }
-
-        for expanded in [false, true] {
-            for pointer in [
-                None,
-                Some((-1.0, -1.0)),
-                Some((1.0, -1.0)),
-                Some((1.0, 1.0)),
-                Some((-1.0, 1.0)),
-            ] {
-                for time_s in [0.0_f32, 1.2, 2.7, 4.4] {
-                    let pose = departures_card_3d_pose(time_s, 0, expanded, pointer);
-                    let half_z = pose.depth_thickness * 0.5;
-                    let front =
-                        build_textured_card_face_mesh(half_w, half_h, half_z, pose, false, None);
-                    let back =
-                        build_textured_card_face_mesh(half_w, half_h, half_z, pose, true, None);
-
-                    for (part, mesh) in [("front", &front), ("back", &back)] {
-                        for v in &mesh.vertices {
-                            let cam_depth = cam.position.z - v.position.z;
-                            assert!(
-                                cam_depth > cam.z_near && cam_depth < cam.z_far,
-                                "{w}x{h} departures expanded={expanded} ptr={pointer:?} {part} clipped depth"
-                            );
-                            let ndc = vp.project_point3(v.position);
-                            assert!(
-                                ndc.x.abs() <= 0.98 && ndc.y.abs() <= 0.98,
-                                "{w}x{h} departures expanded={expanded} ptr={pointer:?} {part} clipped NDC: ({:.4}, {:.4})",
-                                ndc.x,
-                                ndc.y
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[test]

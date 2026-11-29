@@ -1,7 +1,8 @@
-//! Shared visual identity: an ink-blue departure-board palette and the two
-//! vendored typefaces (`Space Mono` for numerals, `Inter` for prose), so
-//! every panel in `render.rs` draws from the same tokens instead of ad hoc
-//! macroquad color constants.
+//! Shared visual identity: the flat glance-view palettes (day and night),
+//! the ink-blue palette the 3D screensaver uses, and the vendored typefaces
+//! (`Inter Display SemiBold` for glanceable figures, `Inter` for prose,
+//! `Space Mono` for the split-flap clock), so every panel draws from the
+//! same tokens instead of ad hoc macroquad color constants.
 use crate::board_config::TransitMode;
 use crate::shaders3d::ShaderBank;
 use macroquad::color::Color;
@@ -20,6 +21,16 @@ pub const SANS_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Regular
 /// started (same requirement `load_ttf_font_from_bytes` always has), so
 /// each binary's `main` calls this once at startup rather than `theme.rs`
 /// trying to load them lazily itself.
+/// Vendored copy of Inter Display SemiBold (OFL, see
+/// `assets/fonts/OFL-Inter.txt`), the optical size Inter ships for large
+/// text. Used for the glanceable figures (clock, temperature, leave-in
+/// countdowns) that must read across a room on a 224 PPI panel.
+pub const DISPLAY_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf");
+
+pub fn load_display_font() -> Result<Font, macroquad::Error> {
+    macroquad::text::load_ttf_font_from_bytes(DISPLAY_FONT_BYTES)
+}
+
 pub fn load_fonts() -> Result<(Font, Font), macroquad::Error> {
     let mono = macroquad::text::load_ttf_font_from_bytes(MONO_FONT_BYTES)?;
     let sans = macroquad::text::load_ttf_font_from_bytes(SANS_FONT_BYTES)?;
@@ -203,12 +214,149 @@ pub fn status_color(is_stale: bool, is_unavailable: bool) -> Color {
 pub struct Theme<'a> {
     pub mono: &'a Font,
     pub sans: &'a Font,
+    pub display: &'a Font,
     pub shaders: &'a ShaderBank,
+}
+
+/// Flat, opaque color tokens for the glanceable main view. Two variants:
+/// `day` (cool neutral on near-black) and `night` (dim warm tones on black,
+/// used between civil dusk and civil dawn so the panel does not light up a
+/// dark room). Every text/background pair is chosen for at least 4.5:1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlancePalette {
+    pub background: Color,
+    pub surface: Color,
+    pub rule: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub warn: Color,
+    pub now_fill: Color,
+    pub now_text: Color,
+    pub down: Color,
+    pub sun: Color,
+    pub twilight: Color,
+    pub mode_dim: f32,
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+pub const GLANCE_DAY: GlancePalette = GlancePalette {
+    background: rgb(0x0D, 0x10, 0x15),
+    surface: rgb(0x17, 0x1C, 0x24),
+    rule: rgb(0x2A, 0x31, 0x3D),
+    text: rgb(0xF2, 0xF4, 0xF7),
+    muted: rgb(0xA3, 0xAD, 0xBB),
+    warn: rgb(0xFF, 0xB5, 0x47),
+    now_fill: rgb(0xFF, 0xB5, 0x47),
+    now_text: rgb(0x0B, 0x0D, 0x10),
+    down: rgb(0xFF, 0x8A, 0x80),
+    sun: rgb(0xF5, 0xC4, 0x51),
+    twilight: rgb(0x4A, 0x5A, 0x78),
+    mode_dim: 1.0,
+};
+
+pub const GLANCE_NIGHT: GlancePalette = GlancePalette {
+    background: rgb(0x00, 0x00, 0x00),
+    surface: rgb(0x0F, 0x0B, 0x08),
+    rule: rgb(0x2A, 0x20, 0x18),
+    text: rgb(0xE8, 0xC9, 0xA0),
+    muted: rgb(0xA8, 0x8A, 0x6A),
+    warn: rgb(0xF0, 0xA0, 0x50),
+    now_fill: rgb(0xF0, 0xA0, 0x50),
+    now_text: rgb(0x00, 0x00, 0x00),
+    down: rgb(0xE0, 0x80, 0x70),
+    sun: rgb(0x7A, 0x55, 0x30),
+    twilight: rgb(0x3A, 0x2C, 0x20),
+    mode_dim: 0.7,
+};
+
+pub fn glance_palette(night: bool) -> &'static GlancePalette {
+    if night { &GLANCE_NIGHT } else { &GLANCE_DAY }
+}
+
+fn relative_luminance(color: Color) -> f32 {
+    fn channel(c: f32) -> f32 {
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+}
+
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Mode badge fill for the glance view, dimmed for the night palette.
+pub fn glance_mode_color(mode: TransitMode, glance: &GlancePalette) -> Color {
+    let base = mode_badge_color(mode);
+    Color {
+        r: base.r * glance.mode_dim,
+        g: base.g * glance.mode_dim,
+        b: base.b * glance.mode_dim,
+        a: 1.0,
+    }
+}
+
+/// Black or white label text, whichever contrasts more with `fill`.
+pub fn badge_text_color(fill: Color) -> Color {
+    let black = rgb(0x0B, 0x0D, 0x10);
+    let white = rgb(0xFF, 0xFF, 0xFF);
+    if contrast_ratio(fill, black) >= contrast_ratio(fill, white) {
+        black
+    } else {
+        white
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glance_palettes_meet_wcag_aa_for_every_text_pair() {
+        for glance in [&GLANCE_DAY, &GLANCE_NIGHT] {
+            for fg in [glance.text, glance.muted, glance.warn, glance.down] {
+                assert!(contrast_ratio(fg, glance.background) >= 4.5);
+                assert!(contrast_ratio(fg, glance.surface) >= 4.5);
+            }
+            assert!(contrast_ratio(glance.now_text, glance.now_fill) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn badge_text_color_keeps_mode_badges_at_aa_contrast() {
+        for mode in [
+            TransitMode::Metro,
+            TransitMode::Train,
+            TransitMode::Tram,
+            TransitMode::Bus,
+            TransitMode::Ferry,
+        ] {
+            let fill = glance_mode_color(mode, &GLANCE_DAY);
+            assert!(
+                contrast_ratio(badge_text_color(fill), fill) >= 4.5,
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn glance_palette_selects_night_variant() {
+        assert_eq!(glance_palette(false), &GLANCE_DAY);
+        assert_eq!(glance_palette(true), &GLANCE_NIGHT);
+    }
 
     #[test]
     fn status_color_maps_fresh_stale_and_unavailable() {

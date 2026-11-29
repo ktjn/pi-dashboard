@@ -1,0 +1,1011 @@
+//! Flat, glanceable main view for the 1200×1920 Touch Display 2.
+//!
+//! Layout geometry and grouping live in `render.rs` (pure, tested); this
+//! module turns them into opaque 2D draws with no 3D passes, so the main
+//! view stays legible across a room and cheap to render. The 3D scenes are
+//! reserved for the screensaver.
+use crate::clock::LocalClock;
+use crate::daylight::DaylightWindow;
+use crate::render::{
+    CountdownTone, DISRUPTION_LINE_HEIGHT, DashboardLayout, DepartureRowLayout, HEADER_HEIGHT,
+    MAX_STANDINGS_ROWS_PER_PANEL, SCREEN_MARGIN_X, STANDINGS_COL_HEADER_HEIGHT,
+    STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT, STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT,
+    StandingsRenderContext, StandingsZone, StationCardLayout, StationHeaderMeta,
+    classify_standings_zone, countdown_tone, format_daylight_strip, format_following_countdowns,
+    format_local_date, hero_countdown,
+};
+use crate::scene3d::{SolarPhase, SolarSceneState};
+use crate::standings::{StandingsPanelState, StandingsRow};
+use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color, mode_label};
+use crate::weather::WeatherPanelState;
+use macroquad::color::Color;
+use macroquad::text::Font;
+
+const CARD_RADIUS: f32 = 20.0;
+const CARD_PADDING_X: f32 = 32.0;
+const HERO_BLOCK_WIDTH: f32 = 400.0;
+const STANDINGS_BOTTOM_MARGIN: f32 = 56.0;
+
+/// Night palette between civil dusk and civil dawn.
+pub fn use_night_palette(scene: Option<&SolarSceneState>) -> bool {
+    scene.is_some_and(|scene| scene.phase == SolarPhase::Night)
+}
+
+pub fn format_header_time(clock: &LocalClock) -> String {
+    format!("{:02}:{:02}", clock.hour, clock.minute)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeatherHeaderText {
+    pub temperature: Option<String>,
+    pub detail: String,
+    pub age: Option<String>,
+    pub age_is_warning: bool,
+}
+
+/// Header weather text. The age of the reading is always shown
+/// (`req-clock-weather-func`), muted while fresh and in the warning color
+/// once stale.
+pub fn format_weather_header(state: &WeatherPanelState) -> WeatherHeaderText {
+    match state {
+        WeatherPanelState::Fresh { reading, age } | WeatherPanelState::Stale { reading, age } => {
+            let stale = matches!(state, WeatherPanelState::Stale { .. });
+            let temp = reading.temp_c.round();
+            let temp = if temp == 0.0 { 0.0 } else { temp };
+            WeatherHeaderText {
+                temperature: Some(format!("{temp:.0}°")),
+                detail: format!("{}% rain next hour", reading.precip_probability_pct),
+                age: Some(if stale {
+                    format!("stale · {} min old", age.whole_minutes())
+                } else {
+                    format!("updated {} min ago", age.whole_minutes())
+                }),
+                age_is_warning: stale,
+            }
+        }
+        WeatherPanelState::Unavailable => WeatherHeaderText {
+            temperature: None,
+            detail: "weather unavailable".to_string(),
+            age: None,
+            age_is_warning: true,
+        },
+    }
+}
+
+/// Positions along a bar spanning civil dawn (0.0) to civil dusk (1.0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DaylightBar {
+    pub sunrise: f32,
+    pub sunset: f32,
+    pub now: Option<f32>,
+}
+
+fn fraction_between(
+    start: jiff::civil::DateTime,
+    end: jiff::civil::DateTime,
+    at: jiff::civil::DateTime,
+) -> Option<f32> {
+    let span = end.duration_since(start).as_secs_f64();
+    if !span.is_finite() || span <= 0.0 {
+        return None;
+    }
+    Some((at.duration_since(start).as_secs_f64() / span) as f32)
+}
+
+pub fn daylight_bar(window: &DaylightWindow, now: jiff::civil::DateTime) -> Option<DaylightBar> {
+    let sunrise = fraction_between(window.civil_dawn, window.civil_dusk, window.sunrise)?;
+    let sunset = fraction_between(window.civil_dawn, window.civil_dusk, window.sunset)?;
+    let now = fraction_between(window.civil_dawn, window.civil_dusk, now)
+        .filter(|fraction| (0.0..=1.0).contains(fraction));
+    Some(DaylightBar {
+        sunrise: sunrise.clamp(0.0, 1.0),
+        sunset: sunset.clamp(0.0, 1.0),
+        now,
+    })
+}
+
+pub fn local_civil_now(clock: &LocalClock) -> Option<jiff::civil::DateTime> {
+    jiff::civil::DateTime::new(
+        clock.year,
+        clock.month as i8,
+        clock.day as i8,
+        clock.hour as i8,
+        clock.minute as i8,
+        clock.second as i8,
+        0,
+    )
+    .ok()
+}
+
+/// Rows of the standings table that fit between `table_top` and the bottom
+/// margin; the table keeps the top of the provider's ranking.
+pub fn standings_rows_that_fit(table_top: f32, screen_height: f32) -> usize {
+    let available = screen_height
+        - STANDINGS_BOTTOM_MARGIN
+        - table_top
+        - STANDINGS_HEADER_HEIGHT
+        - STANDINGS_COL_HEADER_HEIGHT;
+    if !available.is_finite() || available <= 0.0 {
+        return 0;
+    }
+    ((available / STANDINGS_ROW_HEIGHT).floor() as usize).min(MAX_STANDINGS_ROWS_PER_PANEL)
+}
+
+pub struct FlatDashboardFrame<'a> {
+    pub clock: &'a LocalClock,
+    pub weather: &'a WeatherPanelState,
+    pub stations: &'a [StationHeaderMeta<'a>],
+    pub layout: &'a DashboardLayout,
+    pub daylight: Option<&'a DaylightWindow>,
+    pub palette: &'a GlancePalette,
+    pub standings: StandingsRenderContext<'a>,
+    pub standings_state: &'a StandingsPanelState,
+}
+
+pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
+    use macroquad::window::{clear_background, screen_height, screen_width};
+
+    let screen_w = screen_width();
+    let screen_h = screen_height();
+    let colors = frame.palette;
+    clear_background(colors.background);
+
+    draw_header(frame.clock, frame.weather, screen_w, colors, theme);
+    for (meta, card) in frame.stations.iter().zip(frame.layout.stations.iter()) {
+        draw_station_card(meta, card, screen_w, colors, theme);
+    }
+    if let Some(window) = frame.daylight {
+        draw_daylight(
+            window,
+            local_civil_now(frame.clock),
+            frame.layout.daylight_top,
+            screen_w,
+            colors,
+            theme,
+        );
+    }
+    draw_standings(
+        &frame.standings,
+        frame.standings_state,
+        frame.layout.standings_top,
+        screen_w,
+        screen_h,
+        colors,
+        theme,
+    );
+}
+
+fn text_width(text: &str, font: &Font, size: u16) -> f32 {
+    macroquad::text::measure_text(text, Some(font), size, 1.0).width
+}
+
+fn draw_text(text: &str, x: f32, baseline: f32, font: &Font, size: u16, color: Color) {
+    macroquad::text::draw_text_ex(
+        text,
+        x,
+        baseline,
+        macroquad::text::TextParams {
+            font: Some(font),
+            font_size: size,
+            color,
+            ..Default::default()
+        },
+    );
+}
+
+fn draw_text_right(text: &str, right: f32, baseline: f32, font: &Font, size: u16, color: Color) {
+    let width = text_width(text, font, size);
+    draw_text(text, right - width, baseline, font, size, color);
+}
+
+fn fit_text(text: &str, max_width: f32, font: &Font, size: u16) -> String {
+    if text_width(text, font, size) <= max_width {
+        return text.to_string();
+    }
+    let mut clipped = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{clipped}{ch}…");
+        if text_width(&candidate, font, size) > max_width {
+            break;
+        }
+        clipped.push(ch);
+    }
+    format!("{}…", clipped.trim_end())
+}
+
+fn fill_rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
+    use macroquad::shapes::{draw_circle, draw_rectangle};
+    let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+    draw_rectangle(x + r, y, w - 2.0 * r, h, color);
+    draw_rectangle(x, y + r, r, h - 2.0 * r, color);
+    draw_rectangle(x + w - r, y + r, r, h - 2.0 * r, color);
+    for (cx, cy) in [
+        (x + r, y + r),
+        (x + w - r, y + r),
+        (x + r, y + h - r),
+        (x + w - r, y + h - r),
+    ] {
+        draw_circle(cx, cy, r, color);
+    }
+}
+
+/// Outlined rounded rect: `(radius, thickness)` of the outline in `color`,
+/// filled inside with `fill`.
+fn stroke_rounded_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    (radius, thickness): (f32, f32),
+    color: Color,
+    fill: Color,
+) {
+    fill_rounded_rect(x, y, w, h, radius, color);
+    fill_rounded_rect(
+        x + thickness,
+        y + thickness,
+        w - 2.0 * thickness,
+        h - 2.0 * thickness,
+        (radius - thickness).max(0.0),
+        fill,
+    );
+}
+
+/// Pill with a label; returns its width.
+fn draw_badge(
+    label: &str,
+    x: f32,
+    y: f32,
+    height: f32,
+    size: u16,
+    fill: Color,
+    font: &Font,
+) -> f32 {
+    let width = text_width(label, font, size) + 28.0;
+    fill_rounded_rect(x, y, width, height, 8.0, fill);
+    let baseline = y + height / 2.0 + f32::from(size) * 0.36;
+    draw_text(
+        label,
+        x + 14.0,
+        baseline,
+        font,
+        size,
+        badge_text_color(fill),
+    );
+    width
+}
+
+fn tone_color(tone: CountdownTone, colors: &GlancePalette) -> Color {
+    match tone {
+        CountdownTone::Now | CountdownTone::Soon => colors.warn,
+        CountdownTone::Later => colors.text,
+        CountdownTone::TooLate => colors.muted,
+    }
+}
+
+fn draw_header(
+    clock: &LocalClock,
+    weather: &WeatherPanelState,
+    screen_w: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    use macroquad::shapes::draw_rectangle;
+
+    let left = SCREEN_MARGIN_X + 16.0;
+    let right = screen_w - SCREEN_MARGIN_X - 16.0;
+
+    draw_text(
+        &format_header_time(clock),
+        left - 6.0,
+        168.0,
+        theme.display,
+        184,
+        colors.text,
+    );
+    draw_text(
+        &format_local_date(clock),
+        left,
+        216.0,
+        theme.sans,
+        40,
+        colors.muted,
+    );
+
+    let text = format_weather_header(weather);
+    match &text.temperature {
+        Some(temperature) => {
+            draw_text_right(temperature, right, 128.0, theme.display, 132, colors.text);
+            draw_text_right(&text.detail, right, 176.0, theme.sans, 36, colors.text);
+        }
+        None => draw_text_right(&text.detail, right, 128.0, theme.sans, 40, colors.warn),
+    }
+    if let Some(age) = &text.age {
+        let color = if text.age_is_warning {
+            colors.warn
+        } else {
+            colors.muted
+        };
+        draw_text_right(age, right, 216.0, theme.sans, 30, color);
+    }
+
+    draw_rectangle(
+        SCREEN_MARGIN_X,
+        HEADER_HEIGHT - 2.0,
+        screen_w - 2.0 * SCREEN_MARGIN_X,
+        2.0,
+        colors.rule,
+    );
+}
+
+fn draw_station_card(
+    meta: &StationHeaderMeta<'_>,
+    card: &StationCardLayout,
+    screen_w: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    use macroquad::shapes::{draw_rectangle, draw_triangle_lines};
+
+    let card_x = SCREEN_MARGIN_X;
+    let card_w = screen_w - 2.0 * SCREEN_MARGIN_X;
+    let inner_x = card_x + CARD_PADDING_X;
+    let inner_right = card_x + card_w - CARD_PADDING_X;
+    fill_rounded_rect(
+        card_x,
+        card.top,
+        card_w,
+        card.bottom - card.top,
+        CARD_RADIUS,
+        colors.surface,
+    );
+
+    let mode_color = glance_mode_color(meta.mode, colors);
+    let header_y = card.top + STATION_CARD_PADDING_Y;
+    let header_mid = header_y + STATION_HEADER_HEIGHT / 2.0;
+    let badge_w = draw_badge(
+        mode_label(meta.mode),
+        inner_x,
+        header_mid - 20.0,
+        40.0,
+        24,
+        mode_color,
+        theme.display,
+    );
+    let name_x = inner_x + badge_w + 20.0;
+    draw_text(
+        meta.name,
+        name_x,
+        header_mid + 16.0,
+        theme.display,
+        46,
+        colors.text,
+    );
+    let walk = format!("{} min walk", meta.walk_time_min);
+    let walk_x = name_x + text_width(meta.name, theme.display, 46) + 20.0;
+    draw_text(
+        &walk,
+        walk_x,
+        header_mid + 12.0,
+        theme.sans,
+        32,
+        colors.muted,
+    );
+
+    if let Some(note) = &card.stale_note {
+        let size = 28;
+        let pill_w = text_width(note, theme.sans, size) + 36.0;
+        let pill_x = inner_right - pill_w;
+        stroke_rounded_rect(
+            pill_x,
+            header_mid - 22.0,
+            pill_w,
+            44.0,
+            (22.0, 2.0),
+            colors.warn,
+            colors.surface,
+        );
+        draw_text(
+            note,
+            pill_x + 18.0,
+            header_mid + 10.0,
+            theme.sans,
+            size,
+            colors.warn,
+        );
+    }
+
+    if let Some(status) = card.empty_status_text {
+        let baseline = header_y + STATION_HEADER_HEIGHT + 46.0;
+        let color = if status == "departures unavailable" {
+            colors.down
+        } else {
+            colors.muted
+        };
+        draw_text(status, inner_x, baseline, theme.sans, 36, color);
+    }
+
+    for (index, row) in card.rows.iter().enumerate() {
+        if index > 0 {
+            draw_rectangle(inner_x, row.y, inner_right - inner_x, 1.0, colors.rule);
+        }
+        if row.is_hero {
+            draw_hero_row(row, mode_color, inner_x, inner_right, colors, theme);
+        } else {
+            draw_secondary_row(row, mode_color, inner_x, inner_right, colors, theme);
+        }
+        if let Some(detail) = &row.expanded {
+            let mut baseline = detail.y + 34.0;
+            for line in &detail.disruption_lines {
+                draw_text(line, inner_x, baseline, theme.sans, 30, colors.warn);
+                baseline += 40.0;
+            }
+            if !detail.upcoming.is_empty() {
+                let upcoming = format!("Nästa: {}", detail.upcoming.join(" · "));
+                draw_text(&upcoming, inner_x, baseline, theme.sans, 30, colors.text);
+            }
+        }
+    }
+
+    if let Some(disruption) = &card.disruption {
+        draw_rectangle(
+            inner_x,
+            disruption.y - 6.0,
+            inner_right - inner_x,
+            1.0,
+            colors.rule,
+        );
+        let icon = 30.0;
+        let icon_y = disruption.y + 6.0;
+        let a = macroquad::math::vec2(inner_x + icon / 2.0, icon_y);
+        let b = macroquad::math::vec2(inner_x, icon_y + icon);
+        let c = macroquad::math::vec2(inner_x + icon, icon_y + icon);
+        draw_triangle_lines(a, b, c, 3.0, colors.warn);
+        draw_rectangle(
+            inner_x + icon / 2.0 - 1.5,
+            icon_y + 10.0,
+            3.0,
+            10.0,
+            colors.warn,
+        );
+        draw_rectangle(
+            inner_x + icon / 2.0 - 1.5,
+            icon_y + 23.0,
+            3.0,
+            3.0,
+            colors.warn,
+        );
+        let text_x = inner_x + icon + 16.0;
+        let mut baseline = disruption.y + 32.0;
+        for line in &disruption.lines {
+            let fitted = fit_text(line, inner_right - text_x, theme.sans, 30);
+            draw_text(&fitted, text_x, baseline, theme.sans, 30, colors.warn);
+            baseline += DISRUPTION_LINE_HEIGHT;
+        }
+    }
+}
+
+fn draw_line_badge(
+    line: &str,
+    (x, y): (f32, f32),
+    height: f32,
+    size: u16,
+    mode_color: Color,
+    colors: &GlancePalette,
+    theme: &Theme,
+) -> f32 {
+    let width = (text_width(line, theme.display, size) + 24.0).max(72.0);
+    stroke_rounded_rect(x, y, width, height, (8.0, 3.0), mode_color, colors.surface);
+    let label_w = text_width(line, theme.display, size);
+    let baseline = y + height / 2.0 + f32::from(size) * 0.36;
+    draw_text(
+        line,
+        x + (width - label_w) / 2.0,
+        baseline,
+        theme.display,
+        size,
+        colors.text,
+    );
+    width
+}
+
+fn draw_hero_row(
+    row: &DepartureRowLayout,
+    mode_color: Color,
+    inner_x: f32,
+    inner_right: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    let tone = countdown_tone(row.group.countdown_min);
+    let hero = hero_countdown(row.group.countdown_min);
+    let block_y = row.y + 4.0;
+    let block_h = row.height - 8.0;
+    let block_mid = block_y + block_h / 2.0;
+
+    let foreground = if tone == CountdownTone::Now {
+        fill_rounded_rect(
+            inner_x,
+            block_y,
+            HERO_BLOCK_WIDTH,
+            block_h,
+            16.0,
+            colors.now_fill,
+        );
+        colors.now_text
+    } else {
+        tone_color(tone, colors)
+    };
+
+    if hero.lead.is_empty() {
+        let size = 96;
+        let width = text_width(&hero.value, theme.display, size);
+        let x = inner_x + (HERO_BLOCK_WIDTH - width) / 2.0;
+        draw_text(
+            &hero.value,
+            x,
+            block_mid + 34.0,
+            theme.display,
+            size,
+            foreground,
+        );
+    } else {
+        let (lead_size, value_size, unit_size) = (36, 132, 36);
+        let lead_w = text_width(hero.lead, theme.sans, lead_size);
+        let value_w = text_width(&hero.value, theme.display, value_size);
+        let unit_w = text_width(hero.unit, theme.sans, unit_size);
+        let total = lead_w + 14.0 + value_w + 12.0 + unit_w;
+        let mut x = inner_x + ((HERO_BLOCK_WIDTH - total) / 2.0).max(0.0);
+        let baseline = block_mid + 47.0;
+        draw_text(hero.lead, x, baseline, theme.sans, lead_size, foreground);
+        x += lead_w + 14.0;
+        draw_text(
+            &hero.value,
+            x,
+            baseline,
+            theme.display,
+            value_size,
+            foreground,
+        );
+        x += value_w + 12.0;
+        draw_text(hero.unit, x, baseline, theme.sans, unit_size, foreground);
+    }
+
+    let text_x = inner_x + HERO_BLOCK_WIDTH + 36.0;
+    let badge_w = draw_line_badge(
+        &row.group.line,
+        (text_x, block_mid - 50.0),
+        52.0,
+        32,
+        mode_color,
+        colors,
+        theme,
+    );
+    let dest_x = text_x + badge_w + 18.0;
+    let destination = fit_text(
+        &row.group.destination,
+        inner_right - dest_x,
+        theme.display,
+        44,
+    );
+    draw_text(
+        &destination,
+        dest_x,
+        block_mid - 9.0,
+        theme.display,
+        44,
+        colors.text,
+    );
+    if let Some(following) = format_following_countdowns(&row.group.following) {
+        draw_text(
+            &following,
+            text_x,
+            block_mid + 50.0,
+            theme.sans,
+            34,
+            colors.muted,
+        );
+    }
+}
+
+fn draw_secondary_row(
+    row: &DepartureRowLayout,
+    mode_color: Color,
+    inner_x: f32,
+    inner_right: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    let mid = row.y + row.height / 2.0;
+    let tone = countdown_tone(row.group.countdown_min);
+    let hero = hero_countdown(row.group.countdown_min);
+    let countdown = if hero.lead.is_empty() {
+        hero.value
+    } else {
+        format!("{} {} {}", hero.lead, hero.value, hero.unit)
+    };
+    let countdown_w = text_width(&countdown, theme.display, 42);
+    draw_text_right(
+        &countdown,
+        inner_right,
+        mid + 15.0,
+        theme.display,
+        42,
+        tone_color(tone, colors),
+    );
+
+    let badge_w = draw_line_badge(
+        &row.group.line,
+        (inner_x, mid - 22.0),
+        44.0,
+        28,
+        mode_color,
+        colors,
+        theme,
+    );
+    let dest_x = inner_x + badge_w + 18.0;
+    let following = format_following_countdowns(&row.group.following);
+    let following_w = following
+        .as_deref()
+        .map(|text| text_width(text, theme.sans, 30) + 24.0)
+        .unwrap_or(0.0);
+    let dest_max = inner_right - countdown_w - 32.0 - dest_x - following_w;
+    let destination = fit_text(&row.group.destination, dest_max.max(80.0), theme.sans, 38);
+    draw_text(
+        &destination,
+        dest_x,
+        mid + 13.0,
+        theme.sans,
+        38,
+        colors.text,
+    );
+    if let Some(following) = following {
+        let x = dest_x + text_width(&destination, theme.sans, 38) + 24.0;
+        draw_text(&following, x, mid + 11.0, theme.sans, 30, colors.muted);
+    }
+}
+
+fn draw_daylight(
+    window: &DaylightWindow,
+    now: Option<jiff::civil::DateTime>,
+    top: f32,
+    screen_w: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    use macroquad::shapes::draw_rectangle;
+
+    let left = SCREEN_MARGIN_X + 16.0;
+    let right = screen_w - SCREEN_MARGIN_X - 16.0;
+    let width = right - left;
+    let text = format_daylight_strip(window);
+
+    let label = |name: &str, value: &str| format!("{name} {value}");
+    let sunrise = label("Sunrise", &text.sunrise_text);
+    let sunset = label("Sunset", &text.sunset_text);
+    draw_text(
+        &text.duration_text,
+        left + (width - text_width(&text.duration_text, theme.display, 34)) / 2.0,
+        top + 40.0,
+        theme.display,
+        34,
+        colors.text,
+    );
+
+    let bar_y = top + 64.0;
+    let bar_h = 20.0;
+    draw_rectangle(left, bar_y, width, bar_h, colors.twilight);
+
+    let bar = now.and_then(|now| daylight_bar(window, now));
+    if let Some(bar) = bar {
+        let day_x = left + width * bar.sunrise;
+        let day_w = width * (bar.sunset - bar.sunrise);
+        draw_rectangle(day_x, bar_y, day_w, bar_h, colors.rule);
+        if let Some(now_fraction) = bar.now {
+            let lit = (now_fraction.clamp(bar.sunrise, bar.sunset) - bar.sunrise) * width;
+            draw_rectangle(day_x, bar_y, lit, bar_h, colors.sun);
+            let marker_x = left + width * now_fraction;
+            fill_rounded_rect(
+                marker_x - 4.0,
+                bar_y - 12.0,
+                8.0,
+                bar_h + 24.0,
+                4.0,
+                colors.text,
+            );
+        }
+        let sunrise_x = (day_x).clamp(left, right - text_width(&sunrise, theme.sans, 30));
+        let sunset_x = (day_x + day_w).clamp(left + text_width(&sunset, theme.sans, 30), right);
+        draw_text(
+            &sunrise,
+            sunrise_x,
+            top + 122.0,
+            theme.sans,
+            30,
+            colors.text,
+        );
+        draw_text_right(&sunset, sunset_x, top + 122.0, theme.sans, 30, colors.text);
+    } else {
+        draw_text(&sunrise, left, top + 122.0, theme.sans, 30, colors.text);
+        draw_text_right(&sunset, right, top + 122.0, theme.sans, 30, colors.text);
+    }
+
+    draw_text(
+        &label("Dawn", &text.civil_dawn_text),
+        left,
+        top + 40.0,
+        theme.sans,
+        28,
+        colors.muted,
+    );
+    draw_text_right(
+        &label("Dusk", &text.civil_dusk_text),
+        right,
+        top + 40.0,
+        theme.sans,
+        28,
+        colors.muted,
+    );
+}
+
+fn standings_rows(state: &StandingsPanelState) -> &[StandingsRow] {
+    match state {
+        StandingsPanelState::Fresh(rows) | StandingsPanelState::Stale { rows, .. } => rows,
+        StandingsPanelState::Unavailable => &[],
+    }
+}
+
+fn draw_standings(
+    context: &StandingsRenderContext<'_>,
+    state: &StandingsPanelState,
+    top: f32,
+    screen_w: f32,
+    screen_h: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    use macroquad::shapes::{draw_circle, draw_circle_lines, draw_rectangle};
+
+    let left = SCREEN_MARGIN_X + 16.0;
+    let right = screen_w - SCREEN_MARGIN_X - 16.0;
+    let rows = standings_rows(state);
+
+    let (title, season) = rows
+        .first()
+        .map(|row| (row.competition.as_str(), row.season.as_str()))
+        .unwrap_or((context.competition_label, ""));
+    let header_baseline = top + 50.0;
+    draw_text(title, left, header_baseline, theme.display, 42, colors.text);
+    let mut x = left + text_width(title, theme.display, 42) + 20.0;
+    if !season.is_empty() {
+        draw_text(
+            season,
+            x,
+            header_baseline - 2.0,
+            theme.sans,
+            30,
+            colors.muted,
+        );
+        x += text_width(season, theme.sans, 30) + 20.0;
+    }
+    if let StandingsPanelState::Stale { age, .. } = state {
+        let note = format!("updated {} min ago", age.whole_minutes());
+        draw_text(&note, x, header_baseline - 2.0, theme.sans, 28, colors.warn);
+    }
+
+    let dot_spacing = 32.0;
+    let dots_w = dot_spacing * context.panel_count.saturating_sub(1) as f32;
+    let mut dot_x = right - dots_w - 8.0;
+    if context.is_paused {
+        draw_text_right(
+            "paused",
+            dot_x - 24.0,
+            header_baseline - 2.0,
+            theme.sans,
+            28,
+            colors.muted,
+        );
+    }
+    for index in 0..context.panel_count {
+        let cy = header_baseline - 12.0;
+        if index == context.active_index {
+            draw_circle(dot_x, cy, 9.0, colors.text);
+        } else {
+            draw_circle_lines(dot_x, cy, 8.0, 2.0, colors.muted);
+        }
+        dot_x += dot_spacing;
+    }
+
+    let progress_y = top + STANDINGS_HEADER_HEIGHT - 6.0;
+    draw_rectangle(left, progress_y, right - left, 2.0, colors.rule);
+    if !context.is_paused && context.panel_count > 1 {
+        let progress = context.rotation_progress.clamp(0.0, 1.0);
+        draw_rectangle(
+            left,
+            progress_y,
+            (right - left) * progress,
+            2.0,
+            colors.muted,
+        );
+    }
+
+    if rows.is_empty() {
+        let status = if matches!(state, StandingsPanelState::Unavailable) {
+            "standings unavailable"
+        } else {
+            "no standings"
+        };
+        draw_text(
+            status,
+            left,
+            top + STANDINGS_HEADER_HEIGHT + 48.0,
+            theme.sans,
+            34,
+            colors.muted,
+        );
+        return;
+    }
+
+    let col_pos = left;
+    let col_team = left + 72.0;
+    let col_played = right - 250.0;
+    let col_gd = right - 120.0;
+    let col_pts = right;
+    let col_baseline = top + STANDINGS_HEADER_HEIGHT + 30.0;
+    draw_text("#", col_pos, col_baseline, theme.sans, 26, colors.muted);
+    draw_text("Team", col_team, col_baseline, theme.sans, 26, colors.muted);
+    draw_text_right("P", col_played, col_baseline, theme.sans, 26, colors.muted);
+    draw_text_right("GD", col_gd, col_baseline, theme.sans, 26, colors.muted);
+    draw_text_right("Pts", col_pts, col_baseline, theme.sans, 26, colors.muted);
+
+    let table_top = top + STANDINGS_HEADER_HEIGHT + STANDINGS_COL_HEADER_HEIGHT;
+    let visible = standings_rows_that_fit(top, screen_h);
+    for (index, row) in rows.iter().take(visible).enumerate() {
+        let row_y = table_top + index as f32 * STANDINGS_ROW_HEIGHT;
+        draw_rectangle(left, row_y, right - left, 1.0, colors.rule);
+        let baseline = row_y + 38.0;
+        let zone_color = match classify_standings_zone(row.position, rows.len()) {
+            StandingsZone::Leader => colors.sun,
+            StandingsZone::European => colors.text,
+            StandingsZone::MidTable => colors.muted,
+            StandingsZone::Relegation => colors.down,
+        };
+        draw_text(
+            &row.position.to_string(),
+            col_pos,
+            baseline,
+            theme.display,
+            32,
+            zone_color,
+        );
+        let team = fit_text(&row.team, col_played - 80.0 - col_team, theme.sans, 34);
+        draw_text(&team, col_team, baseline, theme.sans, 34, colors.text);
+        draw_text_right(
+            &row.played.to_string(),
+            col_played,
+            baseline,
+            theme.sans,
+            32,
+            colors.muted,
+        );
+        draw_text_right(
+            &format!("{:+}", row.goal_difference),
+            col_gd,
+            baseline,
+            theme.sans,
+            32,
+            colors.muted,
+        );
+        draw_text_right(
+            &row.points.to_string(),
+            col_pts,
+            baseline,
+            theme.display,
+            34,
+            colors.text,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weather::WeatherReading;
+    use time::Duration;
+    use time::macros::datetime;
+
+    fn reading(temp_c: f64) -> WeatherReading {
+        WeatherReading {
+            temp_c,
+            precip_probability_pct: 45,
+            observed_at: datetime!(2026-06-21 10:00:00 UTC),
+        }
+    }
+
+    #[test]
+    fn header_time_drops_seconds() {
+        let clock = LocalClock {
+            year: 2026,
+            month: 6,
+            day: 21,
+            hour: 7,
+            minute: 5,
+            second: 59,
+        };
+        assert_eq!(format_header_time(&clock), "07:05");
+    }
+
+    #[test]
+    fn weather_header_always_identifies_reading_age() {
+        let fresh = format_weather_header(&WeatherPanelState::Fresh {
+            reading: reading(3.6),
+            age: Duration::minutes(3),
+        });
+        assert_eq!(fresh.temperature.as_deref(), Some("4°"));
+        assert_eq!(fresh.detail, "45% rain next hour");
+        assert_eq!(fresh.age.as_deref(), Some("updated 3 min ago"));
+        assert!(!fresh.age_is_warning);
+
+        let stale = format_weather_header(&WeatherPanelState::Stale {
+            reading: reading(-0.4),
+            age: Duration::minutes(34),
+        });
+        assert_eq!(stale.temperature.as_deref(), Some("0°"));
+        assert_eq!(stale.age.as_deref(), Some("stale · 34 min old"));
+        assert!(stale.age_is_warning);
+
+        let unavailable = format_weather_header(&WeatherPanelState::Unavailable);
+        assert_eq!(unavailable.temperature, None);
+        assert_eq!(unavailable.detail, "weather unavailable");
+    }
+
+    fn window() -> DaylightWindow {
+        let date = jiff::civil::date(2026, 6, 21);
+        DaylightWindow {
+            date,
+            civil_dawn: date.at(2, 0, 0, 0),
+            sunrise: date.at(4, 0, 0, 0),
+            sunset: date.at(20, 0, 0, 0),
+            civil_dusk: date.at(22, 0, 0, 0),
+            sunrise_utc: jiff::Timestamp::from_second(0).unwrap(),
+            sunset_utc: jiff::Timestamp::from_second(57_600).unwrap(),
+        }
+    }
+
+    #[test]
+    fn daylight_bar_maps_twilight_daylight_and_now_onto_dawn_to_dusk() {
+        let date = jiff::civil::date(2026, 6, 21);
+        let bar = daylight_bar(&window(), date.at(12, 0, 0, 0)).unwrap();
+        assert!((bar.sunrise - 0.1).abs() < 1e-6);
+        assert!((bar.sunset - 0.9).abs() < 1e-6);
+        assert!((bar.now.unwrap() - 0.5).abs() < 1e-6);
+
+        let night = daylight_bar(&window(), date.at(23, 30, 0, 0)).unwrap();
+        assert_eq!(night.now, None);
+    }
+
+    #[test]
+    fn standings_rows_fill_the_space_left_on_screen() {
+        let top = 1400.0;
+        let expected = ((1920.0
+            - STANDINGS_BOTTOM_MARGIN
+            - top
+            - STANDINGS_HEADER_HEIGHT
+            - STANDINGS_COL_HEADER_HEIGHT)
+            / STANDINGS_ROW_HEIGHT)
+            .floor() as usize;
+        assert_eq!(standings_rows_that_fit(top, 1920.0), expected);
+        assert!(expected >= 6);
+        assert_eq!(standings_rows_that_fit(1900.0, 1920.0), 0);
+        assert_eq!(standings_rows_that_fit(f32::NAN, 1920.0), 0);
+        assert_eq!(
+            standings_rows_that_fit(-10_000.0, 1920.0),
+            MAX_STANDINGS_ROWS_PER_PANEL
+        );
+    }
+
+    #[test]
+    fn night_palette_only_during_solar_night() {
+        assert!(!use_night_palette(None));
+    }
+}

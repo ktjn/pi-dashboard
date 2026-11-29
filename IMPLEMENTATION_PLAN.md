@@ -4,7 +4,7 @@ Reference: `pi-dashboard-spec.md`. Requirements PI-01..13, Runtime, Resolved dec
 
 ## Current status
 - Phases 1–7 software implementation (`dashboard-core`, `dashboard-pi`, `reconcile_power`, `dashboard-web`, systemd units, CI/Pages workflows) is complete and verified locally.
-- Default Macroquad presentation includes the lit 3D extruded split-flap clock (header + screensaver) and the 3D solar & weather archipelago diorama (daylight strip).
+- Default Macroquad presentation: a flat, glanceable main view (`dashboard-core/src/flat.rs`); the lit 3D split-flap clock, the 3D solar & weather archipelago diorama and the atmospheric sky are screensaver-only.
 - Local preview runner: `uv run scripts/preview.py` (defaults to native release; `--mode web` for the WebGL playground).
 - Phase 0 hardware checks (Macroquad Wayland frame rate, `wlr-randr` from systemd user timer, blanked-panel touch input, on-device first-frame update health check) remain pending Pi 5 + Touch Display 2 hardware verification.
 

@@ -25,13 +25,13 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 ## Runtime
 
 - Single fullscreen Rust application rendered with Macroquad — no Electron/Node/Python runtime on the device.
-- Default 3D presentation:
-  - Lit 3D extruded split-flap clock in the header and screensaver.
-  - 3D solar & weather archipelago diorama in the daylight strip.
-- Target panel: official Raspberry Pi Touch Display 2 (10.1", 1200×1920 DSI, natively portrait) on a Raspberry Pi 5. Layout is a vertical stack: clock and weather header, departures as the large middle block, daylight strip with 3D diorama, football in a rotating panel at the bottom. Screensaver (PI-07) fully replaces this layout while active.
+- Presentation (decided 2026-11-29, glanceable redesign):
+  - Main view is flat and opaque, sized for the panel's ~224 PPI and reading at 2–3 m: per station one large "Gå om N min" hero for the next departure the rider can still catch, colored by urgency (filled amber for "Gå nu", amber text up to 5 min, neutral beyond), further line/destination groups as single rows with their following countdowns, and a station's disruption shown once per card. A warm, dimmed night palette applies between civil dusk and civil dawn.
+  - The 3D scenes (lit split-flap clock, solar & weather archipelago diorama, atmospheric sky) are screensaver-only.
+- Target panel: official Raspberry Pi Touch Display 2 (10.1", 1200×1920 DSI, natively portrait) on a Raspberry Pi 5. Layout is a vertical stack: clock and weather header, departures as the large middle block, a flat daylight bar (dawn, sunrise, sunset, dusk, duration and now), football in a rotating panel at the bottom. Screensaver (PI-07) fully replaces this layout while active.
 - Fetch data outside the render loop. Keep a timestamped snapshot per provider and per station/league so one failing request only affects its panel. Distinguish a successful-empty result from an unavailable feed. Remove elapsed departures, mark stale values, show an unavailable state when no usable data exists. Compute clock, countdowns and daylight locally, never from a remote clock.
 - Screen power control uses `wlr-randr --output DSI-1 --off/--on` (not `vcgencmd display_power`, which is non-functional on Pi 5 + Wayland/labwc). Any process invoking it (the systemd timer, or indirectly PI-08) must run with the correct `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` for the active graphical session, or the call fails silently.
-- Hardware verification gate on Pi 5 + Touch Display 2: confirm Macroquad sustains ~50 FPS in true fullscreen under Wayland with the 3D scenes enabled. Known risk: GLFW/Wayland fullscreen can cap at ~30 FPS, and certain miniquad Wayland-backend configs panic on startup. Fall back to XWayland or a borderless full-resolution window if hit.
+- Hardware verification gate on Pi 5 + Touch Display 2: confirm Macroquad sustains ~50 FPS in true fullscreen under Wayland with the screensaver's 3D scenes enabled. Known risk: GLFW/Wayland fullscreen can cap at ~30 FPS, and certain miniquad Wayland-backend configs panic on startup. Fall back to XWayland or a borderless full-resolution window if hit.
 
 ## Data sources
 

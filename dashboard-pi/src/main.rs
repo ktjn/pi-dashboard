@@ -5,16 +5,13 @@ use dashboard_core::departures::{
     DepartureFetchError, DeparturesBoard, DeparturesPanelState, DeparturesSource, DeviationsSource,
     RawDeparture, RawDeviation, parse_sl_departures_response, parse_sl_deviations_response,
 };
+use dashboard_core::flat::{FlatDashboardFrame, render_flat_dashboard, use_night_palette};
 use dashboard_core::render::{
-    StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
-    hit_test, render_calendar_availability_note, render_clock_weather_header,
-    render_daylight_strip_at, render_departures_panel_3d, render_screensaver_view_rich,
-    render_standings_panel_3d, update_diorama_orbit, weather_precip_probability,
+    ScreensaverScene, StandingsRenderContext, StationHeaderMeta, StationLayoutInput,
+    compute_dashboard_layout, hit_test, render_calendar_availability_note,
+    render_screensaver_view_rich, weather_precip_probability,
 };
-use dashboard_core::scene3d::{
-    DioramaOrbitController, PanelFlipTransition, PanelSurfaceCache, SplitFlapBoard,
-    compute_solar_scene, render_dashboard_sky_backdrop_3d,
-};
+use dashboard_core::scene3d::{SplitFlapBoard, compute_solar_scene};
 use dashboard_core::schedule::{
     DisplayPowerControl, DisplayState, OverrideState, active_override_power,
     is_within_display_window, reconcile, resolved_power,
@@ -30,7 +27,7 @@ use dashboard_core::standings::{
     parse_football_data_standings_response, parse_highlightly_current_season_response,
     parse_highlightly_standings_response,
 };
-use dashboard_core::theme::{Theme, load_fonts, palette};
+use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_fonts};
 use dashboard_core::touch::{
     DisplayContext, TouchConfig, TouchEffect, TouchMode, TouchState, TouchTarget, apply_touch,
     revert_idle,
@@ -976,13 +973,6 @@ fn collect_frame_taps() -> Vec<(f32, f32)> {
     Vec::new()
 }
 
-fn hover_pointer_if_touch_enabled(
-    touch_enabled: bool,
-    read_pointer: impl FnOnce() -> (f32, f32),
-) -> Option<(f32, f32)> {
-    touch_enabled.then(read_pointer)
-}
-
 fn window_conf() -> macroquad::window::Conf {
     macroquad::window::Conf {
         window_title: "pi-dashboard".to_string(),
@@ -1167,24 +1157,18 @@ async fn main() {
     }
 
     let (mono_font, sans_font) = load_fonts().expect("vendored fonts must load");
+    let display_font = load_display_font().expect("vendored display font must load");
     let shaders = ShaderBank::load();
     let theme = Theme {
         mono: &mono_font,
         sans: &sans_font,
+        display: &display_font,
         shaders: &shaders,
     };
 
     let mut daylight_date: Option<Date> = None;
     let mut daylight = None;
     let mut split_flap = SplitFlapBoard::new("00:00:00");
-    let mut diorama_orbit = DioramaOrbitController::new();
-    let initial_competition_id = board_config
-        .competitions
-        .first()
-        .map(|competition| competition.id.as_str())
-        .unwrap_or("");
-    let mut standings_flip = PanelFlipTransition::new(initial_competition_id);
-    let mut panel_surfaces = PanelSurfaceCache::new();
 
     loop {
         let now_utc = OffsetDateTime::now_utc();
@@ -1244,9 +1228,6 @@ async fn main() {
                 power_on = effective_display_power(display_state, &current_touch, now_utc);
             }
             if !power_on {
-                let frame_dt = macroquad::time::get_frame_time();
-                diorama_orbit.apply_pointer(0.0, 0.0, false, false);
-                diorama_orbit.update(frame_dt);
                 macroquad::window::clear_background(macroquad::color::BLACK);
                 macroquad::window::next_frame().await;
                 continue;
@@ -1286,8 +1267,6 @@ async fn main() {
             showing_screensaver = !dismissed_now;
         }
 
-        macroquad::window::clear_background(palette::INK);
-
         match local_clock(&board_config.time_zone, now_utc) {
             Ok(clock) => {
                 let frame_dt = macroquad::time::get_frame_time();
@@ -1300,23 +1279,50 @@ async fn main() {
                     .expect("calendar poll state mutex poisoned")
                     .availability(now_utc);
 
+                let weather_state = weather_store
+                    .lock()
+                    .expect("weather store mutex poisoned")
+                    .state(now_utc);
+                let precip_pct = weather_precip_probability(&weather_state);
+
+                let solar_scene = match Date::new(clock.year, clock.month as i8, clock.day as i8) {
+                    Ok(today) => {
+                        if daylight_date != Some(today) {
+                            daylight = daylight_window(
+                                &board_config.time_zone,
+                                board_config.latitude,
+                                board_config.longitude,
+                                today,
+                            )
+                            .inspect_err(|error| eprintln!("daylight computation failed: {error}"))
+                            .ok();
+                            daylight_date = Some(today);
+                        }
+                        daylight.as_ref().map(|window| {
+                            compute_solar_scene(window, now_utc, &board_config.time_zone)
+                        })
+                    }
+                    Err(error) => {
+                        eprintln!("local date computation failed: {error}");
+                        None
+                    }
+                };
+
                 if showing_screensaver {
-                    diorama_orbit.apply_pointer(0.0, 0.0, false, false);
-                    diorama_orbit.update(frame_dt);
                     render_screensaver_view_rich(
                         &clock,
                         &split_flap,
                         &calendar_availability,
+                        solar_scene.as_ref().map(|solar| ScreensaverScene {
+                            solar,
+                            precip_probability_pct: precip_pct,
+                            orbit_offset: (0.0, 0.0),
+                        }),
                         &theme,
                     );
                     macroquad::window::next_frame().await;
                     continue;
                 }
-
-                let weather_state = weather_store
-                    .lock()
-                    .expect("weather store mutex poisoned")
-                    .state(now_utc);
 
                 let station_states: Vec<DeparturesPanelState> = {
                     let board = departures_board
@@ -1413,137 +1419,33 @@ async fn main() {
                     }
                 }
 
-                standings_flip.update(active_competition_id, frame_dt);
-
-                let screen_w = macroquad::window::screen_width();
-                let screen_h = macroquad::window::screen_height();
-                let orbit_time_s = macroquad::time::get_time();
-                let precip_pct = weather_precip_probability(&weather_state);
-
-                let solar_scene = match Date::new(clock.year, clock.month as i8, clock.day as i8) {
-                    Ok(today) => {
-                        if daylight_date != Some(today) {
-                            daylight = daylight_window(
-                                &board_config.time_zone,
-                                board_config.latitude,
-                                board_config.longitude,
-                                today,
-                            )
-                            .inspect_err(|error| eprintln!("daylight computation failed: {error}"))
-                            .ok();
-                            daylight_date = Some(today);
-                        }
-                        daylight.as_ref().map(|window| {
-                            compute_solar_scene(window, now_utc, &board_config.time_zone)
-                        })
-                    }
-                    Err(error) => {
-                        eprintln!("local date computation failed: {error}");
-                        None
-                    }
-                };
-
-                if let Some(scene) = &solar_scene {
-                    render_dashboard_sky_backdrop_3d(
-                        &shaders,
-                        scene,
-                        precip_pct,
-                        orbit_time_s,
-                        screen_w,
-                        screen_h,
-                    );
-                }
-
-                update_diorama_orbit(
-                    &mut diorama_orbit,
-                    touch_config.enabled,
-                    screen_w,
-                    layout.daylight_top,
-                    frame_dt,
-                );
-
-                render_clock_weather_header(&clock, &split_flap, &weather_state, &theme);
-
-                let hover_pointer = hover_pointer_if_touch_enabled(
-                    touch_config.enabled,
-                    macroquad::input::mouse_position,
-                );
-
-                for (station_index, ((station, state), &panel_top)) in board_config
+                let station_meta: Vec<StationHeaderMeta<'_>> = board_config
                     .stations
                     .iter()
-                    .zip(station_states.iter())
-                    .zip(layout.station_tops.iter())
-                    .enumerate()
-                {
-                    let _ = render_departures_panel_3d(
-                        StationHeaderMeta {
-                            name: &station.name,
-                            site_id: station.site_id,
-                            mode: station.mode,
-                            walk_time_min: station.walk_time_min,
+                    .map(|station| StationHeaderMeta {
+                        name: &station.name,
+                        site_id: station.site_id,
+                        mode: station.mode,
+                        walk_time_min: station.walk_time_min,
+                    })
+                    .collect();
+                render_flat_dashboard(
+                    &FlatDashboardFrame {
+                        clock: &clock,
+                        weather: &weather_state,
+                        stations: &station_meta,
+                        layout: &layout,
+                        daylight: daylight.as_ref(),
+                        palette: glance_palette(use_night_palette(solar_scene.as_ref())),
+                        standings: StandingsRenderContext {
+                            competition_label: active_competition_id,
+                            panel_count: board_config.competitions.len(),
+                            active_index,
+                            is_paused: current_touch.football_index.is_some(),
+                            rotation_progress: standings_rotation.rotation_progress(now_utc),
                         },
-                        state,
-                        panel_top,
-                        station_index,
-                        current_touch.expanded_departure.as_deref(),
-                        hover_pointer,
-                        &mut panel_surfaces,
-                        &theme,
-                    );
-                }
-
-                if let (Some(window), Some(scene)) = (&daylight, &solar_scene) {
-                    let _ = render_daylight_strip_at(
-                        window,
-                        scene,
-                        precip_pct,
-                        (diorama_orbit.azimuth_offset(), diorama_orbit.pitch_offset()),
-                        layout.daylight_top,
-                        &theme,
-                    );
-                }
-
-                let rotation_progress = standings_rotation.rotation_progress(now_utc);
-                let previous_standings = if standings_flip.is_animating() {
-                    let prev_id = standings_flip.previous_key();
-                    let prev_index = board_config
-                        .competitions
-                        .iter()
-                        .position(|competition| competition.id == prev_id)
-                        .unwrap_or(active_index);
-                    let prev_state = standings_board
-                        .lock()
-                        .expect("standings board mutex poisoned")
-                        .competition_state(prev_id, now_utc);
-                    let prev_ctx = StandingsRenderContext {
-                        competition_label: prev_id,
-                        panel_count: board_config.competitions.len(),
-                        active_index: prev_index,
-                        is_paused: current_touch.football_index.is_some(),
-                        rotation_progress: 1.0,
-                        flip: None,
-                    };
-                    Some((prev_ctx, prev_state))
-                } else {
-                    None
-                };
-                render_standings_panel_3d(
-                    StandingsRenderContext {
-                        competition_label: active_competition_id,
-                        panel_count: board_config.competitions.len(),
-                        active_index,
-                        is_paused: current_touch.football_index.is_some(),
-                        rotation_progress,
-                        flip: Some(&standings_flip),
+                        standings_state: &standings_state,
                     },
-                    &standings_state,
-                    previous_standings
-                        .as_ref()
-                        .map(|(prev_ctx, prev_state)| (prev_ctx, prev_state)),
-                    layout.standings_top,
-                    hover_pointer,
-                    &mut panel_surfaces,
                     &theme,
                 );
 
@@ -1838,23 +1740,5 @@ mod tests {
         dismissed_state.screensaver_dismissed_until = Some(until);
         sync_touch_wake_file(TouchMode::Wake, &dismissed_state, &path);
         assert_eq!(power::read_touch_wake_until(&path), None);
-    }
-
-    #[test]
-    fn hover_pointer_for_touch_config_skips_reader_when_touch_disabled() {
-        let mut called = false;
-        let disabled = hover_pointer_if_touch_enabled(false, || {
-            called = true;
-            (320.0, 480.0)
-        });
-        assert_eq!(disabled, None);
-        assert!(!called);
-
-        let enabled = hover_pointer_if_touch_enabled(true, || {
-            called = true;
-            (320.0, 480.0)
-        });
-        assert_eq!(enabled, Some((320.0, 480.0)));
-        assert!(called);
     }
 }
