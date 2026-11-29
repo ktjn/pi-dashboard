@@ -33,12 +33,18 @@ competition_code = "ALLSV"
 # available in this environment to confirm the real numeric id.
 highlightly_league_id = 113
 followed_team = "Hammarby"
+# Approximate yearly season; the table is shown from a week before the start
+# until a week after the end.
+season_start = "04-04"
+season_end = "11-08"
 
 [[competitions]]
 id = "serie-a"
 provider = "football-data-org"
 competition_code = "SA"
 followed_team = "Milan"
+season_start = "08-22"
+season_end = "05-24"
 
 [[display_windows]]
 day_type = "weekday"

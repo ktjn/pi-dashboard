@@ -192,9 +192,9 @@ pub fn mode_badge_color(mode: TransitMode) -> Color {
 
 pub fn mode_label(mode: TransitMode) -> &'static str {
     match mode {
-        TransitMode::Metro => "METRO",
-        TransitMode::Train => "TRAIN",
-        TransitMode::Tram => "TRAM",
+        TransitMode::Metro => "TUNNELBANA",
+        TransitMode::Train => "PENDEL",
+        TransitMode::Tram => "TVÄRBANA",
         TransitMode::Bus => "BUS",
         TransitMode::Ferry => "FERRY",
         TransitMode::Ship => "SHIP",
@@ -390,9 +390,9 @@ mod tests {
 
     #[test]
     fn mode_label_maps_all_transit_modes_to_uppercase_labels() {
-        assert_eq!(mode_label(TransitMode::Metro), "METRO");
-        assert_eq!(mode_label(TransitMode::Train), "TRAIN");
-        assert_eq!(mode_label(TransitMode::Tram), "TRAM");
+        assert_eq!(mode_label(TransitMode::Metro), "TUNNELBANA");
+        assert_eq!(mode_label(TransitMode::Train), "PENDEL");
+        assert_eq!(mode_label(TransitMode::Tram), "TVÄRBANA");
         assert_eq!(mode_label(TransitMode::Bus), "BUS");
         assert_eq!(mode_label(TransitMode::Ferry), "FERRY");
         assert_eq!(mode_label(TransitMode::Ship), "SHIP");

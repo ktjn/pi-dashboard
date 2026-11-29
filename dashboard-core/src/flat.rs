@@ -207,7 +207,8 @@ pub struct FlatDashboardFrame<'a> {
     pub layout: &'a DashboardLayout,
     pub daylight: Option<&'a DaylightWindow>,
     pub palette: &'a GlancePalette,
-    pub standings: StandingsRenderContext<'a>,
+    /// `None` when no competition is in season.
+    pub standings: Option<StandingsRenderContext<'a>>,
     pub standings_state: &'a StandingsPanelState,
     pub viewport: Viewport,
     /// Drawn as a footnote when present (calendar feed unavailable).
@@ -238,15 +239,17 @@ pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
             theme,
         );
     }
-    draw_standings(
-        &frame.standings,
-        frame.standings_state,
-        frame.layout.standings_top,
-        screen_w,
-        screen_h,
-        colors,
-        theme,
-    );
+    if let Some(standings) = &frame.standings {
+        draw_standings(
+            standings,
+            frame.standings_state,
+            frame.layout.standings_top,
+            screen_w,
+            screen_h,
+            colors,
+            theme,
+        );
+    }
     if let Some(availability) = frame.calendar_availability {
         // Drawn inside the scaled camera, so the logical scale is 1.
         render_calendar_availability_note(availability, screen_h - 24.0, 1.0, theme);

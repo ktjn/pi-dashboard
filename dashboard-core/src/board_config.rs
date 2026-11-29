@@ -44,6 +44,10 @@ struct RawCompetition {
     highlightly_league_id: Option<u32>,
     #[serde(default)]
     followed_team: Option<String>,
+    #[serde(default)]
+    season_start: Option<String>,
+    #[serde(default)]
+    season_end: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +206,72 @@ pub struct Competition {
     /// case-insensitively (`"Milan"` matches "AC Milan" but not
     /// "FC Internazionale Milano").
     pub followed_team: Option<String>,
+    /// Yearly season window (`MM-DD` .. `MM-DD`, wrapping over New Year when
+    /// the start is after the end). `None` means always active.
+    pub season: Option<SeasonWindow>,
+}
+
+/// Days before the season start and after its end during which a
+/// competition's table is still shown.
+pub const SEASON_GRACE_DAYS: i64 = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeasonWindow {
+    pub start: (i8, i8),
+    pub end: (i8, i8),
+}
+
+impl SeasonWindow {
+    /// True from `SEASON_GRACE_DAYS` before the season start until
+    /// `SEASON_GRACE_DAYS` after its end, in any year.
+    pub fn is_active_on(&self, date: jiff::civil::Date) -> bool {
+        let grace = jiff::Span::new().days(SEASON_GRACE_DAYS);
+        (date.year() - 1..=date.year()).any(|year| {
+            let Ok(start) = jiff::civil::Date::new(year, self.start.0, self.start.1) else {
+                return false;
+            };
+            let end_year = if self.end >= self.start {
+                year
+            } else {
+                year + 1
+            };
+            let Ok(end) = jiff::civil::Date::new(end_year, self.end.0, self.end.1) else {
+                return false;
+            };
+            match (start.checked_sub(grace), end.checked_add(grace)) {
+                (Ok(from), Ok(until)) => (from..=until).contains(&date),
+                _ => false,
+            }
+        })
+    }
+}
+
+impl Competition {
+    pub fn is_active_on(&self, date: jiff::civil::Date) -> bool {
+        self.season.is_none_or(|season| season.is_active_on(date))
+    }
+}
+
+/// Indices of the competitions whose table is shown on `today`. An unknown
+/// date (`None`) keeps every competition.
+pub fn active_competition_indices(
+    competitions: &[Competition],
+    today: Option<jiff::civil::Date>,
+) -> Vec<usize> {
+    competitions
+        .iter()
+        .enumerate()
+        .filter(|(_, competition)| today.is_none_or(|date| competition.is_active_on(date)))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn parse_month_day(value: &str) -> Option<(i8, i8)> {
+    let (month, day) = value.trim().split_once('-')?;
+    let (month, day) = (month.parse::<i8>().ok()?, day.parse::<i8>().ok()?);
+    // 2024 is a leap year, so 02-29 is accepted.
+    jiff::civil::Date::new(2024, month, day).ok()?;
+    Some((month, day))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -352,12 +422,34 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
             Some(team) => Some(team.trim().to_string()),
             None => None,
         };
+        let season = match (&competition.season_start, &competition.season_end) {
+            (None, None) => None,
+            (Some(start), Some(end)) => {
+                let parse = |field: &str, value: &str| {
+                    parse_month_day(value).ok_or_else(|| {
+                        BoardConfigError::Invalid(format!(
+                            "competitions[{index}].{field}: '{value}' is not a MM-DD date"
+                        ))
+                    })
+                };
+                Some(SeasonWindow {
+                    start: parse("season_start", start)?,
+                    end: parse("season_end", end)?,
+                })
+            }
+            _ => {
+                return Err(BoardConfigError::Invalid(format!(
+                    "competitions[{index}]: season_start and season_end must be set together"
+                )));
+            }
+        };
         competitions.push(Competition {
             id: competition.id,
             provider,
             competition_code: competition.competition_code,
             highlightly_league_id: competition.highlightly_league_id,
             followed_team,
+            season,
         });
     }
 

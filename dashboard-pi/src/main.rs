@@ -1,4 +1,6 @@
-use dashboard_core::board_config::{BoardConfig, FootballProvider, Screensaver, load_board_config};
+use dashboard_core::board_config::{
+    BoardConfig, FootballProvider, Screensaver, active_competition_indices, load_board_config,
+};
 use dashboard_core::clock::local_clock;
 use dashboard_core::daylight::daylight_window;
 use dashboard_core::departures::{
@@ -1118,14 +1120,6 @@ async fn main() {
         .as_ref()
         .map(|rotation| rotation.interval_seconds)
         .unwrap_or(STANDINGS_ROTATION_DEFAULT_INTERVAL_SECONDS);
-    let standings_rotation = StandingsRotation::new(
-        board_config
-            .competitions
-            .iter()
-            .map(|competition| competition.id.clone())
-            .collect(),
-        rotation_interval_seconds,
-    );
 
     match parse_remote_control_token(std::env::var(REMOTE_CONTROL_TOKEN_ENV_VAR).ok()) {
         Some(expected_token) => {
@@ -1336,17 +1330,32 @@ async fn main() {
                         .collect()
                 };
 
-                let rotation_id = standings_rotation.active_competition(now_utc);
-                let rotation_index = board_config
-                    .competitions
+                let active_competitions = active_competition_indices(
+                    &board_config.competitions,
+                    Date::new(clock.year, clock.month as i8, clock.day as i8).ok(),
+                );
+                let active_ids: Vec<&str> = active_competitions
                     .iter()
-                    .position(|competition| competition.id == rotation_id)
-                    .unwrap_or(0);
+                    .map(|&index| board_config.competitions[index].id.as_str())
+                    .collect();
+                let standings_rotation = StandingsRotation::new(
+                    active_ids.iter().map(|id| id.to_string()).collect(),
+                    rotation_interval_seconds,
+                );
+                let rotation_index = if active_ids.is_empty() {
+                    0
+                } else {
+                    let rotation_id = standings_rotation.active_competition(now_utc);
+                    active_ids
+                        .iter()
+                        .position(|id| *id == rotation_id)
+                        .unwrap_or(0)
+                };
                 let mut active_index = current_touch
                     .football_index
-                    .filter(|&index| index < board_config.competitions.len())
+                    .filter(|&index| index < active_ids.len())
                     .unwrap_or(rotation_index);
-                let mut active_competition_id = board_config.competitions[active_index].id.as_str();
+                let mut active_competition_id = active_ids.get(active_index).copied().unwrap_or("");
                 let mut standings_state = standings_board
                     .lock()
                     .expect("standings board mutex poisoned")
@@ -1369,7 +1378,7 @@ async fn main() {
                     &station_inputs,
                     current_touch.expanded_departure.as_deref(),
                     matches!(standings_state, StandingsPanelState::Stale { .. }),
-                    board_config.competitions.len(),
+                    active_ids.len(),
                     active_index,
                     active_competition_id,
                 );
@@ -1402,9 +1411,9 @@ async fn main() {
                             current_touch.clone();
                         active_index = current_touch
                             .football_index
-                            .filter(|&index| index < board_config.competitions.len())
+                            .filter(|&index| index < active_ids.len())
                             .unwrap_or(rotation_index);
-                        active_competition_id = board_config.competitions[active_index].id.as_str();
+                        active_competition_id = active_ids.get(active_index).copied().unwrap_or("");
                         standings_state = standings_board
                             .lock()
                             .expect("standings board mutex poisoned")
@@ -1415,7 +1424,7 @@ async fn main() {
                             &station_inputs,
                             current_touch.expanded_departure.as_deref(),
                             matches!(standings_state, StandingsPanelState::Stale { .. }),
-                            board_config.competitions.len(),
+                            active_ids.len(),
                             active_index,
                             active_competition_id,
                         );
@@ -1440,16 +1449,18 @@ async fn main() {
                         layout: &layout,
                         daylight: daylight.as_ref(),
                         palette: glance_palette(use_night_palette(solar_scene.as_ref())),
-                        standings: StandingsRenderContext {
-                            competition_label: active_competition_id,
-                            panel_count: board_config.competitions.len(),
-                            active_index,
-                            is_paused: current_touch.football_index.is_some(),
-                            rotation_progress: standings_rotation.rotation_progress(now_utc),
-                            followed_team: board_config.competitions[active_index]
-                                .followed_team
-                                .as_deref(),
-                        },
+                        standings: active_competitions.get(active_index).map(|&index| {
+                            StandingsRenderContext {
+                                competition_label: active_competition_id,
+                                panel_count: active_ids.len(),
+                                active_index,
+                                is_paused: current_touch.football_index.is_some(),
+                                rotation_progress: standings_rotation.rotation_progress(now_utc),
+                                followed_team: board_config.competitions[index]
+                                    .followed_team
+                                    .as_deref(),
+                            }
+                        }),
                         standings_state: &standings_state,
                         viewport,
                         calendar_availability: board_config
