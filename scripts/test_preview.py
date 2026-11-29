@@ -184,6 +184,7 @@ class TestStageWebBundle(unittest.TestCase):
         web_dir.mkdir(parents=True, exist_ok=True)
         (web_dir / "index.html").write_bytes(b"<html>preview</html>")
         (web_dir / "mq_js_bundle.js").write_bytes(b"console.log('mq');")
+        (web_dir / "live_fetch.js").write_bytes(b"console.log('live');")
 
         if include_wasm:
             wasm_dir = repo_root / "target" / "wasm32-unknown-unknown" / profile
@@ -206,6 +207,10 @@ class TestStageWebBundle(unittest.TestCase):
             self.assertEqual(
                 (preview_dir / "mq_js_bundle.js").read_bytes(),
                 b"console.log('mq');",
+            )
+            self.assertEqual(
+                (preview_dir / "live_fetch.js").read_bytes(),
+                b"console.log('live');",
             )
             self.assertEqual(
                 (preview_dir / "dashboard-web.wasm").read_bytes(),

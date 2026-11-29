@@ -7,6 +7,7 @@ use dashboard_core::daylight::daylight_window;
 use dashboard_core::departures::{
     DEPARTURES_STALE_AFTER, DeparturesBoard, DeparturesPanelState, DeparturesSource,
     DeviationsSource, FixtureDeparturesSource, FixtureDeviationsSource, RawDeparture, RawDeviation,
+    parse_sl_departures_response, parse_sl_deviations_response,
 };
 use dashboard_core::flat::{
     CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, Viewport, local_civil_now,
@@ -26,11 +27,13 @@ use dashboard_core::touch::{
 };
 use dashboard_core::weather::{
     FixtureWeatherSource, WEATHER_STALE_AFTER, WeatherPanelState, WeatherReading,
-    WeatherSnapshotStore, WeatherSource,
+    WeatherSnapshotStore, WeatherSource, parse_open_meteo_response,
 };
 use jiff::civil::Date;
 use std::collections::HashMap;
 use time::Duration;
+
+mod live;
 
 const STOCKHOLM_LAT: f64 = 59.3626;
 const STOCKHOLM_LON: f64 = 17.9158;
@@ -44,6 +47,7 @@ const SERIE_A_ID: &str = "serie-a";
 const STANDINGS_ROTATION_INTERVAL_SECONDS: u32 = 15;
 
 const PLAYGROUND_DEPARTURES_REFRESH_INTERVAL: Duration = Duration::seconds(30);
+const LIVE_DEVIATIONS_INTERVAL: Duration = Duration::minutes(5);
 const PLAYGROUND_WEATHER_REFRESH_INTERVAL: Duration = Duration::minutes(10);
 const PLAYGROUND_STANDINGS_REFRESH_INTERVAL: Duration = Duration::minutes(5);
 
@@ -359,6 +363,9 @@ fn apply_panel_refetch(
     departures_board: &mut DeparturesBoard,
     standings_board: &mut StandingsBoard,
 ) -> bool {
+    if live::AVAILABLE && (provider == "weather" || provider.starts_with("departures:")) {
+        return false;
+    }
     if provider == "weather" {
         refresh_fixture_weather(weather_store, now_utc, now_utc);
         return true;
@@ -427,6 +434,20 @@ async fn main() {
 
     let stations = playground_stations();
 
+    let mut live_poller = live::Poller::new(if live::AVAILABLE {
+        let mut kinds = vec![(live::Kind::Weather, PLAYGROUND_WEATHER_REFRESH_INTERVAL)];
+        for site in [DUVBO_SITE_ID, SUNDBYBERG_SITE_ID] {
+            kinds.push((
+                live::Kind::Departures(site),
+                PLAYGROUND_DEPARTURES_REFRESH_INTERVAL,
+            ));
+            kinds.push((live::Kind::Deviations(site), LIVE_DEVIATIONS_INTERVAL));
+        }
+        kinds
+    } else {
+        Vec::new()
+    });
+
     let mut daylight_date: Option<Date> = None;
     let mut daylight = None;
 
@@ -446,30 +467,37 @@ async fn main() {
             last_demo_phase = Some(phase);
             match phase {
                 DemoPhase::Unavailable => {
-                    weather_store = WeatherSnapshotStore::new();
-                    departures_board = DeparturesBoard::new();
+                    if !live::AVAILABLE {
+                        weather_store = WeatherSnapshotStore::new();
+                        departures_board = DeparturesBoard::new();
+                    }
                     standings_board = StandingsBoard::new();
                     calendar_store = CalendarStore::new();
                 }
                 DemoPhase::Fresh => {
-                    refresh_fixture_weather(&mut weather_store, now_utc, now_utc);
-                    last_weather_refresh = now_utc;
-                    refresh_fixture_departures(&mut departures_board, now_utc, now_utc);
-                    last_departures_refresh = now_utc;
+                    if !live::AVAILABLE {
+                        refresh_fixture_weather(&mut weather_store, now_utc, now_utc);
+                        last_weather_refresh = now_utc;
+                        refresh_fixture_departures(&mut departures_board, now_utc, now_utc);
+                        last_departures_refresh = now_utc;
+                    }
                     refresh_fixture_standings(&mut standings_board, now_utc);
                     last_standings_refresh = now_utc;
                     calendar_store.record_success(fixture_calendar_events(now_utc), now_utc);
                 }
                 DemoPhase::Stale => {
-                    let weather_observed_at = now_utc - WEATHER_STALE_AFTER - Duration::minutes(5);
-                    refresh_fixture_weather(&mut weather_store, weather_observed_at, now_utc);
-                    let departures_fetched_at =
-                        now_utc - DEPARTURES_STALE_AFTER - Duration::minutes(1);
-                    refresh_fixture_departures(
-                        &mut departures_board,
-                        now_utc,
-                        departures_fetched_at,
-                    );
+                    if !live::AVAILABLE {
+                        let weather_observed_at =
+                            now_utc - WEATHER_STALE_AFTER - Duration::minutes(5);
+                        refresh_fixture_weather(&mut weather_store, weather_observed_at, now_utc);
+                        let departures_fetched_at =
+                            now_utc - DEPARTURES_STALE_AFTER - Duration::minutes(1);
+                        refresh_fixture_departures(
+                            &mut departures_board,
+                            now_utc,
+                            departures_fetched_at,
+                        );
+                    }
                     let standings_fetched_at = now_utc - STANDINGS_STALE_AFTER - Duration::hours(1);
                     refresh_fixture_standings(&mut standings_board, standings_fetched_at);
                     calendar_store.record_success(
@@ -481,12 +509,14 @@ async fn main() {
         }
 
         if phase == DemoPhase::Fresh
+            && !live::AVAILABLE
             && now_utc - last_departures_refresh >= PLAYGROUND_DEPARTURES_REFRESH_INTERVAL
         {
             refresh_fixture_departures(&mut departures_board, now_utc, now_utc);
             last_departures_refresh = now_utc;
         }
         if phase == DemoPhase::Fresh
+            && !live::AVAILABLE
             && now_utc - last_weather_refresh >= PLAYGROUND_WEATHER_REFRESH_INTERVAL
         {
             refresh_fixture_weather(&mut weather_store, now_utc, now_utc);
@@ -498,6 +528,29 @@ async fn main() {
             refresh_fixture_standings(&mut standings_board, now_utc);
             last_standings_refresh = now_utc;
             calendar_store.record_success(fixture_calendar_events(now_utc), now_utc);
+        }
+        for (kind, result) in live_poller.tick(now_utc, STOCKHOLM_LAT, STOCKHOLM_LON) {
+            let Ok(body) = result else { continue };
+            match kind {
+                live::Kind::Weather => match parse_open_meteo_response(&body) {
+                    Ok(reading) => weather_store.record_success(reading, now_utc),
+                    Err(error) => eprintln!("weather parse failed: {error:?}"),
+                },
+                live::Kind::Departures(site) => {
+                    match parse_sl_departures_response(&body, STOCKHOLM_TZ) {
+                        Ok(departures) => {
+                            departures_board.record_departures_success(site, departures, now_utc)
+                        }
+                        Err(error) => eprintln!("departures parse failed: {error:?}"),
+                    }
+                }
+                live::Kind::Deviations(site) => match parse_sl_deviations_response(&body) {
+                    Ok(deviations) => {
+                        departures_board.record_deviations_success_at(site, deviations, now_utc)
+                    }
+                    Err(error) => eprintln!("deviations parse failed: {error:?}"),
+                },
+            }
         }
         let taps = collect_frame_taps();
 

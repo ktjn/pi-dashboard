@@ -35,6 +35,7 @@ jobs:
           mkdir -p site
           cp dashboard-web/web/index.html site/
           cp dashboard-web/web/mq_js_bundle.js site/
+          cp dashboard-web/web/live_fetch.js site/
           cp target/wasm32-unknown-unknown/release/dashboard-web.wasm site/
 
       - uses: actions/upload-pages-artifact@v5

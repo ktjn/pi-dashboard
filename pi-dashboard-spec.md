@@ -77,9 +77,9 @@ DEFAULT_STATIONS = [
 
 ## GitHub Pages playground
 
-- A browser preview of the dashboard renderer itself (not the PI-08 control client): the same rendering crate compiled to `wasm32` instead of the Pi's native ARM64 target, with the data-fetching layer swapped for static fixtures. No remote-control panel.
+- A browser preview of the dashboard renderer itself (not the PI-08 control client): the same rendering crate compiled to `wasm32` instead of the Pi's native ARM64 target, with the data-fetching layer swapped for browser `fetch` (live SL departures/deviations and Open-Meteo weather, both keyless and polled through the shared parsers; a failed fetch leaves the panel stale/unavailable rather than showing mock data) and static fixtures for standings and the calendar, which need credentials. No remote-control panel.
 - Purpose: iterate on layout, animation and color in a browser without the physical Pi.
-- Own GitHub Actions workflow, auto-deploying to GitHub Pages on every push to `main`. Independent of the Pi release pipeline (PI-06) — never touches real credentials, since it only ever runs against fixture data.
+- Own GitHub Actions workflow, auto-deploying to GitHub Pages on every push to `main`. Independent of the Pi release pipeline (PI-06) — never touches credentials: only keyless public endpoints are fetched live, everything else stays fixture data.
 
 ## Configuration and delivery
 

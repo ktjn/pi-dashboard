@@ -124,6 +124,7 @@ def stage_web_bundle(repo_root: Path, release: bool, preview_dir: Path) -> Path:
     sources = (
         web_dir / "index.html",
         web_dir / "mq_js_bundle.js",
+        web_dir / "live_fetch.js",
         repo_root
         / "target"
         / "wasm32-unknown-unknown"
