@@ -218,3 +218,43 @@ fn accepts_non_regex_syntax_in_substring_screensaver_rule() {
     let screensaver = config.screensaver.expect("screensaver must be present");
     assert_eq!(screensaver.rules[0].pattern, "(unclosed");
 }
+
+#[test]
+fn root_board_toml_follows_hammarby_and_milan() {
+    let config = load_board_config(Path::new("../board.toml")).expect("root board.toml must load");
+    let followed: Vec<(&str, Option<&str>)> = config
+        .competitions
+        .iter()
+        .map(|competition| {
+            (
+                competition.id.as_str(),
+                competition.followed_team.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        followed,
+        vec![
+            ("allsvenskan", Some("Hammarby")),
+            ("serie-a", Some("Milan"))
+        ]
+    );
+}
+
+#[test]
+fn followed_team_is_optional_and_rejected_when_blank() {
+    let config = parse_board_config(&fixture("valid.toml")).expect("valid config must parse");
+    assert!(
+        config
+            .competitions
+            .iter()
+            .all(|c| c.followed_team.is_none())
+    );
+
+    let blank = fixture("valid.toml").replace(
+        "competition_code = \"SA\"",
+        "competition_code = \"SA\"\nfollowed_team = \"  \"",
+    );
+    let err = parse_board_config(&blank).unwrap_err();
+    assert!(matches!(err, BoardConfigError::Invalid(message) if message.contains("followed_team")));
+}

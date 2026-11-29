@@ -5,16 +5,13 @@ use dashboard_core::departures::{
     DEPARTURES_STALE_AFTER, DeparturesBoard, DeparturesPanelState, DeparturesSource,
     DeviationsSource, FixtureDeparturesSource, FixtureDeviationsSource, RawDeparture, RawDeviation,
 };
+use dashboard_core::flat::{FlatDashboardFrame, render_flat_dashboard, use_night_palette};
 use dashboard_core::render::{
-    StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
-    hit_test, render_calendar_availability_note, render_clock_weather_header,
-    render_daylight_strip_at, render_departures_panel_3d, render_screensaver_view_rich,
-    render_standings_panel_3d, update_diorama_orbit, weather_precip_probability,
+    ScreensaverScene, StandingsRenderContext, StationHeaderMeta, StationLayoutInput,
+    compute_dashboard_layout, hit_test, render_calendar_availability_note,
+    render_screensaver_view_rich, weather_precip_probability,
 };
-use dashboard_core::scene3d::{
-    DioramaOrbitController, PanelFlipTransition, PanelSurfaceCache, SplitFlapBoard,
-    compute_solar_scene, render_dashboard_sky_backdrop_3d,
-};
+use dashboard_core::scene3d::{SplitFlapBoard, compute_solar_scene};
 use dashboard_core::schedule::{DisplayState, reconcile};
 use dashboard_core::screensaver::{
     CalendarEvent, CalendarPollState, FixtureCalendarSource, poll_calendar,
@@ -24,7 +21,7 @@ use dashboard_core::standings::{
     FixtureStandingsSource, STANDINGS_STALE_AFTER, StandingsBoard, StandingsPanelState,
     StandingsRotation, StandingsRow, StandingsSource,
 };
-use dashboard_core::theme::{Theme, load_fonts, palette};
+use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_fonts};
 use dashboard_core::touch::{
     DisplayContext, TouchConfig, TouchEffect, TouchMode, TouchState, TouchTarget, apply_touch,
     revert_idle,
@@ -91,6 +88,14 @@ fn resolve_competition_index(
     match override_index {
         Some(index) => index % ids.len(),
         None => ids.iter().position(|&id| id == active_id).unwrap_or(0),
+    }
+}
+
+fn playground_followed_team(competition_id: &str) -> Option<&'static str> {
+    match competition_id {
+        ALLSVENSKAN_ID => Some("Hammarby"),
+        SERIE_A_ID => Some("Milan"),
+        _ => None,
     }
 }
 
@@ -375,10 +380,12 @@ fn collect_frame_taps() -> Vec<(f32, f32)> {
 #[macroquad::main("pi-dashboard (playground)")]
 async fn main() {
     let (mono_font, sans_font) = load_fonts().expect("vendored fonts must load");
+    let display_font = load_display_font().expect("vendored display font must load");
     let shaders = ShaderBank::load();
     let theme = Theme {
         mono: &mono_font,
         sans: &sans_font,
+        display: &display_font,
         shaders: &shaders,
     };
 
@@ -425,9 +432,6 @@ async fn main() {
     let mut daylight_date: Option<Date> = None;
     let mut daylight = None;
     let mut split_flap = SplitFlapBoard::new("00:00:00");
-    let mut diorama_orbit = DioramaOrbitController::new();
-    let mut standings_flip = PanelFlipTransition::new(ALLSVENSKAN_ID);
-    let mut panel_surfaces = PanelSurfaceCache::new();
 
     let cycle_length_seconds = DEMO_CYCLE_LENGTH.whole_seconds();
 
@@ -504,8 +508,6 @@ async fn main() {
 
         let mut taps = collect_frame_taps();
 
-        macroquad::window::clear_background(palette::INK);
-
         let frame_dt = macroquad::time::get_frame_time();
         let clock = local_clock(STOCKHOLM_TZ, now_utc).expect("time zone must resolve");
         split_flap.update(
@@ -513,6 +515,16 @@ async fn main() {
             frame_dt,
         );
         let calendar_availability = calendar_poll_state.availability(now_utc);
+
+        let today = Date::new(clock.year, clock.month as i8, clock.day as i8)
+            .expect("local clock must yield a valid calendar date");
+        if daylight_date != Some(today) {
+            daylight = daylight_window(STOCKHOLM_TZ, STOCKHOLM_LAT, STOCKHOLM_LON, today).ok();
+            daylight_date = Some(today);
+        }
+        let solar_scene = daylight
+            .as_ref()
+            .map(|window| compute_solar_scene(window, now_utc, STOCKHOLM_TZ));
 
         let display_state = reconcile(true, None, calendar_poll_state.screensaver_active());
         if display_state == DisplayState::Screensaver
@@ -530,9 +542,18 @@ async fn main() {
                 taps.clear();
             }
             if touch_state.mode != TouchMode::ScreensaverDismissed {
-                diorama_orbit.apply_pointer(0.0, 0.0, false, false);
-                diorama_orbit.update(frame_dt);
-                render_screensaver_view_rich(&clock, &split_flap, &calendar_availability, &theme);
+                let precip_pct = weather_precip_probability(&weather_store.state(now_utc));
+                render_screensaver_view_rich(
+                    &clock,
+                    &split_flap,
+                    &calendar_availability,
+                    solar_scene.as_ref().map(|solar| ScreensaverScene {
+                        solar,
+                        precip_probability_pct: precip_pct,
+                        orbit_offset: (0.0, 0.0),
+                    }),
+                    &theme,
+                );
                 macroquad::window::next_frame().await;
                 continue;
             }
@@ -636,116 +657,39 @@ async fn main() {
             );
         }
 
-        let today = Date::new(clock.year, clock.month as i8, clock.day as i8)
-            .expect("local clock must yield a valid calendar date");
-        if daylight_date != Some(today) {
-            daylight = daylight_window(STOCKHOLM_TZ, STOCKHOLM_LAT, STOCKHOLM_LON, today).ok();
-            daylight_date = Some(today);
-        }
-        let solar_scene = daylight
-            .as_ref()
-            .map(|window| compute_solar_scene(window, now_utc, STOCKHOLM_TZ));
-
-        let precip_pct = weather_precip_probability(&weather_state);
-        let orbit_time_s = macroquad::time::get_time();
-        let screen_height = macroquad::window::screen_height();
-        if let Some(scene) = &solar_scene {
-            render_dashboard_sky_backdrop_3d(
-                &shaders,
-                scene,
-                precip_pct,
-                orbit_time_s,
-                screen_width,
-                screen_height,
-            );
-        }
-
-        update_diorama_orbit(
-            &mut diorama_orbit,
-            touch_config.enabled,
-            screen_width,
-            layout.daylight_top,
-            frame_dt,
-        );
-
-        render_clock_weather_header(&clock, &split_flap, &weather_state, &theme);
-
-        let hover_pointer = Some(macroquad::input::mouse_position());
-
-        for (station_index, ((station, state), top)) in stations
+        let station_meta: Vec<StationHeaderMeta<'_>> = stations
             .iter()
-            .zip(station_states.iter())
-            .zip(layout.station_tops.iter().copied())
-            .enumerate()
-        {
-            let _ = render_departures_panel_3d(
-                StationHeaderMeta {
-                    name: &station.name,
-                    site_id: station.site_id,
-                    mode: station.mode,
-                    walk_time_min: station.walk_time_min,
+            .map(|station| StationHeaderMeta {
+                name: &station.name,
+                site_id: station.site_id,
+                mode: station.mode,
+                walk_time_min: station.walk_time_min,
+            })
+            .collect();
+        render_flat_dashboard(
+            &FlatDashboardFrame {
+                clock: &clock,
+                weather: &weather_state,
+                stations: &station_meta,
+                layout: &layout,
+                daylight: daylight.as_ref(),
+                palette: glance_palette(use_night_palette(solar_scene.as_ref())),
+                standings: StandingsRenderContext {
+                    competition_label: active_competition_id,
+                    panel_count: competition_ids.len(),
+                    active_index: active_competition_index,
+                    is_paused: touch_state.football_index.is_some(),
+                    rotation_progress: standings_rotation.rotation_progress(now_utc),
+                    followed_team: playground_followed_team(active_competition_id),
                 },
-                state,
-                top,
-                station_index,
-                touch_state.expanded_departure.as_deref(),
-                hover_pointer,
-                &mut panel_surfaces,
-                &theme,
-            );
-        }
-
-        if let (Some(window), Some(scene)) = (&daylight, &solar_scene) {
-            let _ = render_daylight_strip_at(
-                window,
-                scene,
-                precip_pct,
-                (diorama_orbit.azimuth_offset(), diorama_orbit.pitch_offset()),
-                layout.daylight_top,
-                &theme,
-            );
-        }
-
-        standings_flip.update(active_competition_id, frame_dt);
-        let rotation_progress = standings_rotation.rotation_progress(now_utc);
-        let previous_standings = if standings_flip.is_animating() {
-            let prev_id = standings_flip.previous_key();
-            let prev_index = resolve_competition_index(&competition_ids, prev_id, None);
-            let prev_state = standings_board.competition_state(prev_id, now_utc);
-            let prev_ctx = StandingsRenderContext {
-                competition_label: prev_id,
-                panel_count: competition_ids.len(),
-                active_index: prev_index,
-                is_paused: touch_state.football_index.is_some(),
-                rotation_progress: 1.0,
-                flip: None,
-            };
-            Some((prev_ctx, prev_state))
-        } else {
-            None
-        };
-        render_standings_panel_3d(
-            StandingsRenderContext {
-                competition_label: active_competition_id,
-                panel_count: competition_ids.len(),
-                active_index: active_competition_index,
-                is_paused: touch_state.football_index.is_some(),
-                rotation_progress,
-                flip: Some(&standings_flip),
+                standings_state: &standings_state,
             },
-            &standings_state,
-            previous_standings
-                .as_ref()
-                .map(|(prev_ctx, prev_state)| (prev_ctx, prev_state)),
-            layout.standings_top,
-            hover_pointer,
-            &mut panel_surfaces,
             &theme,
         );
 
         render_calendar_availability_note(
             &calendar_availability,
-            macroquad::window::screen_height() - 20.0,
+            macroquad::window::screen_height() - 24.0,
             &theme,
         );
 

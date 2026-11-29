@@ -11,7 +11,7 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 | PI-01 | Keep SL departures visible during screen hours. Group by configured station and mode, filter by direction, show line, destination, departure countdown, walking time and relevant disruptions. | With Duvbo configured for a 10-minute walk, an expected departure 14 minutes away reads "Gå om 4 min". Rotating the football table leaves that row visible. |
 | PI-02 | Show a persistent local clock and the weather at the configured location (temperature °C, next hour's precipitation probability). | The clock advances through an hour boundary while the weather endpoint is offline. The weather panel identifies the age of its last reading. |
 | PI-03 | Show civil dawn, sunrise, sunset, civil dusk and total daylight duration for the local date. | For a fixed Stockholm date, daylight duration equals sunset minus sunrise. Crossing local midnight updates all four times. |
-| PI-04 | Show the current season's Allsvenskan standings and those of a second configurable competition: competition, season, position, team, played, goal difference, points. | Both competitions readable within one rotation. Rows follow the provider's ranking, including tied points. Each table identifies its season during the off-season. |
+| PI-04 | Show the current season's Allsvenskan standings and those of a second configurable competition: competition, season, position, team, played, goal difference, points. A competition may name a followed team, which is highlighted and kept visible (below the visible top of the table it is shown with its neighbours after a gap marker, preserving provider order). | Both competitions readable within one rotation. Rows follow the provider's ranking, including tied points. Each table identifies its season during the off-season. |
 | PI-05 | Support separate weekday and weekend display hours, including multiple windows per day. Switch the physical display into standby outside those windows and wake it automatically. The Pi stays online. | With a 06:00–09:00 window, the backlight wakes at 06:00 and goes dark at 09:00 within one minute. A reboot at 09:15 restores standby. Waking triggers a departures refresh. |
 | PI-06 | Deploy code, assets and validated configuration together from GitHub. Support unattended startup and recovery. | A walking-time-only change reaches the Pi through a release. A release that fails to render its first frame rolls back and is skipped on the next update check. |
 | PI-07 | Replace the dashboard with a configurable screensaver while a matching Google Calendar event is active (e.g. "Focus", "Away", "Meeting"), and restore the dashboard when the event ends. | With a calendar event titled "Focus 14:00–15:00" and a configured match on "Focus", the screensaver takes over at 14:00 and the dashboard returns at 15:00, even if the event is edited or cancelled mid-way. Calendar API outage leaves the dashboard showing, not stuck on the screensaver. |
@@ -25,13 +25,13 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 ## Runtime
 
 - Single fullscreen Rust application rendered with Macroquad — no Electron/Node/Python runtime on the device.
-- Default 3D presentation:
-  - Lit 3D extruded split-flap clock in the header and screensaver.
-  - 3D solar & weather archipelago diorama in the daylight strip.
-- Target panel: official Raspberry Pi Touch Display 2 (10.1", 1200×1920 DSI, natively portrait) on a Raspberry Pi 5. Layout is a vertical stack: clock and weather header, departures as the large middle block, daylight strip with 3D diorama, football in a rotating panel at the bottom. Screensaver (PI-07) fully replaces this layout while active.
+- Presentation (decided 2026-11-29, glanceable redesign):
+  - Main view is flat and opaque, sized for the panel's ~224 PPI and reading at 2–3 m: per station one large "Gå om N min" hero for the next departure the rider can still catch, colored by urgency (filled amber for "Gå nu", amber text up to 5 min, neutral beyond), further line/destination groups as single rows with their following countdowns, and a station's disruption shown once per card. A warm, dimmed night palette applies between civil dusk and civil dawn.
+  - The 3D scenes (lit split-flap clock, solar & weather archipelago diorama, atmospheric sky) are screensaver-only.
+- Target panel: official Raspberry Pi Touch Display 2 (10.1", 1200×1920 DSI, natively portrait) on a Raspberry Pi 5. Layout is a vertical stack: clock and weather header, departures as the large middle block, a flat daylight bar (dawn, sunrise, sunset, dusk, duration and now), football in a rotating panel at the bottom. Screensaver (PI-07) fully replaces this layout while active.
 - Fetch data outside the render loop. Keep a timestamped snapshot per provider and per station/league so one failing request only affects its panel. Distinguish a successful-empty result from an unavailable feed. Remove elapsed departures, mark stale values, show an unavailable state when no usable data exists. Compute clock, countdowns and daylight locally, never from a remote clock.
 - Screen power control uses `wlr-randr --output DSI-1 --off/--on` (not `vcgencmd display_power`, which is non-functional on Pi 5 + Wayland/labwc). Any process invoking it (the systemd timer, or indirectly PI-08) must run with the correct `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` for the active graphical session, or the call fails silently.
-- Hardware verification gate on Pi 5 + Touch Display 2: confirm Macroquad sustains ~50 FPS in true fullscreen under Wayland with the 3D scenes enabled. Known risk: GLFW/Wayland fullscreen can cap at ~30 FPS, and certain miniquad Wayland-backend configs panic on startup. Fall back to XWayland or a borderless full-resolution window if hit.
+- Hardware verification gate on Pi 5 + Touch Display 2: confirm Macroquad sustains ~50 FPS in true fullscreen under Wayland with the screensaver's 3D scenes enabled. Known risk: GLFW/Wayland fullscreen can cap at ~30 FPS, and certain miniquad Wayland-backend configs panic on startup. Fall back to XWayland or a borderless full-resolution window if hit.
 
 ## Data sources
 
@@ -83,7 +83,7 @@ DEFAULT_STATIONS = [
 
 ## Configuration and delivery
 
-- Version `board.toml` in the repo. It defines: station filters and walking times, coordinates, time zone, competitions, display windows, panel rotation, and the screensaver/calendar rules from PI-07.
+- Version `board.toml` in the repo. It defines: station filters and walking times, coordinates, time zone, competitions (each optionally with a followed team), display windows, panel rotation, and the screensaver/calendar rules from PI-07.
 - Provision all provider credentials (SL API key if required, Google Calendar OAuth/service-account credentials) separately on the Pi — never in the repo.
 - Default display windows: 06:00–09:00 and 16:00–22:30 on weekdays, 08:00–23:00 on weekends.
 - Evaluate display windows and calendar event matching in local civil time, including daylight-saving transitions.
