@@ -139,7 +139,6 @@ pub enum DisplayState {
     Normal,
     ScheduledStandby,
     ManualOverride(OverridePower),
-    Screensaver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,16 +165,12 @@ pub fn active_override_power(
 pub fn reconcile(
     schedule_says_awake: bool,
     override_active: Option<OverridePower>,
-    screensaver_active: bool,
 ) -> DisplayState {
     if let Some(override_power) = override_active {
         return DisplayState::ManualOverride(override_power);
     }
     if !schedule_says_awake {
         return DisplayState::ScheduledStandby;
-    }
-    if screensaver_active {
-        return DisplayState::Screensaver;
     }
     DisplayState::Normal
 }
@@ -184,7 +179,7 @@ pub fn resolved_power(state: DisplayState) -> bool {
     match state {
         DisplayState::ScheduledStandby => false,
         DisplayState::ManualOverride(override_power) => override_power == OverridePower::On,
-        DisplayState::Screensaver | DisplayState::Normal => true,
+        DisplayState::Normal => true,
     }
 }
 

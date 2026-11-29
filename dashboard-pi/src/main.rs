@@ -1,6 +1,7 @@
 use dashboard_core::board_config::{
-    BoardConfig, FootballProvider, Screensaver, active_competition_indices, load_board_config,
+    BoardConfig, CalendarConfig, FootballProvider, active_competition_indices, load_board_config,
 };
+use dashboard_core::calendar::{CALENDAR_PANEL_ID, CalendarSource, CalendarStore};
 use dashboard_core::clock::local_clock;
 use dashboard_core::daylight::daylight_window;
 use dashboard_core::departures::{
@@ -8,22 +9,17 @@ use dashboard_core::departures::{
     RawDeparture, RawDeviation, parse_sl_departures_response, parse_sl_deviations_response,
 };
 use dashboard_core::flat::{
-    DESIGN_WIDTH, FlatDashboardFrame, Viewport, render_flat_dashboard, use_night_palette,
+    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, Viewport, local_civil_now,
+    render_flat_dashboard, use_night_palette,
 };
 use dashboard_core::render::{
-    ScreensaverScene, StandingsRenderContext, StationHeaderMeta, StationLayoutInput,
-    compute_dashboard_layout, hit_test, render_screensaver_view_rich, weather_precip_probability,
+    StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
+    hit_test,
 };
-use dashboard_core::scene3d::{SplitFlapBoard, compute_solar_scene};
 use dashboard_core::schedule::{
     DisplayPowerControl, DisplayState, OverrideState, active_override_power,
     is_within_display_window, reconcile, resolved_power,
 };
-use dashboard_core::screensaver::{
-    CalendarEvent, CalendarFetchError, CalendarPollState, CalendarSource,
-    evaluate_screensaver_rules, parse_google_calendar_events_response,
-};
-use dashboard_core::shaders3d::ShaderBank;
 use dashboard_core::standings::{
     HighlightlySeasonSource, StandingsBoard, StandingsFetchError, StandingsPanelState,
     StandingsRotation, StandingsRow, StandingsSource, fetch_highlightly_standings,
@@ -45,17 +41,15 @@ use dashboard_core::weather::{
     parse_open_meteo_response,
 };
 use dashboard_pi::cache::DashboardCache;
+use dashboard_pi::google_calendar::{CALENDAR_POLL_INTERVAL, GoogleCalendarSource};
 use dashboard_pi::power::WakeSignal;
 use dashboard_pi::{atomic_fs, cache, power, remote_control, update_agent};
 use jiff::civil::Date;
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 const WEATHER_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(15 * 60);
 const WEATHER_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(5);
@@ -66,12 +60,6 @@ const STANDINGS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(60 * 60);
 const STANDINGS_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 const STANDINGS_ROTATION_DEFAULT_INTERVAL_SECONDS: u32 = 15;
 const DISPLAY_POWER_RECONCILE_INTERVAL: StdDuration = StdDuration::from_secs(60);
-const CALENDAR_POLL_INTERVAL: StdDuration = StdDuration::from_secs(60);
-const CALENDAR_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
-const CALENDAR_TOKEN_SCOPE: &str = "https://www.googleapis.com/auth/calendar.readonly";
-const CALENDAR_TOKEN_LIFETIME_SECONDS: i64 = 3600;
-const CALENDAR_TOKEN_REFRESH_SKEW_SECONDS: i64 = 30;
-const CALENDAR_QUERY_WINDOW: time::Duration = time::Duration::hours(1);
 const BOARD_CONFIG_PATH_ENV_VAR: &str = "BOARD_CONFIG_PATH";
 const DEFAULT_BOARD_CONFIG_PATH: &str = "board.toml";
 const OVERRIDE_FILE_PATH_ENV_VAR: &str = "OVERRIDE_FILE_PATH";
@@ -96,7 +84,7 @@ struct CachePersister {
     weather_store: Arc<Mutex<WeatherSnapshotStore>>,
     departures_board: Arc<Mutex<DeparturesBoard>>,
     standings_board: Arc<Mutex<StandingsBoard>>,
-    calendar_poll_state: Arc<Mutex<CalendarPollState>>,
+    calendar_store: Arc<Mutex<CalendarStore>>,
 }
 
 impl CachePersister {
@@ -118,9 +106,9 @@ impl CachePersister {
             .expect("standings board mutex poisoned")
             .export_snapshot();
         let calendar = self
-            .calendar_poll_state
+            .calendar_store
             .lock()
-            .expect("calendar poll state mutex poisoned")
+            .expect("calendar store mutex poisoned")
             .export_snapshot();
 
         let snapshot = DashboardCache {
@@ -133,22 +121,6 @@ impl CachePersister {
             eprintln!("dashboard cache save failed: {error}");
         }
     }
-}
-
-fn percent_encode_path_segment(segment: &str) -> String {
-    let mut encoded = String::with_capacity(segment.len());
-    for byte in segment.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(*byte as char);
-            }
-            other => {
-                use std::fmt::Write;
-                let _ = write!(&mut encoded, "%{other:02X}");
-            }
-        }
-    }
-    encoded
 }
 
 fn parse_remote_control_token(raw: Option<String>) -> Option<String> {
@@ -197,7 +169,6 @@ fn dispatch_touch_effects(
         match effect {
             TouchEffect::WakeDisplay => power_wake.notify(),
             TouchEffect::RefreshDeparturesRequested => notify_all_departures(departures_wakes),
-            TouchEffect::DismissScreensaverView => {}
             TouchEffect::RequestPanelRefetch { provider } => {
                 if provider == "weather" {
                     weather_wake.notify();
@@ -223,178 +194,25 @@ fn dispatch_touch_effects(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ServiceAccountKey {
-    client_email: String,
-    private_key: String,
-    #[serde(default = "default_token_uri")]
-    token_uri: String,
-}
-
-fn default_token_uri() -> String {
-    "https://oauth2.googleapis.com/token".to_string()
-}
-
-#[derive(Debug, Serialize)]
-struct ServiceAccountClaims<'a> {
-    iss: &'a str,
-    scope: &'a str,
-    aud: &'a str,
-    exp: i64,
-    iat: i64,
-}
-
-#[derive(Debug, Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    expires_in: Option<i64>,
-}
-
-fn load_service_account_key(credential_ref: &str) -> Result<ServiceAccountKey, CalendarFetchError> {
-    let path = std::env::var(credential_ref)
-        .map_err(|_| CalendarFetchError::MissingData(format!("{credential_ref} is not set")))?;
-    let contents = std::fs::read_to_string(&path)
-        .map_err(|error| CalendarFetchError::MissingData(format!("{path}: {error}")))?;
-    serde_json::from_str(&contents)
-        .map_err(|error| CalendarFetchError::InvalidJson(error.to_string()))
-}
-
-struct GoogleCalendarSource {
-    client: reqwest::blocking::Client,
-    credential_ref: String,
-    cached_token: Option<(String, OffsetDateTime)>,
-}
-
-impl GoogleCalendarSource {
-    fn new(credential_ref: String) -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(CALENDAR_HTTP_TIMEOUT)
-            .build()
-            .expect("reqwest client must build");
-        Self {
-            client,
-            credential_ref,
-            cached_token: None,
-        }
-    }
-
-    fn access_token(&mut self) -> Result<String, CalendarFetchError> {
-        let now = OffsetDateTime::now_utc();
-        if let Some((token, expires_at)) = &self.cached_token
-            && now < *expires_at
-        {
-            return Ok(token.clone());
-        }
-
-        let key = load_service_account_key(&self.credential_ref)?;
-        let iat = now.unix_timestamp();
-        let claims = ServiceAccountClaims {
-            iss: &key.client_email,
-            scope: CALENDAR_TOKEN_SCOPE,
-            aud: &key.token_uri,
-            exp: iat + CALENDAR_TOKEN_LIFETIME_SECONDS,
-            iat,
-        };
-        let encoding_key =
-            EncodingKey::from_rsa_pem(key.private_key.as_bytes()).map_err(|error| {
-                CalendarFetchError::MissingData(format!("service account private key: {error}"))
-            })?;
-        let assertion =
-            encode(&Header::new(Algorithm::RS256), &claims, &encoding_key).map_err(|error| {
-                CalendarFetchError::MissingData(format!("JWT signing failed: {error}"))
-            })?;
-
-        let body = self
-            .client
-            .post(&key.token_uri)
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-                ("assertion", assertion.as_str()),
-            ])
-            .send()
-            .map_err(|error| CalendarFetchError::MissingData(error.to_string()))?
-            .error_for_status()
-            .map_err(|error| CalendarFetchError::MissingData(error.to_string()))?
-            .text()
-            .map_err(|error| CalendarFetchError::MissingData(error.to_string()))?;
-        let token_response: TokenResponse = serde_json::from_str(&body)
-            .map_err(|error| CalendarFetchError::InvalidJson(error.to_string()))?;
-
-        let expires_in = token_response
-            .expires_in
-            .unwrap_or(CALENDAR_TOKEN_LIFETIME_SECONDS);
-        let expires_at = now + time::Duration::seconds(expires_in)
-            - time::Duration::seconds(CALENDAR_TOKEN_REFRESH_SKEW_SECONDS);
-        self.cached_token = Some((token_response.access_token.clone(), expires_at));
-        Ok(token_response.access_token)
-    }
-}
-
-impl CalendarSource for GoogleCalendarSource {
-    fn fetch_events(
-        &mut self,
-        calendar_id: &str,
-    ) -> Result<Vec<CalendarEvent>, CalendarFetchError> {
-        let token = self.access_token()?;
-        let now = OffsetDateTime::now_utc();
-        let time_min = (now - CALENDAR_QUERY_WINDOW)
-            .format(&Rfc3339)
-            .map_err(|error| CalendarFetchError::MissingData(error.to_string()))?;
-        let time_max = (now + CALENDAR_QUERY_WINDOW)
-            .format(&Rfc3339)
-            .map_err(|error| CalendarFetchError::MissingData(error.to_string()))?;
-        let encoded_calendar_id = percent_encode_path_segment(calendar_id);
-        let url = format!(
-            "https://www.googleapis.com/calendar/v3/calendars/{encoded_calendar_id}/events"
-        );
-        let body = self
-            .client
-            .get(&url)
-            .bearer_auth(token)
-            .query(&[
-                ("singleEvents", "true"),
-                ("orderBy", "startTime"),
-                ("timeMin", time_min.as_str()),
-                ("timeMax", time_max.as_str()),
-            ])
-            .send()
-            .map_err(|error| CalendarFetchError::MissingData(error.to_string()))?
-            .error_for_status()
-            .map_err(|error| CalendarFetchError::MissingData(error.to_string()))?
-            .text()
-            .map_err(|error| CalendarFetchError::MissingData(error.to_string()))?;
-        parse_google_calendar_events_response(&body)
-    }
-}
-
-fn spawn_screensaver_poll_thread(
-    screensaver: Screensaver,
-    state: Arc<Mutex<CalendarPollState>>,
+fn spawn_calendar_poll_thread(
+    calendar: CalendarConfig,
+    store: Arc<Mutex<CalendarStore>>,
     cache_persister: CachePersister,
 ) {
     std::thread::spawn(move || {
-        let mut source = GoogleCalendarSource::new(screensaver.credential_ref.clone());
+        let mut source = GoogleCalendarSource::new(calendar.credential_ref.clone());
         loop {
-            let now_utc = OffsetDateTime::now_utc();
-            let (active, succeeded) = match source.fetch_events(&screensaver.calendar_id) {
+            match source.fetch_events(&calendar.calendar_id) {
                 Ok(events) => {
-                    let active = evaluate_screensaver_rules(&screensaver.rules, &events, now_utc);
-                    let mut guard = state.lock().expect("calendar poll state mutex poisoned");
-                    guard.record_success(active, now_utc);
-                    (guard.screensaver_active(), true)
+                    store
+                        .lock()
+                        .expect("calendar store mutex poisoned")
+                        .record_success(events, OffsetDateTime::now_utc());
+                    cache_persister.save();
                 }
-                Err(error) => {
-                    eprintln!("calendar fetch failed: {error}");
-                    let mut guard = state.lock().expect("calendar poll state mutex poisoned");
-                    guard.record_failure();
-                    (guard.screensaver_active(), false)
-                }
-            };
-            if succeeded {
-                cache_persister.save();
+                // Never log event content; the error text carries none.
+                Err(error) => eprintln!("calendar fetch failed: {error}"),
             }
-            eprintln!("calendar check: screensaver active: {active}");
             std::thread::sleep(CALENDAR_POLL_INTERVAL);
         }
     });
@@ -883,7 +701,6 @@ fn spawn_standings_refresh_threads(
 fn spawn_display_power_reconciliation_thread(
     board_config: &BoardConfig,
     override_path: Arc<PathBuf>,
-    calendar_poll_state: Arc<Mutex<CalendarPollState>>,
     override_cache: Arc<Mutex<Option<OverrideState>>>,
     touch_state: Arc<Mutex<TouchState>>,
     power_wake: WakeSignal,
@@ -901,10 +718,6 @@ fn spawn_display_power_reconciliation_thread(
                 .lock()
                 .expect("override cache mutex poisoned") = override_state;
             let override_active = active_override_power(override_state, now_utc);
-            let screensaver_active = calendar_poll_state
-                .lock()
-                .expect("calendar poll state mutex poisoned")
-                .screensaver_active();
             let touch_snapshot = touch_state
                 .lock()
                 .expect("touch state mutex poisoned")
@@ -912,7 +725,7 @@ fn spawn_display_power_reconciliation_thread(
 
             match is_within_display_window(&display_windows, &time_zone, now_utc) {
                 Ok(schedule_says_awake) => {
-                    let state = reconcile(schedule_says_awake, override_active, screensaver_active);
+                    let state = reconcile(schedule_says_awake, override_active);
                     let power_on = effective_display_power(state, &touch_snapshot, now_utc);
                     if last_power != Some(power_on) {
                         if let Err(error) = power_control.set_power(power_on) {
@@ -1012,7 +825,6 @@ async fn main() {
     let touch_config = board_config.touch.unwrap_or(TouchConfig {
         enabled: false,
         wake_seconds: TouchConfig::DEFAULT_WAKE_SECONDS,
-        screensaver_dismiss_seconds: TouchConfig::DEFAULT_SCREENSAVER_DISMISS_SECONDS,
         idle_timeout_seconds: TouchConfig::DEFAULT_IDLE_TIMEOUT_SECONDS,
     });
     let touch_state = Arc::new(Mutex::new(TouchState::new()));
@@ -1023,7 +835,7 @@ async fn main() {
     let weather_store = Arc::new(Mutex::new(WeatherSnapshotStore::new()));
     let departures_board = Arc::new(Mutex::new(DeparturesBoard::new()));
     let standings_board = Arc::new(Mutex::new(StandingsBoard::new()));
-    let calendar_poll_state = Arc::new(Mutex::new(CalendarPollState::new()));
+    let calendar_store = Arc::new(Mutex::new(CalendarStore::new()));
 
     let cache_path = power::env_path(DASHBOARD_CACHE_PATH_ENV_VAR, DEFAULT_DASHBOARD_CACHE_PATH);
     if let Some(cached) = cache::load_cache(&cache_path) {
@@ -1041,9 +853,9 @@ async fn main() {
             .lock()
             .expect("standings board mutex poisoned")
             .restore_snapshot(cached.standings);
-        calendar_poll_state
+        calendar_store
             .lock()
-            .expect("calendar poll state mutex poisoned")
+            .expect("calendar store mutex poisoned")
             .restore_snapshot(cached.calendar);
     }
 
@@ -1053,7 +865,7 @@ async fn main() {
         weather_store: Arc::clone(&weather_store),
         departures_board: Arc::clone(&departures_board),
         standings_board: Arc::clone(&standings_board),
-        calendar_poll_state: Arc::clone(&calendar_poll_state),
+        calendar_store: Arc::clone(&calendar_store),
     };
 
     let power_wake = WakeSignal::new();
@@ -1069,10 +881,10 @@ async fn main() {
         .map(|competition| (competition.id.clone(), WakeSignal::new()))
         .collect();
 
-    if let Some(screensaver) = board_config.screensaver.clone() {
-        spawn_screensaver_poll_thread(
-            screensaver,
-            Arc::clone(&calendar_poll_state),
+    if let Some(calendar) = board_config.calendar.clone() {
+        spawn_calendar_poll_thread(
+            calendar,
+            Arc::clone(&calendar_store),
             cache_persister.clone(),
         );
     }
@@ -1080,7 +892,6 @@ async fn main() {
     spawn_display_power_reconciliation_thread(
         &board_config,
         Arc::clone(&override_path),
-        Arc::clone(&calendar_poll_state),
         Arc::clone(&override_cache),
         Arc::clone(&touch_state),
         power_wake.clone(),
@@ -1142,7 +953,10 @@ async fn main() {
                 weather_store: Arc::clone(&weather_store),
                 departures_board: Arc::clone(&departures_board),
                 standings_board: Arc::clone(&standings_board),
-                calendar_poll_state: Arc::clone(&calendar_poll_state),
+                calendar_store: board_config
+                    .calendar
+                    .is_some()
+                    .then(|| Arc::clone(&calendar_store)),
                 started_at: std::time::Instant::now(),
             });
         }
@@ -1153,17 +967,14 @@ async fn main() {
 
     let (mono_font, sans_font) = load_fonts().expect("vendored fonts must load");
     let display_font = load_display_font().expect("vendored display font must load");
-    let shaders = ShaderBank::load();
     let theme = Theme {
         mono: &mono_font,
         sans: &sans_font,
         display: &display_font,
-        shaders: &shaders,
     };
 
     let mut daylight_date: Option<Date> = None;
     let mut daylight = None;
-    let mut split_flap = SplitFlapBoard::new("00:00:00");
 
     loop {
         let now_utc = OffsetDateTime::now_utc();
@@ -1181,10 +992,6 @@ async fn main() {
             power_wake.notify();
         }
 
-        let screensaver_active = calendar_poll_state
-            .lock()
-            .expect("calendar poll state mutex poisoned")
-            .screensaver_active();
         let schedule_says_awake = is_within_display_window(
             &board_config.display_windows,
             &board_config.time_zone,
@@ -1196,7 +1003,7 @@ async fn main() {
             .lock()
             .expect("override cache mutex poisoned");
         let override_active = active_override_power(override_state, now_utc);
-        let display_state = reconcile(schedule_says_awake, override_active, screensaver_active);
+        let display_state = reconcile(schedule_says_awake, override_active);
 
         let mut power_on = effective_display_power(display_state, &current_touch, now_utc);
         if !power_on {
@@ -1229,58 +1036,14 @@ async fn main() {
             }
         }
 
-        let screensaver_dismissed = current_touch.mode == TouchMode::ScreensaverDismissed
-            && current_touch
-                .screensaver_dismissed_until
-                .is_some_and(|until| now_utc < until);
-        let mut showing_screensaver =
-            display_state == DisplayState::Screensaver && !screensaver_dismissed;
-        if showing_screensaver && !frame_taps.is_empty() {
-            frame_taps.clear();
-            let previous_mode = current_touch.mode;
-            let (next_touch, effects) = apply_touch(
-                &current_touch,
-                DisplayContext::Screensaver,
-                TouchTarget::Header,
-                now_utc,
-                &touch_config,
-            );
-            *touch_state.lock().expect("touch state mutex poisoned") = next_touch.clone();
-            current_touch = next_touch;
-            sync_touch_wake_file(previous_mode, &current_touch, &touch_wake_path);
-            dispatch_touch_effects(
-                &effects,
-                &power_wake,
-                &weather_wake,
-                &departures_wakes,
-                &standings_wakes,
-            );
-            let dismissed_now = current_touch.mode == TouchMode::ScreensaverDismissed
-                && current_touch
-                    .screensaver_dismissed_until
-                    .is_some_and(|until| now_utc < until);
-            showing_screensaver = !dismissed_now;
-        }
-
         match local_clock(&board_config.time_zone, now_utc) {
             Ok(clock) => {
-                let frame_dt = macroquad::time::get_frame_time();
-                split_flap.update(
-                    &format!("{:02}:{:02}:{:02}", clock.hour, clock.minute, clock.second),
-                    frame_dt,
-                );
-                let calendar_availability = calendar_poll_state
-                    .lock()
-                    .expect("calendar poll state mutex poisoned")
-                    .availability(now_utc);
-
                 let weather_state = weather_store
                     .lock()
                     .expect("weather store mutex poisoned")
                     .state(now_utc);
-                let precip_pct = weather_precip_probability(&weather_state);
 
-                let solar_scene = match Date::new(clock.year, clock.month as i8, clock.day as i8) {
+                match Date::new(clock.year, clock.month as i8, clock.day as i8) {
                     Ok(today) => {
                         if daylight_date != Some(today) {
                             daylight = daylight_window(
@@ -1293,30 +1056,8 @@ async fn main() {
                             .ok();
                             daylight_date = Some(today);
                         }
-                        daylight.as_ref().map(|window| {
-                            compute_solar_scene(window, now_utc, &board_config.time_zone)
-                        })
                     }
-                    Err(error) => {
-                        eprintln!("local date computation failed: {error}");
-                        None
-                    }
-                };
-
-                if showing_screensaver {
-                    render_screensaver_view_rich(
-                        &clock,
-                        &split_flap,
-                        &calendar_availability,
-                        solar_scene.as_ref().map(|solar| ScreensaverScene {
-                            solar,
-                            precip_probability_pct: precip_pct,
-                            orbit_offset: (0.0, 0.0),
-                        }),
-                        &theme,
-                    );
-                    macroquad::window::next_frame().await;
-                    continue;
+                    Err(error) => eprintln!("local date computation failed: {error}"),
                 }
 
                 let station_states: Vec<DeparturesPanelState> = {
@@ -1334,10 +1075,13 @@ async fn main() {
                     &board_config.competitions,
                     Date::new(clock.year, clock.month as i8, clock.day as i8).ok(),
                 );
-                let active_ids: Vec<&str> = active_competitions
+                let mut active_ids: Vec<&str> = active_competitions
                     .iter()
                     .map(|&index| board_config.competitions[index].id.as_str())
                     .collect();
+                if board_config.calendar.is_some() {
+                    active_ids.push(CALENDAR_PANEL_ID);
+                }
                 let standings_rotation = StandingsRotation::new(
                     active_ids.iter().map(|id| id.to_string()).collect(),
                     rotation_interval_seconds,
@@ -1360,6 +1104,11 @@ async fn main() {
                     .lock()
                     .expect("standings board mutex poisoned")
                     .competition_state(active_competition_id, now_utc);
+
+                let calendar_state = calendar_store
+                    .lock()
+                    .expect("calendar store mutex poisoned")
+                    .state(now_utc);
 
                 let station_inputs: Vec<StationLayoutInput<'_>> = board_config
                     .stations
@@ -1448,25 +1197,29 @@ async fn main() {
                         stations: &station_meta,
                         layout: &layout,
                         daylight: daylight.as_ref(),
-                        palette: glance_palette(use_night_palette(solar_scene.as_ref())),
-                        standings: active_competitions.get(active_index).map(|&index| {
-                            StandingsRenderContext {
-                                competition_label: active_competition_id,
-                                panel_count: active_ids.len(),
-                                active_index,
-                                is_paused: current_touch.football_index.is_some(),
-                                rotation_progress: standings_rotation.rotation_progress(now_utc),
-                                followed_team: board_config.competitions[index]
-                                    .followed_team
-                                    .as_deref(),
-                            }
+                        palette: glance_palette(use_night_palette(
+                            daylight.as_ref(),
+                            local_civil_now(&clock),
+                        )),
+                        standings: (!active_ids.is_empty()).then(|| StandingsRenderContext {
+                            competition_label: active_competition_id,
+                            panel_count: active_ids.len(),
+                            active_index,
+                            is_paused: current_touch.football_index.is_some(),
+                            rotation_progress: standings_rotation.rotation_progress(now_utc),
+                            followed_team: active_competitions.get(active_index).and_then(
+                                |&index| board_config.competitions[index].followed_team.as_deref(),
+                            ),
                         }),
                         standings_state: &standings_state,
+                        calendar: (active_competition_id == CALENDAR_PANEL_ID).then_some(
+                            CalendarPanelView {
+                                state: &calendar_state,
+                                now: now_utc,
+                                time_zone: &board_config.time_zone,
+                            },
+                        ),
                         viewport,
-                        calendar_availability: board_config
-                            .screensaver
-                            .is_some()
-                            .then_some(&calendar_availability),
                     },
                     &theme,
                 );
@@ -1483,23 +1236,6 @@ mod tests {
     use super::*;
     use dashboard_core::schedule::OverridePower;
     use dashboard_core::touch::{TouchEffect, TouchMode, TouchState};
-
-    #[test]
-    fn percent_encode_path_segment_preserves_unreserved_and_encodes_reserved_chars() {
-        assert_eq!(percent_encode_path_segment("primary"), "primary");
-        assert_eq!(
-            percent_encode_path_segment("abc-123_456.789~"),
-            "abc-123_456.789~"
-        );
-        assert_eq!(
-            percent_encode_path_segment("en.swedish#holiday@group.v.calendar.google.com"),
-            "en.swedish%23holiday%40group.v.calendar.google.com"
-        );
-        assert_eq!(
-            percent_encode_path_segment("a/b c%20#?"),
-            "a%2Fb%20c%2520%23%3F"
-        );
-    }
 
     #[test]
     fn parse_remote_control_token_treats_empty_and_whitespace_as_unset() {
@@ -1748,11 +1484,5 @@ mod tests {
 
         sync_touch_wake_file(TouchMode::Default, &wake_state, &path);
         assert_eq!(power::read_touch_wake_until(&path), Some(until));
-
-        let mut dismissed_state = TouchState::new();
-        dismissed_state.mode = TouchMode::ScreensaverDismissed;
-        dismissed_state.screensaver_dismissed_until = Some(until);
-        sync_touch_wake_file(TouchMode::Wake, &dismissed_state, &path);
-        assert_eq!(power::read_touch_wake_until(&path), None);
     }
 }

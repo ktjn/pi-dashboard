@@ -2,8 +2,8 @@
 //!
 //! Layout geometry and grouping live in `render.rs` (pure, tested); this
 //! module turns them into opaque 2D draws with no 3D passes, so the main
-//! view stays legible across a room and cheap to render. The 3D scenes are
-//! reserved for the screensaver.
+//! view stays legible across a room and cheap to render.
+use crate::calendar::{CalendarPanelState, MAX_CALENDAR_ROWS, upcoming_calendar_rows};
 use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::render::{
@@ -12,24 +12,30 @@ use crate::render::{
     STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT, STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT,
     StandingsLine, StandingsRenderContext, StandingsZone, StationCardLayout, StationHeaderMeta,
     classify_standings_zone, countdown_tone, format_daylight_strip, format_following_countdowns,
-    format_local_date, hero_countdown, render_calendar_availability_note, select_standings_lines,
+    format_local_date, hero_countdown, select_standings_lines,
 };
-use crate::scene3d::{SolarPhase, SolarSceneState};
-use crate::screensaver::CalendarAvailability;
 use crate::standings::{StandingsPanelState, StandingsRow};
 use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color, mode_label};
 use crate::weather::WeatherPanelState;
 use macroquad::color::Color;
 use macroquad::text::Font;
+use time::OffsetDateTime;
 
 const CARD_RADIUS: f32 = 20.0;
 const CARD_PADDING_X: f32 = 32.0;
 const HERO_BLOCK_WIDTH: f32 = 400.0;
 const STANDINGS_BOTTOM_MARGIN: f32 = 56.0;
+const CALENDAR_ROW_HEIGHT: f32 = 84.0;
 
 /// Night palette between civil dusk and civil dawn.
-pub fn use_night_palette(scene: Option<&SolarSceneState>) -> bool {
-    scene.is_some_and(|scene| scene.phase == SolarPhase::Night)
+pub fn use_night_palette(
+    window: Option<&DaylightWindow>,
+    now: Option<jiff::civil::DateTime>,
+) -> bool {
+    match (window, now) {
+        (Some(window), Some(now)) => now < window.civil_dawn || now > window.civil_dusk,
+        _ => false,
+    }
 }
 
 pub fn format_header_time(clock: &LocalClock) -> String {
@@ -200,6 +206,14 @@ impl Viewport {
     }
 }
 
+/// What the calendar panel needs to draw itself.
+#[derive(Debug, Clone, Copy)]
+pub struct CalendarPanelView<'a> {
+    pub state: &'a CalendarPanelState,
+    pub now: OffsetDateTime,
+    pub time_zone: &'a str,
+}
+
 pub struct FlatDashboardFrame<'a> {
     pub clock: &'a LocalClock,
     pub weather: &'a WeatherPanelState,
@@ -207,12 +221,13 @@ pub struct FlatDashboardFrame<'a> {
     pub layout: &'a DashboardLayout,
     pub daylight: Option<&'a DaylightWindow>,
     pub palette: &'a GlancePalette,
-    /// `None` when no competition is in season.
+    /// `None` when neither a competition nor the calendar has a panel to show.
     pub standings: Option<StandingsRenderContext<'a>>,
     pub standings_state: &'a StandingsPanelState,
+    /// When set, the rotating bottom panel shows the calendar instead of a
+    /// league table; `standings` still supplies the panel dots.
+    pub calendar: Option<CalendarPanelView<'a>>,
     pub viewport: Viewport,
-    /// Drawn as a footnote when present (calendar feed unavailable).
-    pub calendar_availability: Option<&'a CalendarAvailability>,
 }
 
 pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
@@ -240,19 +255,26 @@ pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
         );
     }
     if let Some(standings) = &frame.standings {
-        draw_standings(
-            standings,
-            frame.standings_state,
-            frame.layout.standings_top,
-            screen_w,
-            screen_h,
-            colors,
-            theme,
-        );
-    }
-    if let Some(availability) = frame.calendar_availability {
-        // Drawn inside the scaled camera, so the logical scale is 1.
-        render_calendar_availability_note(availability, screen_h - 24.0, 1.0, theme);
+        match &frame.calendar {
+            Some(calendar) => draw_calendar(
+                standings,
+                calendar,
+                frame.layout.standings_top,
+                screen_w,
+                screen_h,
+                colors,
+                theme,
+            ),
+            None => draw_standings(
+                standings,
+                frame.standings_state,
+                frame.layout.standings_top,
+                screen_w,
+                screen_h,
+                colors,
+                theme,
+            ),
+        }
     }
     set_default_camera();
 }
@@ -837,25 +859,21 @@ fn standings_rows(state: &StandingsPanelState) -> &[StandingsRow] {
     }
 }
 
-fn draw_standings(
+/// Title, subtitle, stale note, panel dots and rotation progress shared by
+/// the standings and calendar panels.
+#[allow(clippy::too_many_arguments)]
+fn draw_panel_header(
     context: &StandingsRenderContext<'_>,
-    state: &StandingsPanelState,
+    title: &str,
+    season: &str,
+    stale_note: Option<String>,
     top: f32,
-    screen_w: f32,
-    screen_h: f32,
+    (left, right): (f32, f32),
     colors: &GlancePalette,
     theme: &Theme,
 ) {
     use macroquad::shapes::{draw_circle, draw_circle_lines, draw_rectangle};
 
-    let left = SCREEN_MARGIN_X + 16.0;
-    let right = screen_w - SCREEN_MARGIN_X - 16.0;
-    let rows = standings_rows(state);
-
-    let (title, season) = rows
-        .first()
-        .map(|row| (row.competition.as_str(), row.season.as_str()))
-        .unwrap_or((context.competition_label, ""));
     let header_baseline = top + 50.0;
     draw_text(title, left, header_baseline, theme.display, 42, colors.text);
     let mut x = left + text_width(title, theme.display, 42) + 20.0;
@@ -870,8 +888,7 @@ fn draw_standings(
         );
         x += text_width(season, theme.sans, 30) + 20.0;
     }
-    if let StandingsPanelState::Stale { age, .. } = state {
-        let note = format!("updated {} min ago", age.whole_minutes());
+    if let Some(note) = stale_note {
         draw_text(&note, x, header_baseline - 2.0, theme.sans, 28, colors.warn);
     }
 
@@ -910,6 +927,123 @@ fn draw_standings(
             colors.muted,
         );
     }
+}
+
+/// Rows of the calendar list that fit between `top` and the bottom margin.
+pub fn calendar_rows_that_fit(top: f32, screen_height: f32) -> usize {
+    let available = screen_height - STANDINGS_BOTTOM_MARGIN - top - STANDINGS_HEADER_HEIGHT;
+    if !available.is_finite() || available <= 0.0 {
+        return 0;
+    }
+    ((available / CALENDAR_ROW_HEIGHT).floor() as usize).min(MAX_CALENDAR_ROWS)
+}
+
+fn draw_calendar(
+    context: &StandingsRenderContext<'_>,
+    view: &CalendarPanelView<'_>,
+    top: f32,
+    screen_w: f32,
+    screen_h: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    let left = SCREEN_MARGIN_X + 16.0;
+    let right = screen_w - SCREEN_MARGIN_X - 16.0;
+    let (events, stale_note) = match view.state {
+        CalendarPanelState::Fresh(events) => (events.as_slice(), None),
+        CalendarPanelState::Stale { events, age } => (
+            events.as_slice(),
+            Some(format!("updated {} min ago", age.whole_minutes())),
+        ),
+        CalendarPanelState::Unavailable => (&[][..], None),
+    };
+    draw_panel_header(
+        context,
+        "Kalender",
+        "",
+        stale_note,
+        top,
+        (left, right),
+        colors,
+        theme,
+    );
+
+    let visible = calendar_rows_that_fit(top, screen_h);
+    let rows = upcoming_calendar_rows(events, view.now, view.time_zone, visible);
+    if rows.is_empty() {
+        let status = if matches!(view.state, CalendarPanelState::Unavailable) {
+            "calendar unavailable"
+        } else {
+            "inget på kalendern"
+        };
+        draw_text(
+            status,
+            left,
+            top + STANDINGS_HEADER_HEIGHT + 48.0,
+            theme.sans,
+            34,
+            colors.muted,
+        );
+        return;
+    }
+
+    let col_time = left + 190.0;
+    let col_title = left + 440.0;
+    for (slot, row) in rows.iter().enumerate() {
+        let row_top = top + STANDINGS_HEADER_HEIGHT + slot as f32 * CALENDAR_ROW_HEIGHT;
+        let baseline = row_top + 54.0;
+        if row.happening_now {
+            fill_rounded_rect(
+                left - 12.0,
+                row_top + 4.0,
+                right - left + 24.0,
+                CALENDAR_ROW_HEIGHT - 8.0,
+                10.0,
+                colors.surface,
+            );
+        }
+        draw_text(&row.day, left, baseline, theme.sans, 32, colors.muted);
+        draw_text(&row.time, col_time, baseline, theme.sans, 32, colors.text);
+        let title = fit_text(&row.title, right - col_title, theme.display, 38);
+        draw_text(&title, col_title, baseline, theme.display, 38, colors.text);
+    }
+}
+
+fn draw_standings(
+    context: &StandingsRenderContext<'_>,
+    state: &StandingsPanelState,
+    top: f32,
+    screen_w: f32,
+    screen_h: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    use macroquad::shapes::draw_rectangle;
+
+    let left = SCREEN_MARGIN_X + 16.0;
+    let right = screen_w - SCREEN_MARGIN_X - 16.0;
+    let rows = standings_rows(state);
+
+    let (title, season) = rows
+        .first()
+        .map(|row| (row.competition.as_str(), row.season.as_str()))
+        .unwrap_or((context.competition_label, ""));
+    let stale_note = match state {
+        StandingsPanelState::Stale { age, .. } => {
+            Some(format!("updated {} min ago", age.whole_minutes()))
+        }
+        _ => None,
+    };
+    draw_panel_header(
+        context,
+        title,
+        season,
+        stale_note,
+        top,
+        (left, right),
+        colors,
+        theme,
+    );
 
     if rows.is_empty() {
         let status = if matches!(state, StandingsPanelState::Unavailable) {
@@ -1117,6 +1251,18 @@ mod tests {
     }
 
     #[test]
+    fn calendar_rows_fill_the_space_left_on_screen() {
+        let top = 1459.0;
+        let expected = ((1920.0 - STANDINGS_BOTTOM_MARGIN - top - STANDINGS_HEADER_HEIGHT)
+            / CALENDAR_ROW_HEIGHT)
+            .floor() as usize;
+        assert_eq!(calendar_rows_that_fit(top, 1920.0), expected);
+        assert_eq!(calendar_rows_that_fit(1900.0, 1920.0), 0);
+        assert_eq!(calendar_rows_that_fit(f32::NAN, 1920.0), 0);
+        assert_eq!(calendar_rows_that_fit(-10_000.0, 1920.0), MAX_CALENDAR_ROWS);
+    }
+
+    #[test]
     fn viewport_is_identity_at_the_native_panel_size() {
         let viewport = Viewport::new(1200.0, 1920.0);
         assert_eq!(viewport.scale, 1.0);
@@ -1168,7 +1314,13 @@ mod tests {
     }
 
     #[test]
-    fn night_palette_only_during_solar_night() {
-        assert!(!use_night_palette(None));
+    fn night_palette_only_outside_civil_dawn_to_dusk() {
+        let w = window();
+        let date = jiff::civil::date(2026, 6, 21);
+        assert!(!use_night_palette(None, Some(date.at(3, 0, 0, 0))));
+        assert!(!use_night_palette(Some(&w), None));
+        assert!(use_night_palette(Some(&w), Some(date.at(1, 0, 0, 0))));
+        assert!(!use_night_palette(Some(&w), Some(date.at(12, 0, 0, 0))));
+        assert!(use_night_palette(Some(&w), Some(date.at(23, 30, 0, 0))));
     }
 }

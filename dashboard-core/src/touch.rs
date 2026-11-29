@@ -9,13 +9,11 @@ pub const REFETCH_RATE_LIMIT_SECONDS: u32 = 30;
 pub struct TouchConfig {
     pub enabled: bool,
     pub wake_seconds: u32,
-    pub screensaver_dismiss_seconds: u32,
     pub idle_timeout_seconds: u32,
 }
 
 impl TouchConfig {
     pub const DEFAULT_WAKE_SECONDS: u32 = 120;
-    pub const DEFAULT_SCREENSAVER_DISMISS_SECONDS: u32 = 45;
     pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u32 = 45;
 }
 
@@ -23,7 +21,6 @@ impl TouchConfig {
 pub enum TouchMode {
     Default,
     Wake,
-    ScreensaverDismissed,
 }
 
 /// `spec.yaml`'s `touch-state` data model. `last_input_at` is a single,
@@ -31,14 +28,13 @@ pub enum TouchMode {
 /// field - `revert_idle` uses it to expire `football_index` and
 /// `expanded_departure` together, matching the one-field shape the spec
 /// actually defines instead of inventing a per-widget timer each.
-/// `wake_until`/`screensaver_dismissed_until` are independent absolute
-/// expiries set once at entry, never slid forward by later taps - see
+/// `wake_until` is an absolute
+/// expiry set once at entry, never slid forward by later taps - see
 /// `touch_never_extends_wake_past_configured_duration`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TouchState {
     pub mode: TouchMode,
     pub wake_until: Option<OffsetDateTime>,
-    pub screensaver_dismissed_until: Option<OffsetDateTime>,
     pub football_index: Option<usize>,
     pub expanded_departure: Option<String>,
     pub last_input_at: Option<OffsetDateTime>,
@@ -50,7 +46,6 @@ impl TouchState {
         Self {
             mode: TouchMode::Default,
             wake_until: None,
-            screensaver_dismissed_until: None,
             football_index: None,
             expanded_departure: None,
             last_input_at: None,
@@ -66,17 +61,16 @@ impl Default for TouchState {
 }
 
 /// What the screen was showing when the touch landed, decided by the caller
-/// from the already-resolved schedule/override/screensaver state - `touch.rs`
+/// from the already-resolved schedule/override state - `touch.rs`
 /// has no access to and no need for that state itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayContext {
     Blanked,
-    Screensaver,
     Dashboard,
 }
 
 /// What was tapped, only meaningful in `DisplayContext::Dashboard` - a tap
-/// while `Blanked` or showing the `Screensaver` wakes/dismisses regardless of
+/// while `Blanked` wakes regardless of
 /// target, since nothing panel-specific is visible to tap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TouchTarget {
@@ -101,7 +95,6 @@ pub enum TouchTarget {
 pub enum TouchEffect {
     WakeDisplay,
     RefreshDeparturesRequested,
-    DismissScreensaverView,
     RequestPanelRefetch { provider: String },
 }
 
@@ -120,7 +113,6 @@ pub fn apply_touch(
 
     match context {
         DisplayContext::Blanked => wake(state, now, config),
-        DisplayContext::Screensaver => dismiss_screensaver(state, now, config),
         DisplayContext::Dashboard => dashboard_tap(state, target, now),
     }
 }
@@ -144,26 +136,6 @@ fn wake(
             TouchEffect::RefreshDeparturesRequested,
         ],
     )
-}
-
-fn dismiss_screensaver(
-    state: &TouchState,
-    now: OffsetDateTime,
-    config: &TouchConfig,
-) -> (TouchState, Vec<TouchEffect>) {
-    if state.mode == TouchMode::ScreensaverDismissed
-        && state
-            .screensaver_dismissed_until
-            .is_some_and(|until| now < until)
-    {
-        return (state.clone(), Vec::new());
-    }
-    let mut next = state.clone();
-    next.mode = TouchMode::ScreensaverDismissed;
-    next.screensaver_dismissed_until =
-        Some(now + Duration::seconds(i64::from(config.screensaver_dismiss_seconds)));
-    next.last_input_at = Some(now);
-    (next, vec![TouchEffect::DismissScreensaverView])
 }
 
 fn dashboard_tap(
@@ -223,14 +195,6 @@ pub fn revert_idle(state: &TouchState, now: OffsetDateTime, config: &TouchConfig
     if next.mode == TouchMode::Wake && next.wake_until.is_some_and(|until| now >= until) {
         next.mode = TouchMode::Default;
         next.wake_until = None;
-    }
-    if next.mode == TouchMode::ScreensaverDismissed
-        && next
-            .screensaver_dismissed_until
-            .is_some_and(|until| now >= until)
-    {
-        next.mode = TouchMode::Default;
-        next.screensaver_dismissed_until = None;
     }
 
     let idle_expired = next.last_input_at.is_some_and(|last_input_at| {

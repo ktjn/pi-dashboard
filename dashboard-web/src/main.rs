@@ -1,5 +1,6 @@
-use dashboard_core::board_config::{
-    MatchType, ScreensaverRule, SeasonWindow, Station, TransitMode,
+use dashboard_core::board_config::{SeasonWindow, Station, TransitMode};
+use dashboard_core::calendar::{
+    CALENDAR_PANEL_ID, CALENDAR_STALE_AFTER, CalendarEvent, CalendarStore, EventWhen,
 };
 use dashboard_core::clock::local_clock;
 use dashboard_core::daylight::daylight_window;
@@ -8,26 +9,20 @@ use dashboard_core::departures::{
     DeviationsSource, FixtureDeparturesSource, FixtureDeviationsSource, RawDeparture, RawDeviation,
 };
 use dashboard_core::flat::{
-    DESIGN_WIDTH, FlatDashboardFrame, Viewport, render_flat_dashboard, use_night_palette,
+    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, Viewport, local_civil_now,
+    render_flat_dashboard, use_night_palette,
 };
 use dashboard_core::render::{
-    ScreensaverScene, StandingsRenderContext, StationHeaderMeta, StationLayoutInput,
-    compute_dashboard_layout, hit_test, render_screensaver_view_rich, weather_precip_probability,
+    StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
+    hit_test,
 };
-use dashboard_core::scene3d::{SplitFlapBoard, compute_solar_scene};
-use dashboard_core::schedule::{DisplayState, reconcile};
-use dashboard_core::screensaver::{
-    CalendarEvent, CalendarPollState, FixtureCalendarSource, poll_calendar,
-};
-use dashboard_core::shaders3d::ShaderBank;
 use dashboard_core::standings::{
     FixtureStandingsSource, STANDINGS_STALE_AFTER, StandingsBoard, StandingsPanelState,
     StandingsRotation, StandingsRow, StandingsSource,
 };
 use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_fonts};
 use dashboard_core::touch::{
-    DisplayContext, TouchConfig, TouchEffect, TouchMode, TouchState, TouchTarget, apply_touch,
-    revert_idle,
+    DisplayContext, TouchConfig, TouchEffect, TouchState, apply_touch, revert_idle,
 };
 use dashboard_core::weather::{
     FixtureWeatherSource, WEATHER_STALE_AFTER, WeatherPanelState, WeatherReading,
@@ -48,15 +43,10 @@ const ALLSVENSKAN_ID: &str = "allsvenskan";
 const SERIE_A_ID: &str = "serie-a";
 const STANDINGS_ROTATION_INTERVAL_SECONDS: u32 = 15;
 
-const SCREENSAVER_CALENDAR_ID: &str = "primary";
-
-const PLAYGROUND_CALENDAR_POLL_INTERVAL: Duration = Duration::seconds(15);
 const PLAYGROUND_DEPARTURES_REFRESH_INTERVAL: Duration = Duration::seconds(30);
 const PLAYGROUND_WEATHER_REFRESH_INTERVAL: Duration = Duration::minutes(10);
 const PLAYGROUND_STANDINGS_REFRESH_INTERVAL: Duration = Duration::minutes(5);
 
-const DEMO_SCREENSAVER_FROM: Duration = Duration::seconds(60);
-const DEMO_SCREENSAVER_UNTIL: Duration = Duration::seconds(180);
 const DEMO_STALE_FROM: Duration = Duration::seconds(200);
 const DEMO_STALE_UNTIL: Duration = Duration::seconds(215);
 const DEMO_UNAVAILABLE_FROM: Duration = Duration::seconds(225);
@@ -321,6 +311,41 @@ fn refresh_fixture_standings_for_competition(
     true
 }
 
+fn fixture_calendar_events(now: time::OffsetDateTime) -> Vec<CalendarEvent> {
+    let today = now.unix_timestamp() / 86_400;
+    let all_day_first = jiff::Timestamp::from_second((today + 3) * 86_400)
+        .expect("valid timestamp")
+        .in_tz("UTC")
+        .expect("UTC resolves")
+        .date();
+    let timed = |id: &str, title: &str, from: Duration, length: Duration| CalendarEvent {
+        event_id: id.to_string(),
+        title: title.to_string(),
+        when: EventWhen::Timed {
+            start: now + from,
+            end: now + from + length,
+        },
+    };
+    vec![
+        timed(
+            "e1",
+            "Middag hos Anna",
+            Duration::minutes(40),
+            Duration::hours(2),
+        ),
+        timed("e2", "Tandläkare", Duration::hours(20), Duration::hours(1)),
+        timed("e3", "Padel", Duration::hours(52), Duration::minutes(90)),
+        CalendarEvent {
+            event_id: "e4".to_string(),
+            title: "Semester".to_string(),
+            when: EventWhen::AllDay {
+                first: all_day_first,
+                last: all_day_first.tomorrow().expect("valid date"),
+            },
+        },
+    ]
+}
+
 fn refresh_fixture_standings(board: &mut StandingsBoard, now: time::OffsetDateTime) {
     for competition_id in [ALLSVENSKAN_ID, SERIE_A_ID] {
         refresh_fixture_standings_for_competition(board, competition_id, now);
@@ -349,37 +374,6 @@ fn apply_panel_refetch(
     false
 }
 
-fn fixture_screensaver_rules() -> Vec<ScreensaverRule> {
-    vec![ScreensaverRule {
-        pattern: "focus".to_string(),
-        match_type: MatchType::Substring,
-    }]
-}
-
-fn fixture_calendar_events(cycle_start_utc: time::OffsetDateTime) -> Vec<CalendarEvent> {
-    vec![CalendarEvent {
-        event_id: "playground-focus-block".to_string(),
-        title: "Focus 14:00-15:00".to_string(),
-        start: cycle_start_utc + DEMO_SCREENSAVER_FROM,
-        end: cycle_start_utc + DEMO_SCREENSAVER_UNTIL,
-    }]
-}
-
-fn refresh_fixture_calendar(
-    state: &mut CalendarPollState,
-    rules: &[ScreensaverRule],
-    cycle_start_utc: time::OffsetDateTime,
-    now: time::OffsetDateTime,
-) {
-    let mut responses = HashMap::new();
-    responses.insert(
-        SCREENSAVER_CALENDAR_ID.to_string(),
-        Ok(fixture_calendar_events(cycle_start_utc)),
-    );
-    let mut source = FixtureCalendarSource::new(responses);
-    poll_calendar(&mut source, SCREENSAVER_CALENDAR_ID, rules, now, state);
-}
-
 fn collect_frame_taps() -> Vec<(f32, f32)> {
     let mut taps: Vec<(f32, f32)> = macroquad::input::touches()
         .into_iter()
@@ -398,12 +392,10 @@ fn collect_frame_taps() -> Vec<(f32, f32)> {
 async fn main() {
     let (mono_font, sans_font) = load_fonts().expect("vendored fonts must load");
     let display_font = load_display_font().expect("vendored display font must load");
-    let shaders = ShaderBank::load();
     let theme = Theme {
         mono: &mono_font,
         sans: &sans_font,
         display: &display_font,
-        shaders: &shaders,
     };
 
     // Real wall-clock start, so dates, daylight and season checks match today.
@@ -424,21 +416,11 @@ async fn main() {
     let mut last_demo_phase: Option<DemoPhase> = None;
 
     let all_competition_ids = [ALLSVENSKAN_ID, SERIE_A_ID];
-
-    let screensaver_rules = fixture_screensaver_rules();
-    let mut calendar_poll_state = CalendarPollState::new();
-    refresh_fixture_calendar(
-        &mut calendar_poll_state,
-        &screensaver_rules,
-        base_utc,
-        base_utc,
-    );
-    let mut last_calendar_refresh = base_utc;
+    let mut calendar_store = CalendarStore::new();
 
     let touch_config = TouchConfig {
         enabled: true,
         wake_seconds: TouchConfig::DEFAULT_WAKE_SECONDS,
-        screensaver_dismiss_seconds: TouchConfig::DEFAULT_SCREENSAVER_DISMISS_SECONDS,
         idle_timeout_seconds: TouchConfig::DEFAULT_IDLE_TIMEOUT_SECONDS,
     };
     let mut touch_state = TouchState::new();
@@ -447,7 +429,6 @@ async fn main() {
 
     let mut daylight_date: Option<Date> = None;
     let mut daylight = None;
-    let mut split_flap = SplitFlapBoard::new("00:00:00");
 
     let cycle_length_seconds = DEMO_CYCLE_LENGTH.whole_seconds();
 
@@ -456,7 +437,6 @@ async fn main() {
         let now_utc = base_utc + Duration::seconds(elapsed_seconds);
         let cycle_index = elapsed_seconds / cycle_length_seconds;
         let elapsed_in_cycle = elapsed_seconds - cycle_index * cycle_length_seconds;
-        let cycle_start_utc = base_utc + Duration::seconds(cycle_index * cycle_length_seconds);
         let elapsed_since_start = Duration::seconds(elapsed_in_cycle);
 
         touch_state = revert_idle(&touch_state, now_utc, &touch_config);
@@ -469,6 +449,7 @@ async fn main() {
                     weather_store = WeatherSnapshotStore::new();
                     departures_board = DeparturesBoard::new();
                     standings_board = StandingsBoard::new();
+                    calendar_store = CalendarStore::new();
                 }
                 DemoPhase::Fresh => {
                     refresh_fixture_weather(&mut weather_store, now_utc, now_utc);
@@ -477,6 +458,7 @@ async fn main() {
                     last_departures_refresh = now_utc;
                     refresh_fixture_standings(&mut standings_board, now_utc);
                     last_standings_refresh = now_utc;
+                    calendar_store.record_success(fixture_calendar_events(now_utc), now_utc);
                 }
                 DemoPhase::Stale => {
                     let weather_observed_at = now_utc - WEATHER_STALE_AFTER - Duration::minutes(5);
@@ -490,6 +472,10 @@ async fn main() {
                     );
                     let standings_fetched_at = now_utc - STANDINGS_STALE_AFTER - Duration::hours(1);
                     refresh_fixture_standings(&mut standings_board, standings_fetched_at);
+                    calendar_store.record_success(
+                        fixture_calendar_events(now_utc),
+                        now_utc - CALENDAR_STALE_AFTER - Duration::minutes(5),
+                    );
                 }
             }
         }
@@ -511,26 +497,11 @@ async fn main() {
         {
             refresh_fixture_standings(&mut standings_board, now_utc);
             last_standings_refresh = now_utc;
+            calendar_store.record_success(fixture_calendar_events(now_utc), now_utc);
         }
-        if now_utc - last_calendar_refresh >= PLAYGROUND_CALENDAR_POLL_INTERVAL {
-            refresh_fixture_calendar(
-                &mut calendar_poll_state,
-                &screensaver_rules,
-                cycle_start_utc,
-                now_utc,
-            );
-            last_calendar_refresh = now_utc;
-        }
+        let taps = collect_frame_taps();
 
-        let mut taps = collect_frame_taps();
-
-        let frame_dt = macroquad::time::get_frame_time();
         let clock = local_clock(STOCKHOLM_TZ, now_utc).expect("time zone must resolve");
-        split_flap.update(
-            &format!("{:02}:{:02}:{:02}", clock.hour, clock.minute, clock.second),
-            frame_dt,
-        );
-        let calendar_availability = calendar_poll_state.availability(now_utc);
 
         let today = Date::new(clock.year, clock.month as i8, clock.day as i8)
             .expect("local clock must yield a valid calendar date");
@@ -538,50 +509,14 @@ async fn main() {
             daylight = daylight_window(STOCKHOLM_TZ, STOCKHOLM_LAT, STOCKHOLM_LON, today).ok();
             daylight_date = Some(today);
         }
-        let solar_scene = daylight
-            .as_ref()
-            .map(|window| compute_solar_scene(window, now_utc, STOCKHOLM_TZ));
-
-        let display_state = reconcile(true, None, calendar_poll_state.screensaver_active());
-        if display_state == DisplayState::Screensaver
-            && touch_state.mode != TouchMode::ScreensaverDismissed
-        {
-            if !taps.is_empty() {
-                let (next_state, _) = apply_touch(
-                    &touch_state,
-                    DisplayContext::Screensaver,
-                    TouchTarget::Header,
-                    now_utc,
-                    &touch_config,
-                );
-                touch_state = next_state;
-                taps.clear();
-            }
-            if touch_state.mode != TouchMode::ScreensaverDismissed {
-                let precip_pct = weather_precip_probability(&weather_store.state(now_utc));
-                render_screensaver_view_rich(
-                    &clock,
-                    &split_flap,
-                    &calendar_availability,
-                    solar_scene.as_ref().map(|solar| ScreensaverScene {
-                        solar,
-                        precip_probability_pct: precip_pct,
-                        orbit_offset: (0.0, 0.0),
-                    }),
-                    &theme,
-                );
-                macroquad::window::next_frame().await;
-                continue;
-            }
-        }
-
         let viewport = Viewport::from_screen();
         let screen_width = DESIGN_WIDTH;
-        let competition_ids: Vec<&str> = all_competition_ids
+        let mut competition_ids: Vec<&str> = all_competition_ids
             .iter()
             .copied()
             .filter(|id| playground_season(id).is_none_or(|season| season.is_active_on(today)))
             .collect();
+        competition_ids.push(CALENDAR_PANEL_ID);
         let standings_rotation = StandingsRotation::new(
             competition_ids.iter().map(|id| id.to_string()).collect(),
             STANDINGS_ROTATION_INTERVAL_SECONDS,
@@ -607,6 +542,7 @@ async fn main() {
             .copied()
             .unwrap_or("");
         let mut standings_state = standings_board.competition_state(active_competition_id, now_utc);
+        let calendar_state = calendar_store.state(now_utc);
 
         let layout_inputs: Vec<StationLayoutInput<'_>> = stations
             .iter()
@@ -710,7 +646,10 @@ async fn main() {
                 stations: &station_meta,
                 layout: &layout,
                 daylight: daylight.as_ref(),
-                palette: glance_palette(use_night_palette(solar_scene.as_ref())),
+                palette: glance_palette(use_night_palette(
+                    daylight.as_ref(),
+                    local_civil_now(&clock),
+                )),
                 standings: (!competition_ids.is_empty()).then(|| StandingsRenderContext {
                     competition_label: active_competition_id,
                     panel_count: competition_ids.len(),
@@ -720,8 +659,14 @@ async fn main() {
                     followed_team: playground_followed_team(active_competition_id),
                 }),
                 standings_state: &standings_state,
+                calendar: (active_competition_id == CALENDAR_PANEL_ID).then_some(
+                    CalendarPanelView {
+                        state: &calendar_state,
+                        now: now_utc,
+                        time_zone: STOCKHOLM_TZ,
+                    },
+                ),
                 viewport,
-                calendar_availability: Some(&calendar_availability),
             },
             &theme,
         );
@@ -930,34 +875,10 @@ mod tests {
     }
 
     #[test]
-    fn fixture_calendar_events_align_with_demo_screensaver_window() {
-        let cycle_start = datetime!(2026-11-24 20:00:00 UTC);
-        let events = fixture_calendar_events(cycle_start);
-
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].start, cycle_start + DEMO_SCREENSAVER_FROM);
-        assert_eq!(events[0].end, cycle_start + DEMO_SCREENSAVER_UNTIL);
-        assert!(DEMO_SCREENSAVER_UNTIL < DEMO_STALE_FROM);
+    fn demo_phases_are_ordered_within_the_cycle() {
+        assert!(DEMO_STALE_FROM < DEMO_STALE_UNTIL);
         assert!(DEMO_STALE_UNTIL < DEMO_UNAVAILABLE_FROM);
         assert!(DEMO_UNAVAILABLE_FROM < DEMO_CYCLE_LENGTH);
-
-        let rules = fixture_screensaver_rules();
-        let mut poll_state = CalendarPollState::new();
-        refresh_fixture_calendar(
-            &mut poll_state,
-            &rules,
-            cycle_start,
-            cycle_start + DEMO_SCREENSAVER_FROM,
-        );
-        assert!(poll_state.screensaver_active());
-
-        refresh_fixture_calendar(
-            &mut poll_state,
-            &rules,
-            cycle_start,
-            cycle_start + DEMO_SCREENSAVER_UNTIL,
-        );
-        assert!(!poll_state.screensaver_active());
     }
 
     #[test]

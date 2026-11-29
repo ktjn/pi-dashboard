@@ -24,7 +24,7 @@ fn reconcile_power_once(
             .map_err(|error| error.to_string())?;
     let override_state = read_override_state(override_path);
     let override_active = active_override_power(override_state, now_utc);
-    let state = reconcile(schedule_says_awake, override_active, false);
+    let state = reconcile(schedule_says_awake, override_active);
     let touch_wake_active =
         read_touch_wake_until(touch_wake_path).is_some_and(|until| now_utc < until);
     let desired_power = resolved_power(state) || touch_wake_active;

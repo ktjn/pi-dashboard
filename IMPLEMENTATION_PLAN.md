@@ -4,7 +4,7 @@ Reference: `pi-dashboard-spec.md`. Requirements PI-01..13, Runtime, Resolved dec
 
 ## Current status
 - Phases 1–7 software implementation (`dashboard-core`, `dashboard-pi`, `reconcile_power`, `dashboard-web`, systemd units, CI/Pages workflows) is complete and verified locally.
-- Default Macroquad presentation: a flat, glanceable main view (`dashboard-core/src/flat.rs`); the lit 3D split-flap clock, the 3D solar & weather archipelago diorama and the atmospheric sky are screensaver-only.
+- Default Macroquad presentation: a flat, glanceable main view (`dashboard-core/src/flat.rs`). The screensaver and all 3D scenes were removed 2026-11-29; screen blanking when idle is left to the OS (display windows, PI-05, remain). The Google Calendar client was kept and now feeds a read-only calendar panel (PI-07) in the league-table rotation.
 - Local preview runner: `uv run scripts/preview.py` (defaults to native release; `--mode web` for the WebGL playground).
 - Phase 0 hardware checks (Macroquad Wayland frame rate, `wlr-randr` from systemd user timer, blanked-panel touch input, on-device first-frame update health check) remain pending Pi 5 + Touch Display 2 hardware verification.
 
@@ -29,10 +29,10 @@ Validation: manual observation on device; record FPS and the working invocation 
 Depends on: Phase 0 passing (or at least the working macroquad invocation known).
 
 1. `cargo new` workspace with crates:
-   - `dashboard-core` (rendering, panel layout, 3D split-flap clock, 3D solar & weather diorama, state machine for normal/standby/override/screensaver) — compiles to both native (ARM64 target for Pi) and `wasm32-unknown-unknown` (for the GitHub Pages playground).
+   - `dashboard-core` (rendering, panel layout, state machine for normal/standby/override) — compiles to both native (ARM64 target for Pi) and `wasm32-unknown-unknown` (for the GitHub Pages playground).
    - `dashboard-pi` (binary): native entry point, wires real data providers, embedded HTTP server (PI-08), systemd-timer-facing override file.
    - `dashboard-web` (binary/wasm target): entry point using fixture data instead of real providers, no HTTP server, no control panel.
-2. `board.toml` schema + parser: stations, walk times, coordinates, time zone, competitions, display windows, screensaver rules. Validate on load; reject on startup with a clear error (PI-06 CI will also validate it).
+2. `board.toml` schema + parser: stations, walk times, coordinates, time zone, competitions, display windows. Validate on load; reject on startup with a clear error (PI-06 CI will also validate it).
 3. Unit tests for `board.toml` parsing (valid + invalid fixtures) — TDD: write failing parser tests first.
 
 Exit criteria: `cargo build` succeeds for both targets; `cargo test` green; `cargo clippy` clean.
@@ -52,19 +52,18 @@ Depends on: Phase 2 (panels exist to show/hide), Phase 0 (`wlr-randr` invocation
 
 1. **PI-05** Display-window evaluation in local civil time (weekday/weekend, multiple windows), DST-correct.
 2. Systemd user timer: reconciles screen power once a minute + at startup + after deploy, using the confirmed `wlr-randr` invocation. Waking triggers an immediate departures refresh.
-3. State machine for `normal` / `scheduled-standby` / `manual-override` / `screensaver`, with standby > screensaver priority already decided.
+3. State machine for `normal` / `scheduled-standby` / `manual-override`.
 
 Exit criteria: on device, a short display window (e.g. 2-minute test window) demonstrably wakes/sleeps the panel within a minute, survives a reboot mid-window, and triggers a departures refresh on wake.
 
-## Phase 4 — Screensaver (PI-07)
-Depends on: Phase 3 (state machine exists).
+## Phase 4 — Calendar panel (PI-07)
+Depends on: Phase 3.
 
-1. Google Calendar client using a service-account credential (provisioned manually on the Pi, outside the repo).
-2. Title-match rules (substring/regex) from `board.toml`; union-of-matches activation logic.
-3. Poll loop (~1 min), cache last-known event list; on API failure, hold last state and surface a small "calendar unavailable" indicator.
-4. Minimal clock-only screensaver view.
+1. Google Calendar client using a service-account credential (provisioned manually on the Pi, outside the repo); `events.list` for the shared calendar.
+2. Poll loop (~5 min), cache last-known events (persisted with the dashboard cache); on API failure keep the events and mark the panel stale.
+3. Calendar panel in the league-table rotation: upcoming events with day label and time.
 
-Exit criteria: a test calendar event matching a configured rule flips the state machine into `screensaver` and back within a minute of its start/end; simulated API failure (e.g. revoke credential temporarily) leaves state unchanged and shows the indicator.
+Exit criteria: events of a shared test calendar appear in the panel and in `status`; revoking the credential leaves the last events visible and marked stale.
 
 ## Phase 5 — Remote control & status (PI-08)
 Depends on: Phase 3 (state machine + override file already exist), Phase 1 (HTTP server scaffolding can start earlier in parallel if useful, but wiring to real state needs Phase 3).
@@ -81,7 +80,7 @@ Depends on: Phase 1 skeleton existing (per the "hold off on CI until skeleton ex
 1. GitHub Actions: validate `board.toml`, compile workspace on PRs, and on `v*` tags cross-compile ARM64 (`cross`), bundle `dashboard-pi`, `reconcile_power`, `board.toml`, and `deploy/systemd`, generate `.sha256` digest, and publish to GitHub Releases. `cargo test`, `cargo clippy`, and `spec.yaml` verification run locally.
 2. Pi-side update agent: polls Releases, verifies digest, stages, atomic symlink swap, local health check (confirms first frame rendered), defers activation during standby until next wake, rollback to last-known-good on health-check failure.
 3. Offline resilience: cold boot with no network still shows clock + last valid cached data per panel, marks unavailable feeds; panels recover independently when connectivity returns (no full restart).
-4. Touch input (PI-09..13): pure reducer in `dashboard-core::touch` with 48 px hit targets in `dashboard-core::render`; wake from standby/override-off, screensaver dismissal, standings advance/pause, departure row expansion, rate-limited stale panel refetch, and idle reversion.
+4. Touch input (PI-09..13): pure reducer in `dashboard-core::touch` with 48 px hit targets in `dashboard-core::render`; wake from standby/override-off, standings advance/pause, departure row expansion, rate-limited stale panel refetch, and idle reversion.
 
 Exit criteria: a trivial change (e.g. a walk-time tweak in `board.toml`) reaches the Pi through a real release and applies without a full redeploy of unrelated panels; a deliberately broken build is skipped/rolled back automatically.
 

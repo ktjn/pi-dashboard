@@ -1,13 +1,11 @@
 pub mod board_config;
+pub mod calendar;
 pub mod clock;
 pub mod daylight;
 pub mod departures;
 pub mod flat;
 pub mod render;
-pub mod scene3d;
 pub mod schedule;
-pub mod screensaver;
-pub mod shaders3d;
 pub mod standings;
 pub mod theme;
 pub mod touch;
