@@ -111,8 +111,12 @@ struct GoogleEvent {
     status: Option<String>,
     #[serde(default)]
     summary: Option<String>,
-    start: GoogleEventTime,
-    end: GoogleEventTime,
+    /// Google omits both on a cancelled instance of a recurring event, so
+    /// these can't be required fields without failing the whole response.
+    #[serde(default)]
+    start: Option<GoogleEventTime>,
+    #[serde(default)]
+    end: Option<GoogleEventTime>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,12 +170,15 @@ pub fn parse_google_calendar_events_response(
         if item.status.as_deref() == Some("cancelled") {
             continue;
         }
-        let when = match (
-            resolve_date_time(&item.start)?,
-            resolve_date_time(&item.end)?,
-        ) {
+        let (Some(start_time), Some(end_time)) = (&item.start, &item.end) else {
+            return Err(CalendarFetchError::MissingData(format!(
+                "event '{}' has no start/end and is not cancelled",
+                item.id
+            )));
+        };
+        let when = match (resolve_date_time(start_time)?, resolve_date_time(end_time)?) {
             (Some(start), Some(end)) => EventWhen::Timed { start, end },
-            _ => match (item.start.date.as_deref(), item.end.date.as_deref()) {
+            _ => match (start_time.date.as_deref(), end_time.date.as_deref()) {
                 (Some(first), Some(end_exclusive)) => {
                     let first = parse_date(first)?;
                     let end_exclusive = parse_date(end_exclusive)?;
@@ -388,10 +395,14 @@ pub fn upcoming_calendar_rows(
                 EventWhen::Timed { start, end } => {
                     let start_local = local_civil(*start, time_zone)?;
                     let end_local = local_civil(*end, time_zone)?;
-                    if end_local <= now_local {
+                    // Compared as UTC instants, not local civil time: during
+                    // a DST fall-back, the same wall-clock time occurs twice,
+                    // so comparing `now_local` against civil times directly
+                    // could misjudge whether an event has ended or started.
+                    if *end <= now {
                         return None;
                     }
-                    let happening_now = start_local <= now_local;
+                    let happening_now = *start <= now;
                     let (day_date, time) = if happening_now {
                         (today, format!("till {}", hhmm(end_local)))
                     } else if end_local.date() == start_local.date() {
@@ -456,7 +467,8 @@ mod tests {
           {"id":"b","summary":"Semester","start":{"date":"2026-12-24"},"end":{"date":"2026-12-27"}},
           {"id":"c","summary":"Lokal","start":{"dateTime":"2026-12-01T09:00:00","timeZone":"Europe/Stockholm"},"end":{"dateTime":"2026-12-01T10:00:00","timeZone":"Europe/Stockholm"}},
           {"id":"d","status":"cancelled","summary":"Inställt","start":{"dateTime":"2026-12-02T09:00:00Z"},"end":{"dateTime":"2026-12-02T10:00:00Z"}},
-          {"id":"e","start":{"dateTime":"2026-12-03T09:00:00Z"},"end":{"dateTime":"2026-12-03T10:00:00Z"}}
+          {"id":"e","start":{"dateTime":"2026-12-03T09:00:00Z"},"end":{"dateTime":"2026-12-03T10:00:00Z"}},
+          {"id":"f","status":"cancelled"}
         ]}"#;
         let events = parse_google_calendar_events_response(json).unwrap();
         assert_eq!(events.len(), 4);
@@ -493,6 +505,11 @@ mod tests {
         let bad = r#"{"items":[{"id":"a","start":{"dateTime":"2026-12-01T09:00:00"},"end":{"dateTime":"2026-12-01T10:00:00"}}]}"#;
         assert!(matches!(
             parse_google_calendar_events_response(bad),
+            Err(CalendarFetchError::MissingData(_))
+        ));
+        let missing_times = r#"{"items":[{"id":"a"}]}"#;
+        assert!(matches!(
+            parse_google_calendar_events_response(missing_times),
             Err(CalendarFetchError::MissingData(_))
         ));
         assert!(
@@ -604,5 +621,28 @@ mod tests {
         assert!(rows[1].happening_now && !rows[2].happening_now);
         assert_eq!(upcoming_calendar_rows(&events, now, TZ, 2).len(), 2);
         assert!(upcoming_calendar_rows(&events, now, "Not/AZone", 5).is_empty());
+    }
+
+    #[test]
+    fn upcoming_rows_compare_utc_instants_across_a_dst_fall_back() {
+        // Europe/Stockholm falls back from CEST (+2) to CET (+1) at
+        // 2026-10-25 01:00 UTC. The event ends at 00:30 UTC, i.e. local
+        // civil 02:30 (still CEST, before the fold). `now` is 01:00 UTC —
+        // 30 minutes *after* the event really ended — but its local civil
+        // time is 02:00 (CET, after the fold), which is earlier than the
+        // event's civil end time. A comparison on civil time alone would
+        // wrongly conclude the event hasn't ended yet.
+        let event = timed(
+            "a",
+            "Ambiguous hour",
+            datetime!(2026-10-24 22:00 UTC),
+            datetime!(2026-10-25 00:30 UTC),
+        );
+        let now = datetime!(2026-10-25 01:00 UTC);
+
+        assert!(
+            upcoming_calendar_rows(&[event], now, TZ, 10).is_empty(),
+            "event already ended 30 real minutes ago"
+        );
     }
 }
