@@ -3,6 +3,7 @@ name: CI
 on:
   pull_request:
   push:
+    branches: [main]
     tags: ["v*"]
 
 permissions:
@@ -14,7 +15,8 @@ concurrency:
 
 jobs:
   compile:
-    if: github.event_name == 'pull_request'
+    # Also runs on main so the default branch seeds the Rust cache that PR runs restore from.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
