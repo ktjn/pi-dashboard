@@ -38,12 +38,18 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn write_tmp_file(tmp_path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = std::fs::File::create(tmp_path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    // Sets the mode at creation time, not via a separate set_permissions
+    // call after the fact: a create-then-chmod leaves a brief window where
+    // the file exists at the process's default (often group/world-readable)
+    // mode before the chmod lands.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options.open(tmp_path)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
