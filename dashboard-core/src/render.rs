@@ -483,7 +483,7 @@ pub fn compute_station_layout(
 
     let mut y = top + STATION_CARD_PADDING_Y + STATION_HEADER_HEIGHT;
     let mut rows = Vec::new();
-    let mut any_expanded = false;
+    let mut expanded_disruption: Option<String> = None;
 
     if departures.is_empty() {
         y += SECONDARY_ROW_HEIGHT;
@@ -505,6 +505,7 @@ pub fn compute_station_layout(
 
             let expanded = if expanded_departure == Some(group.departure_id.as_str()) {
                 format_expanded_departure_detail(state, &group.departure_id).map(|detail| {
+                    expanded_disruption = detail.full_disruption.clone();
                     let disruption_lines = expanded_disruption_lines(&detail);
                     let line_count =
                         disruption_lines.len() + usize::from(!detail.upcoming.is_empty());
@@ -521,7 +522,6 @@ pub fn compute_station_layout(
             } else {
                 None
             };
-            any_expanded |= expanded.is_some();
 
             rows.push(DepartureRowLayout {
                 y: row_y,
@@ -533,17 +533,18 @@ pub fn compute_station_layout(
         }
     }
 
-    // The expanded detail already carries the full disruption text.
-    let disruption = if any_expanded {
-        None
-    } else {
-        station_disruption(departures).map(|text| {
+    // The expanded detail already carries its own disruption text; show the
+    // first other one so a different group's disruption is not hidden.
+    let disruption = departures
+        .iter()
+        .filter_map(|departure| departure.disruption.as_deref())
+        .find(|text| expanded_disruption.as_deref() != Some(*text))
+        .map(|text| {
             let lines = clamp_disruption_lines(text);
             let block_y = y + DISRUPTION_PADDING;
             y = block_y + lines.len() as f32 * DISRUPTION_LINE_HEIGHT;
             DisruptionLayout { y: block_y, lines }
-        })
-    };
+        });
 
     let bottom = y + STATION_CARD_PADDING_Y;
     StationCardLayout {
@@ -670,8 +671,17 @@ pub fn select_standings_lines(
 
     match followed_index {
         Some(target) if target >= visible && visible >= 3 => {
-            let tail_start = target - 1;
-            let tail_end = (target + 1).min(teams.len() - 1);
+            // Keep at least one top row: drop the following, then the
+            // preceding neighbour when the tail would not fit.
+            let max_tail = visible - 2;
+            let mut tail_start = target - 1;
+            let mut tail_end = (target + 1).min(teams.len() - 1);
+            if tail_end - tail_start + 1 > max_tail {
+                tail_end = target;
+            }
+            if tail_end - tail_start + 1 > max_tail {
+                tail_start = target;
+            }
             let tail_len = tail_end - tail_start + 1;
             let top_len = visible - 1 - tail_len;
             let mut lines: Vec<StandingsLine> = (0..top_len).map(row).collect();
@@ -2369,5 +2379,48 @@ mod tests {
             vec!["4", "*5"]
         );
         assert!(select_standings_lines(&names, 0, Some("Hammarby")).is_empty());
+    }
+
+    #[test]
+    fn standings_lines_never_underflow_with_three_visible_rows() {
+        let names = ["A", "B", "C", "Milan", "E"];
+        assert_eq!(
+            lines(&select_standings_lines(&names, 3, Some("Milan"))),
+            vec!["0", "…", "*3"]
+        );
+        let names = ["A", "B", "C", "D", "Milan", "F"];
+        assert_eq!(
+            lines(&select_standings_lines(&names, 4, Some("Milan"))),
+            vec!["0", "…", "3", "*4"]
+        );
+        for visible in 0..=8 {
+            for target in 0..8 {
+                let teams: Vec<String> = (0..8).map(|i| format!("T{i}")).collect();
+                let refs: Vec<&str> = teams.iter().map(String::as_str).collect();
+                let out = select_standings_lines(&refs, visible, Some(&format!("T{target}")));
+                assert!(out.len() <= visible.min(8));
+            }
+        }
+    }
+
+    #[test]
+    fn expanding_a_group_keeps_other_groups_disruption_visible() {
+        let mut a = departure("10", "Hjulsta", 4);
+        let b = {
+            let mut d = departure("11", "Akalla", 6);
+            d.disruption = Some("Signalfel på blå linjen".to_string());
+            d
+        };
+        let state = DeparturesPanelState::Fresh(vec![a.clone(), b.clone()]);
+        let id = departure_row_id(9325, "10", "Hjulsta");
+        let card = compute_station_layout(9325, &state, 0.0, Some(&id));
+        assert!(card.rows[0].expanded.is_some());
+        assert!(card.disruption.is_some());
+
+        a.disruption = b.disruption.clone();
+        let state = DeparturesPanelState::Fresh(vec![a, b]);
+        let card = compute_station_layout(9325, &state, 0.0, Some(&id));
+        assert!(card.rows[0].expanded.is_some());
+        assert!(card.disruption.is_none());
     }
 }
