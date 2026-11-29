@@ -1,4 +1,5 @@
 use crate::board_config::TransitMode;
+use crate::calendar::CALENDAR_PANEL_ID;
 use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::departures::{Departure, DeparturesPanelState};
@@ -872,7 +873,11 @@ pub fn compute_dashboard_layout(
                 height: STANDINGS_HEADER_HEIGHT,
             },
             target: TouchTarget::StalePanel {
-                provider: format!("standings:{active_competition_id}"),
+                provider: if active_competition_id == CALENDAR_PANEL_ID {
+                    CALENDAR_PANEL_ID.to_string()
+                } else {
+                    format!("standings:{active_competition_id}")
+                },
             },
         });
         hit_regions.push(DashboardHitRegion {
@@ -1556,6 +1561,41 @@ mod tests {
             Some(TouchTarget::FootballPanel {
                 panel_count: 2,
                 current_index: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn hit_test_maps_a_stale_calendar_panel_to_the_calendar_provider_not_standings_calendar() {
+        use crate::touch::TouchTarget;
+
+        let (duvbo, sundbyberg) = sample_station_states();
+        let stations = [
+            StationLayoutInput {
+                site_id: 9324,
+                state: &duvbo,
+            },
+            StationLayoutInput {
+                site_id: 9325,
+                state: &sundbyberg,
+            },
+        ];
+
+        let layout = compute_dashboard_layout(
+            1200.0,
+            false,
+            &stations,
+            None,
+            true,
+            2,
+            0,
+            CALENDAR_PANEL_ID,
+        );
+
+        assert_eq!(
+            hit_test(&layout, 100.0, layout.standings_top + 10.0),
+            Some(TouchTarget::StalePanel {
+                provider: CALENDAR_PANEL_ID.to_string(),
             })
         );
     }
