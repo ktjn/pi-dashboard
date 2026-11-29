@@ -1,6 +1,6 @@
 use dashboard_core::touch::{
     DisplayContext, REFETCH_RATE_LIMIT_SECONDS, TouchConfig, TouchEffect, TouchMode, TouchState,
-    TouchTarget, apply_touch, revert_idle,
+    TouchTarget, apply_touch, clear_wake, revert_idle,
 };
 use time::Duration;
 use time::macros::datetime;
@@ -415,4 +415,28 @@ fn revert_idle_preserves_active_refetch_rate_limit_and_prunes_expired_entries() 
     let after_rate_limit = now + Duration::seconds(i64::from(REFETCH_RATE_LIMIT_SECONDS));
     let pruned = revert_idle(&still_limited, after_rate_limit, &short_idle);
     assert!(pruned.last_refetch_at.is_empty());
+}
+
+#[test]
+fn clear_wake_ends_an_active_wake_window_immediately() {
+    let now = datetime!(2026-11-26 20:00:00 UTC);
+    let (woken, _) = apply_touch(
+        &TouchState::new(),
+        DisplayContext::Blanked,
+        TouchTarget::Header,
+        now,
+        &ENABLED,
+    );
+    assert_eq!(woken.mode, TouchMode::Wake);
+    assert!(woken.wake_until.is_some());
+
+    let cleared = clear_wake(&woken);
+    assert_eq!(cleared.mode, TouchMode::Default);
+    assert_eq!(cleared.wake_until, None);
+}
+
+#[test]
+fn clear_wake_is_a_no_op_outside_an_active_wake_window() {
+    let default_state = TouchState::new();
+    assert_eq!(clear_wake(&default_state), default_state);
 }

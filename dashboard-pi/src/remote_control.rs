@@ -1,4 +1,5 @@
 use crate::atomic_fs;
+use crate::power::WakeSignal;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -12,7 +13,7 @@ use dashboard_core::schedule::{
     next_window_boundary, reconcile, resolved_power,
 };
 use dashboard_core::standings::StandingsPanelState;
-use dashboard_core::touch::{TouchMode, TouchState};
+use dashboard_core::touch::{TouchMode, TouchState, clear_wake};
 use dashboard_core::weather::WeatherPanelState;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -139,7 +140,18 @@ pub struct RemoteControlState {
     pub expected_token: Arc<String>,
     pub override_path: Arc<PathBuf>,
     pub override_cache: Arc<Mutex<Option<OverrideState>>>,
+    /// Serializes an override file write with the matching `override_cache`
+    /// update into one atomic step, so two concurrent `/control` calls can
+    /// never interleave as `A:write -> B:write -> A:update_cache (stale) ->
+    /// B:update_cache`, leaving the cache holding A's overwritten value
+    /// while the file holds B's.
+    pub override_write_lock: Arc<Mutex<()>>,
     pub touch_state: Arc<Mutex<TouchState>>,
+    /// Notified after a successful override write/clear so the display
+    /// power reconciliation thread (`dashboard-pi/src/main.rs`) picks up
+    /// the change immediately instead of waiting out its own poll
+    /// interval.
+    pub power_wake: WakeSignal,
     pub now: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
     pub time_zone: Arc<String>,
     pub display_windows: Arc<Vec<dashboard_core::board_config::DisplayWindow>>,
@@ -222,10 +234,21 @@ async fn control_handler(
 
     let now_utc = (state.now)();
     let override_path = Arc::clone(&state.override_path);
+    let override_cache = Arc::clone(&state.override_cache);
+    let write_lock = Arc::clone(&state.override_write_lock);
     let updated_override = match action {
         OverrideAction::Clear => {
-            let join_result =
-                tokio::task::spawn_blocking(move || clear_override_file(&override_path)).await;
+            let join_result = tokio::task::spawn_blocking(move || {
+                let _guard = write_lock
+                    .lock()
+                    .expect("override write-lock mutex poisoned");
+                clear_override_file(&override_path)?;
+                *override_cache
+                    .lock()
+                    .expect("override cache mutex poisoned") = None;
+                Ok::<(), OverrideFileError>(())
+            })
+            .await;
             match join_result {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => {
@@ -253,11 +276,19 @@ async fn control_handler(
                     }
                 };
             let join_result = tokio::task::spawn_blocking(move || {
-                write_override_atomic(&override_path, power, expires_at)
+                let _guard = write_lock
+                    .lock()
+                    .expect("override write-lock mutex poisoned");
+                write_override_atomic(&override_path, power, expires_at)?;
+                let updated = OverrideState { power, expires_at };
+                *override_cache
+                    .lock()
+                    .expect("override cache mutex poisoned") = Some(updated);
+                Ok::<OverrideState, OverrideFileError>(updated)
             })
             .await;
             match join_result {
-                Ok(Ok(())) => Some(OverrideState { power, expires_at }),
+                Ok(Ok(updated)) => Some(updated),
                 Ok(Err(error)) => {
                     eprintln!("override file write failed: {error}");
                     return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
@@ -270,10 +301,14 @@ async fn control_handler(
         }
     };
 
-    *state
-        .override_cache
-        .lock()
-        .expect("override cache mutex poisoned") = updated_override;
+    // Without this, an active touch-wake window (`TouchMode::Wake`) would
+    // keep the display on despite the operator's explicit "off", until the
+    // wake window's own timeout elapsed.
+    if action == OverrideAction::Off {
+        let mut touch_state = state.touch_state.lock().expect("touch state mutex poisoned");
+        *touch_state = clear_wake(&touch_state);
+    }
+    state.power_wake.notify();
 
     Json(build_status_report(&state, updated_override, now_utc)).into_response()
 }
@@ -464,7 +499,9 @@ mod tests {
             expected_token: Arc::new(expected_token.to_string()),
             override_path: Arc::new(override_path),
             override_cache: Arc::new(Mutex::new(None)),
+            override_write_lock: Arc::new(Mutex::new(())),
             touch_state: Arc::new(Mutex::new(TouchState::new())),
+            power_wake: WakeSignal::new(),
             now,
             time_zone: Arc::new("Europe/Stockholm".to_string()),
             display_windows: Arc::new(display_windows),
@@ -599,6 +636,44 @@ mod tests {
             read_override_state(&override_path).expect("override file must be readable back");
         assert_eq!(override_state.power, OverridePower::Off);
         assert!(override_state.expires_at > OffsetDateTime::now_utc());
+
+        std::fs::remove_file(&override_path).ok();
+    }
+
+    #[tokio::test]
+    async fn control_off_clears_an_active_touch_wake_and_notifies_power_wake() {
+        let override_path = unique_override_path("off-clears-touch-wake");
+        let state = test_state(override_path.clone(), "secret-token");
+        {
+            let mut touch = state.touch_state.lock().expect("touch mutex poisoned");
+            touch.mode = TouchMode::Wake;
+            touch.wake_until = Some(OffsetDateTime::now_utc() + time::Duration::seconds(120));
+        }
+
+        let power_wake = state.power_wake.clone();
+        let waiter =
+            std::thread::spawn(move || power_wake.wait_timeout(std::time::Duration::from_secs(2)));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let router = remote_control_router(state.clone());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/control")
+            .header("authorization", "Bearer secret-token")
+            .header("content-type", "application/json")
+            .body(Body::from("{\"action\":\"off\"}"))
+            .expect("request must build");
+        let response = router.oneshot(request).await.expect("router must respond");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        assert!(
+            waiter.join().expect("waiter thread must not panic"),
+            "power_wake must be notified so the reconciler picks up the override immediately"
+        );
+
+        let touch = state.touch_state.lock().expect("touch mutex poisoned");
+        assert_eq!(touch.mode, TouchMode::Default);
+        assert_eq!(touch.wake_until, None);
 
         std::fs::remove_file(&override_path).ok();
     }
@@ -1082,6 +1157,54 @@ mod tests {
                 .expect("override cache mutex poisoned")
                 .is_none()
         );
+        std::fs::remove_file(&override_path).ok();
+    }
+
+    #[tokio::test]
+    async fn concurrent_control_requests_never_leave_the_cache_diverged_from_the_file() {
+        // Without serializing a write with its matching override_cache
+        // update, two concurrent /control requests could interleave as
+        // A:write -> B:write -> A:update_cache -> B:update_cache, leaving
+        // the cache holding A's (overwritten) value while the file holds
+        // B's. Once every request below has completed, the cache must
+        // match whatever ended up on disk -- regardless of completion
+        // order, since each request's write+cache-update is now one
+        // serialized unit.
+        let override_path = unique_override_path("concurrent-control-cache");
+        let state = test_state(override_path.clone(), "secret-token");
+        let router = remote_control_router(state.clone());
+
+        let mut handles = Vec::new();
+        for i in 0..20 {
+            let router = router.clone();
+            let action = if i % 2 == 0 { "on" } else { "off" };
+            let body = format!("{{\"action\":\"{action}\"}}");
+            handles.push(tokio::spawn(async move {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/control")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .expect("request must build");
+                router.oneshot(request).await.expect("router must respond")
+            }));
+        }
+        for handle in handles {
+            let response = handle.await.expect("task must not panic");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let cached = *state
+            .override_cache
+            .lock()
+            .expect("override cache mutex poisoned");
+        let from_file = read_override_state(&override_path);
+        assert_eq!(
+            cached, from_file,
+            "override_cache must match the override file after concurrent writes settle"
+        );
+
         std::fs::remove_file(&override_path).ok();
     }
 

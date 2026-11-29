@@ -211,3 +211,17 @@ pub fn revert_idle(state: &TouchState, now: OffsetDateTime, config: &TouchConfig
 
     next
 }
+
+/// Ends an active touch-wake window immediately, e.g. in response to a
+/// manual remote-control "off" override: without this, `effective_display_
+/// power` (`dashboard-pi/src/main.rs`) would keep the screen on until the
+/// wake window's own timeout elapsed, silently overriding the operator's
+/// explicit "off" for up to `wake_seconds`. A no-op outside `TouchMode::Wake`.
+pub fn clear_wake(state: &TouchState) -> TouchState {
+    let mut next = state.clone();
+    if next.mode == TouchMode::Wake {
+        next.mode = TouchMode::Default;
+        next.wake_until = None;
+    }
+    next
+}
