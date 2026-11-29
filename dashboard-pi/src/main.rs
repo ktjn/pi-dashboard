@@ -6,11 +6,10 @@ use dashboard_core::departures::{
     RawDeparture, RawDeviation, parse_sl_departures_response, parse_sl_deviations_response,
 };
 use dashboard_core::render::{
-    HitRect, StandingsRenderContext, StationHeaderMeta, StationLayoutInput,
-    compute_dashboard_layout, diorama_viewport_rect, hit_test, render_calendar_availability_note,
-    render_clock_weather_header, render_daylight_strip_at, render_departures_panel_3d,
-    render_screensaver_view_rich, render_standings_panel_3d, select_diorama_pointer,
-    weather_precip_probability,
+    StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
+    hit_test, render_calendar_availability_note, render_clock_weather_header,
+    render_daylight_strip_at, render_departures_panel_3d, render_screensaver_view_rich,
+    render_standings_panel_3d, update_diorama_orbit, weather_precip_probability,
 };
 use dashboard_core::scene3d::{
     DioramaOrbitController, PanelFlipTransition, PanelSurfaceCache, SplitFlapBoard,
@@ -984,63 +983,6 @@ fn hover_pointer_if_touch_enabled(
     touch_enabled.then(read_pointer)
 }
 
-fn apply_diorama_orbit_step(
-    orbit: &mut DioramaOrbitController,
-    touch_enabled: bool,
-    pointer: Option<(f32, f32, bool)>,
-    diorama_rect: HitRect,
-    dt: f32,
-) {
-    if !touch_enabled {
-        orbit.apply_pointer(0.0, 0.0, false, false);
-        orbit.update(dt);
-        return;
-    }
-
-    if let Some((x, y, down)) = pointer {
-        orbit.apply_pointer(x, y, down, diorama_rect.contains(x, y));
-    } else {
-        orbit.apply_pointer(0.0, 0.0, false, false);
-    }
-    orbit.update(dt);
-}
-
-fn update_diorama_orbit(
-    controller: &mut DioramaOrbitController,
-    touch_enabled: bool,
-    screen_width: f32,
-    daylight_top: f32,
-    frame_dt: f32,
-) {
-    let diorama_rect = diorama_viewport_rect(screen_width, daylight_top);
-    let pointer = if touch_enabled {
-        let active_touches: Vec<(f32, f32)> = macroquad::input::touches()
-            .into_iter()
-            .filter(|touch| {
-                matches!(
-                    touch.phase,
-                    macroquad::input::TouchPhase::Started
-                        | macroquad::input::TouchPhase::Stationary
-                        | macroquad::input::TouchPhase::Moved
-                )
-            })
-            .map(|touch| (touch.position.x, touch.position.y))
-            .collect();
-        let mouse_down =
-            if macroquad::input::is_mouse_button_down(macroquad::input::MouseButton::Left) {
-                Some(macroquad::input::mouse_position())
-            } else {
-                None
-            };
-        let (px, py, is_down, _) =
-            select_diorama_pointer(&active_touches, mouse_down, diorama_rect);
-        is_down.then_some((px, py, true))
-    } else {
-        None
-    };
-    apply_diorama_orbit_step(controller, touch_enabled, pointer, diorama_rect, frame_dt);
-}
-
 fn window_conf() -> macroquad::window::Conf {
     macroquad::window::Conf {
         window_title: "pi-dashboard".to_string(),
@@ -1475,7 +1417,7 @@ async fn main() {
 
                 let screen_w = macroquad::window::screen_width();
                 let screen_h = macroquad::window::screen_height();
-                let orbit_time_s = macroquad::time::get_time() as f32;
+                let orbit_time_s = macroquad::time::get_time();
                 let precip_pct = weather_precip_probability(&weather_state);
 
                 let solar_scene = match Date::new(clock.year, clock.month as i8, clock.day as i8) {
@@ -1896,41 +1838,6 @@ mod tests {
         dismissed_state.screensaver_dismissed_until = Some(until);
         sync_touch_wake_file(TouchMode::Wake, &dismissed_state, &path);
         assert_eq!(power::read_touch_wake_until(&path), None);
-    }
-
-    #[test]
-    fn apply_diorama_orbit_step_ignores_pointer_when_touch_disabled_and_relaxes_prior_offset() {
-        let rect = HitRect {
-            x: 20.0,
-            y: 400.0,
-            width: 1160.0,
-            height: 174.0,
-        };
-        let mut orbit = DioramaOrbitController::new();
-
-        apply_diorama_orbit_step(&mut orbit, false, Some((100.0, 460.0, true)), rect, 0.05);
-        apply_diorama_orbit_step(&mut orbit, false, Some((260.0, 520.0, true)), rect, 0.05);
-        assert!(orbit.azimuth_offset().abs() < 1e-6);
-        assert!(orbit.pitch_offset().abs() < 1e-6);
-
-        apply_diorama_orbit_step(&mut orbit, true, Some((100.0, 460.0, true)), rect, 0.05);
-        apply_diorama_orbit_step(&mut orbit, true, Some((240.0, 520.0, true)), rect, 0.05);
-        let dragged_az = orbit.azimuth_offset();
-        let dragged_pitch = orbit.pitch_offset();
-        assert!(dragged_az > 0.05);
-        assert!(dragged_pitch > 0.02);
-
-        for _ in 0..20 {
-            apply_diorama_orbit_step(&mut orbit, false, Some((600.0, 560.0, true)), rect, 0.05);
-        }
-        assert!(orbit.azimuth_offset().abs() < dragged_az);
-        assert!(orbit.pitch_offset().abs() < dragged_pitch);
-
-        for _ in 0..160 {
-            apply_diorama_orbit_step(&mut orbit, false, Some((700.0, 560.0, true)), rect, 0.05);
-        }
-        assert!(orbit.azimuth_offset().abs() < 1e-3);
-        assert!(orbit.pitch_offset().abs() < 1e-3);
     }
 
     #[test]

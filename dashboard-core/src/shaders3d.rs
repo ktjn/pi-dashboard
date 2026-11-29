@@ -307,9 +307,10 @@ void main() {
 }
 "#;
 
-pub fn wrap_shader_time(time_s: f32) -> f32 {
+pub fn wrap_shader_time(time_s: f64) -> f32 {
     if time_s.is_finite() {
-        time_s.rem_euclid(4096.0)
+        let wrapped = time_s.rem_euclid(4096.0) as f32;
+        if wrapped >= 4096.0 { 0.0 } else { wrapped }
     } else {
         0.0
     }
@@ -486,7 +487,7 @@ impl ShaderBank {
         light_color: Color,
         sky_color: Color,
         fog_color: Color,
-        time_s: f32,
+        time_s: f64,
     ) {
         if let Some(pbr) = &self.pbr {
             let safe_time = wrap_shader_time(time_s);
@@ -510,7 +511,7 @@ impl ShaderBank {
         y: f32,
         width: f32,
         height: f32,
-        time_s: f32,
+        time_s: f64,
         sun_uv: [f32; 2],
         zenith: Color,
         horizon: Color,
@@ -585,7 +586,7 @@ impl ShaderBank {
         &self,
         width: f32,
         height: f32,
-        time_s: f32,
+        time_s: f64,
         sun_uv: [f32; 2],
         zenith: Color,
         horizon: Color,

@@ -16,7 +16,9 @@ use macroquad::window::{clear_background, screen_dpi_scale, screen_height, scree
 use time::OffsetDateTime;
 
 use crate::daylight::DaylightWindow;
-use crate::shaders3d::{MAT_EMISSIVE, MAT_MATTE, MAT_METAL, MAT_WATER, ShaderBank};
+use crate::shaders3d::{
+    MAT_EMISSIVE, MAT_MATTE, MAT_METAL, MAT_WATER, ShaderBank, wrap_shader_time,
+};
 use crate::theme::palette;
 
 pub const FLIP_DURATION_SECONDS: f32 = 0.34;
@@ -1488,7 +1490,7 @@ fn render_split_flap_clock_3d_shaded_at_time(
     y: f32,
     width: f32,
     height: f32,
-    orbit_time_s: f32,
+    orbit_time_s: f64,
 ) {
     let screen_w = screen_width();
     let screen_h = screen_height();
@@ -1508,11 +1510,7 @@ fn render_split_flap_clock_3d_shaded_at_time(
         return;
     }
 
-    let safe_time = if orbit_time_s.is_finite() {
-        orbit_time_s
-    } else {
-        0.0
-    };
+    let safe_time = wrap_shader_time(orbit_time_s);
     let layout = split_flap_layout(rect_w, rect_h, slots.len());
     let mut camera = split_flap_camera(rect_w, rect_h, safe_time);
     camera.viewport = Some(viewport);
@@ -1529,7 +1527,7 @@ fn render_split_flap_clock_3d_shaded_at_time(
             Color::new(1.0, 0.96, 0.90, 1.0),
             Color::new(0.42, 0.58, 0.82, 1.0),
             Color::new(0.08, 0.11, 0.18, 1.0),
-            safe_time,
+            orbit_time_s,
         );
         gl_use_material(pbr);
     }
@@ -1572,15 +1570,7 @@ pub fn render_split_flap_clock_3d_shaded(
     width: f32,
     height: f32,
 ) {
-    render_split_flap_clock_3d_shaded_at_time(
-        shaders,
-        board,
-        x,
-        y,
-        width,
-        height,
-        get_time() as f32,
-    );
+    render_split_flap_clock_3d_shaded_at_time(shaders, board, x, y, width, height, get_time());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2629,7 +2619,7 @@ pub fn render_dashboard_sky_backdrop_3d(
     shaders: &ShaderBank,
     scene: &SolarSceneState,
     precip_probability_pct: u8,
-    orbit_time_s: f32,
+    orbit_time_s: f64,
     width: f32,
     height: f32,
 ) {
@@ -2660,7 +2650,7 @@ pub fn render_solar_diorama_3d_shaded(
     shaders: &ShaderBank,
     scene: &SolarSceneState,
     precip_probability_pct: u8,
-    orbit_time_s: f32,
+    orbit_time_s: f64,
     orbit_offset: (f32, f32),
     x: f32,
     y: f32,
@@ -2680,11 +2670,7 @@ pub fn render_solar_diorama_3d_shaded(
         return;
     };
 
-    let safe_time = if orbit_time_s.is_finite() {
-        orbit_time_s
-    } else {
-        0.0
-    };
+    let safe_time = wrap_shader_time(orbit_time_s);
 
     if shaders.sky_material().is_some() {
         let horizon = Color::new(
@@ -2698,7 +2684,7 @@ pub fn render_solar_diorama_3d_shaded(
             rect_y,
             rect_w,
             rect_h,
-            safe_time,
+            orbit_time_s,
             dashboard_sky_sun_uv(scene),
             scene.sky_tint,
             horizon,
@@ -2742,7 +2728,7 @@ pub fn render_solar_diorama_3d_shaded(
             light_color,
             sky_color,
             scene.sky_tint,
-            safe_time,
+            orbit_time_s,
         );
         gl_use_material(pbr);
     }
@@ -3037,7 +3023,7 @@ fn draw_weather_cloud_cluster_3d(
 pub fn render_weather_glyph_3d_shaded(
     shaders: &ShaderBank,
     kind: WeatherGlyphKind,
-    orbit_time_s: f32,
+    orbit_time_s: f64,
     x: f32,
     y: f32,
     width: f32,
@@ -3056,11 +3042,7 @@ pub fn render_weather_glyph_3d_shaded(
         return;
     };
 
-    let safe_time = if orbit_time_s.is_finite() {
-        orbit_time_s
-    } else {
-        0.0
-    };
+    let safe_time = wrap_shader_time(orbit_time_s);
     let mut camera = weather_glyph_camera(rect_w, rect_h);
     camera.viewport = Some(viewport);
 
@@ -3077,7 +3059,7 @@ pub fn render_weather_glyph_3d_shaded(
             Color::new(1.0, 0.96, 0.88, 1.0),
             Color::new(0.45, 0.64, 0.88, 1.0),
             Color::new(0.08, 0.12, 0.20, 1.0),
-            safe_time,
+            orbit_time_s,
         );
         gl_use_material(pbr);
     }
@@ -3252,7 +3234,7 @@ pub fn render_weather_glyph_3d_shaded(
 
 pub fn render_screensaver_backdrop_3d_shaded(
     shaders: &ShaderBank,
-    orbit_time_s: f32,
+    orbit_time_s: f64,
     width: f32,
     height: f32,
 ) {
@@ -3269,11 +3251,7 @@ pub fn render_screensaver_backdrop_3d_shaded(
         return;
     };
 
-    let safe_time = if orbit_time_s.is_finite() {
-        orbit_time_s
-    } else {
-        0.0
-    };
+    let safe_time = wrap_shader_time(orbit_time_s);
 
     let zenith = Color::new(0.025, 0.04, 0.08, 1.0);
     let horizon = Color::new(0.07, 0.13, 0.23, 1.0);
@@ -3285,7 +3263,7 @@ pub fn render_screensaver_backdrop_3d_shaded(
             rect_y,
             rect_w,
             rect_h,
-            safe_time,
+            orbit_time_s,
             [glow_u, 0.28],
             zenith,
             horizon,
@@ -3329,7 +3307,7 @@ pub fn render_screensaver_backdrop_3d_shaded(
             lunar,
             horizon,
             zenith,
-            safe_time,
+            orbit_time_s,
         );
         gl_use_material(pbr);
     }
@@ -3920,7 +3898,7 @@ pub fn render_textured_slab_3d(
     front_texture: Texture2D,
     back_texture: Option<Texture2D>,
     pose: Card3DPose,
-    orbit_time_s: f32,
+    orbit_time_s: f64,
     x: f32,
     y: f32,
     width: f32,
@@ -3938,11 +3916,7 @@ pub fn render_textured_slab_3d(
         return;
     };
 
-    let safe_time = if orbit_time_s.is_finite() {
-        orbit_time_s
-    } else {
-        0.0
-    };
+    let safe_time = wrap_shader_time(orbit_time_s);
     let safe_pose = sanitize_card_pose(pose);
     let half_z = (safe_pose.depth_thickness * 0.5).clamp(0.005, 0.25);
 
@@ -3986,7 +3960,7 @@ pub fn render_textured_slab_3d(
             Color::new(1.0, 0.97, 0.92, 1.0),
             Color::new(0.44, 0.68, 0.96, 1.0),
             Color::new(0.05, 0.09, 0.16, 1.0),
-            safe_time,
+            orbit_time_s,
         );
         gl_use_material(pbr);
     }

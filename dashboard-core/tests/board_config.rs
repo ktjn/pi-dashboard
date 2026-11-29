@@ -1,4 +1,6 @@
-use dashboard_core::board_config::{BoardConfigError, load_board_config, parse_board_config};
+use dashboard_core::board_config::{
+    BoardConfigError, TransitMode, load_board_config, parse_board_config,
+};
 use dashboard_core::touch::TouchConfig;
 use std::path::Path;
 
@@ -134,7 +136,26 @@ fn load_board_config_loads_the_real_root_board_toml() {
     let config = load_board_config(Path::new("../board.toml")).expect("root board.toml must load");
 
     assert_eq!(config.time_zone, "Europe/Stockholm");
-    assert_eq!(config.stations.len(), 2);
+    assert_eq!(config.stations.len(), 3);
+
+    assert_eq!(config.stations[0].site_id, 9324);
+    assert_eq!(config.stations[0].name, "Duvbo");
+    assert_eq!(config.stations[0].mode, TransitMode::Metro);
+    assert_eq!(config.stations[0].walk_time_min, 10);
+    assert_eq!(config.stations[0].direction, "stockholm");
+
+    assert_eq!(config.stations[1].site_id, 9325);
+    assert_eq!(config.stations[1].name, "Sundbyberg");
+    assert_eq!(config.stations[1].mode, TransitMode::Train);
+    assert_eq!(config.stations[1].walk_time_min, 15);
+    assert_eq!(config.stations[1].direction, "stockholm");
+
+    assert_eq!(config.stations[2].site_id, 9325);
+    assert_eq!(config.stations[2].name, "Sundbyberg");
+    assert_eq!(config.stations[2].mode, TransitMode::Tram);
+    assert_eq!(config.stations[2].walk_time_min, 13);
+    assert_eq!(config.stations[2].direction, "sickla");
+
     assert_eq!(config.competitions.len(), 2);
     assert_eq!(config.display_windows.len(), 3);
     let panel_rotation = config

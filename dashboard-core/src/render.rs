@@ -3,12 +3,13 @@ use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::departures::{Departure, DeparturesPanelState};
 use crate::scene3d::{
-    Card3DPose, PanelFlipTransition, PanelSurfaceCache, PanelSurfaceKey, SolarSceneState,
-    SplitFlapBoard, classify_weather_glyph, render_into_panel_target,
+    Card3DPose, DioramaOrbitController, PanelFlipTransition, PanelSurfaceCache, PanelSurfaceKey,
+    SolarSceneState, SplitFlapBoard, classify_weather_glyph, render_into_panel_target,
     render_screensaver_backdrop_3d_shaded, render_solar_diorama_3d_shaded,
     render_split_flap_clock_3d_shaded, render_textured_slab_3d, render_weather_glyph_3d_shaded,
 };
 use crate::screensaver::CalendarAvailability;
+use crate::shaders3d::wrap_shader_time;
 use crate::standings::{StandingsPanelState, StandingsRow};
 use crate::theme::{Theme, mode_badge_color, mode_label, palette, status_color};
 use crate::touch::TouchTarget;
@@ -340,7 +341,7 @@ pub fn render_clock_weather_header(
             render_weather_glyph_3d_shaded(
                 theme.shaders,
                 glyph_kind,
-                macroquad::time::get_time() as f32,
+                macroquad::time::get_time(),
                 WEATHER_HEADER_X,
                 14.0,
                 68.0,
@@ -549,6 +550,63 @@ pub fn select_diorama_pointer(
     (0.0, 0.0, false, false)
 }
 
+pub fn apply_diorama_orbit_step(
+    orbit: &mut DioramaOrbitController,
+    touch_enabled: bool,
+    pointer: Option<(f32, f32, bool)>,
+    diorama_rect: HitRect,
+    dt: f32,
+) {
+    if !touch_enabled {
+        orbit.apply_pointer(0.0, 0.0, false, false);
+        orbit.update(dt);
+        return;
+    }
+
+    if let Some((x, y, down)) = pointer {
+        orbit.apply_pointer(x, y, down, diorama_rect.contains(x, y));
+    } else {
+        orbit.apply_pointer(0.0, 0.0, false, false);
+    }
+    orbit.update(dt);
+}
+
+pub fn update_diorama_orbit(
+    orbit: &mut DioramaOrbitController,
+    touch_enabled: bool,
+    screen_w: f32,
+    daylight_top: f32,
+    frame_dt: f32,
+) {
+    let diorama_rect = diorama_viewport_rect(screen_w, daylight_top);
+    let pointer = if touch_enabled {
+        let active_touches: Vec<(f32, f32)> = macroquad::input::touches()
+            .into_iter()
+            .filter(|touch| {
+                matches!(
+                    touch.phase,
+                    macroquad::input::TouchPhase::Started
+                        | macroquad::input::TouchPhase::Stationary
+                        | macroquad::input::TouchPhase::Moved
+                )
+            })
+            .map(|touch| (touch.position.x, touch.position.y))
+            .collect();
+        let mouse_down =
+            if macroquad::input::is_mouse_button_down(macroquad::input::MouseButton::Left) {
+                Some(macroquad::input::mouse_position())
+            } else {
+                None
+            };
+        let (px, py, is_down, _) =
+            select_diorama_pointer(&active_touches, mouse_down, diorama_rect);
+        is_down.then_some((px, py, true))
+    } else {
+        None
+    };
+    apply_diorama_orbit_step(orbit, touch_enabled, pointer, diorama_rect, frame_dt);
+}
+
 pub fn render_daylight_strip_at(
     window: &DaylightWindow,
     solar_scene: &SolarSceneState,
@@ -580,7 +638,7 @@ pub fn render_daylight_strip_at(
         theme.shaders,
         solar_scene,
         precip_probability_pct,
-        macroquad::time::get_time() as f32,
+        macroquad::time::get_time(),
         orbit_offset,
         stage.x,
         stage.y,
@@ -1456,8 +1514,13 @@ pub fn render_departures_panel_3d(
             height: card_h,
         },
     );
-    let time_s = macroquad::time::get_time() as f32;
-    let pose = departures_card_3d_pose(time_s, station_index, has_expanded, pointer_norm);
+    let time_s = macroquad::time::get_time();
+    let pose = departures_card_3d_pose(
+        wrap_shader_time(time_s),
+        station_index,
+        has_expanded,
+        pointer_norm,
+    );
     let cache_key = PanelSurfaceKey::Departures {
         site_id: meta.site_id,
         index: station_index,
@@ -1992,13 +2055,13 @@ pub fn render_standings_panel_3d(
             height: card_h,
         },
     );
-    let time_s = macroquad::time::get_time() as f32;
+    let time_s = macroquad::time::get_time();
     let pose_flip = if previous_state.is_some() {
         ctx.flip
     } else {
         None
     };
-    let pose = standings_card_3d_pose(time_s, pose_flip, pointer_norm);
+    let pose = standings_card_3d_pose(wrap_shader_time(time_s), pose_flip, pointer_norm);
     let dpi = screen_dpi_scale();
 
     let clear_color = opaque_glass_panel_color();
@@ -2123,7 +2186,7 @@ pub fn render_screensaver_view_rich(
 
     render_screensaver_backdrop_3d_shaded(
         theme.shaders,
-        macroquad::time::get_time() as f32,
+        macroquad::time::get_time(),
         screen_w,
         screen_h,
     );
@@ -3538,6 +3601,41 @@ mod tests {
             select_diorama_pointer(&[], None, rect),
             (0.0, 0.0, false, false)
         );
+    }
+
+    #[test]
+    fn apply_diorama_orbit_step_ignores_pointer_when_touch_disabled_and_relaxes_prior_offset() {
+        let rect = HitRect {
+            x: 20.0,
+            y: 400.0,
+            width: 1160.0,
+            height: 174.0,
+        };
+        let mut orbit = DioramaOrbitController::new();
+
+        apply_diorama_orbit_step(&mut orbit, false, Some((100.0, 460.0, true)), rect, 0.05);
+        apply_diorama_orbit_step(&mut orbit, false, Some((260.0, 520.0, true)), rect, 0.05);
+        assert!(orbit.azimuth_offset().abs() < 1e-6);
+        assert!(orbit.pitch_offset().abs() < 1e-6);
+
+        apply_diorama_orbit_step(&mut orbit, true, Some((100.0, 460.0, true)), rect, 0.05);
+        apply_diorama_orbit_step(&mut orbit, true, Some((240.0, 520.0, true)), rect, 0.05);
+        let dragged_az = orbit.azimuth_offset();
+        let dragged_pitch = orbit.pitch_offset();
+        assert!(dragged_az > 0.05);
+        assert!(dragged_pitch > 0.02);
+
+        for _ in 0..20 {
+            apply_diorama_orbit_step(&mut orbit, false, Some((600.0, 560.0, true)), rect, 0.05);
+        }
+        assert!(orbit.azimuth_offset().abs() < dragged_az);
+        assert!(orbit.pitch_offset().abs() < dragged_pitch);
+
+        for _ in 0..160 {
+            apply_diorama_orbit_step(&mut orbit, false, Some((700.0, 560.0, true)), rect, 0.05);
+        }
+        assert!(orbit.azimuth_offset().abs() < 1e-3);
+        assert!(orbit.pitch_offset().abs() < 1e-3);
     }
 
     #[test]

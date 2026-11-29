@@ -1440,18 +1440,41 @@ fn wrap_shader_time_bounds_large_uptime_and_handles_non_finite() {
     assert_approx(wrap_shader_time(4096.0), 0.0, 1e-6);
     assert_approx(wrap_shader_time(4096.25), 0.25, 1e-4);
 
-    let thirty_days_s = 2_592_000.0_f32;
+    let thirty_days_s = 2_592_000.0_f64;
     let wrapped = wrap_shader_time(thirty_days_s);
     assert!((0.0..4096.0).contains(&wrapped));
-    assert_approx(wrapped, thirty_days_s.rem_euclid(4096.0), 1e-3);
+    assert_approx(wrapped, thirty_days_s.rem_euclid(4096.0) as f32, 1e-3);
 
     let negative_wrapped = wrap_shader_time(-10.5);
     assert!((0.0..4096.0).contains(&negative_wrapped));
     assert_approx(negative_wrapped, 4085.5, 1e-4);
 
-    assert_approx(wrap_shader_time(f32::NAN), 0.0, 1e-6);
-    assert_approx(wrap_shader_time(f32::INFINITY), 0.0, 1e-6);
-    assert_approx(wrap_shader_time(f32::NEG_INFINITY), 0.0, 1e-6);
+    assert_approx(wrap_shader_time(f64::NAN), 0.0, 1e-6);
+    assert_approx(wrap_shader_time(f64::INFINITY), 0.0, 1e-6);
+    assert_approx(wrap_shader_time(f64::NEG_INFINITY), 0.0, 1e-6);
+}
+
+#[test]
+fn wrap_shader_time_preserves_subsecond_precision_at_multi_year_f64_uptime() {
+    let multi_year_s = 100_000_000.25_f64;
+    let expected = multi_year_s.rem_euclid(4096.0) as f32;
+    let wrapped = wrap_shader_time(multi_year_s);
+
+    assert!((0.0..4096.0).contains(&wrapped));
+    assert_approx(wrapped, expected, 1e-4);
+    assert_approx(wrapped.fract(), 0.25, 1e-4);
+    assert_ne!(wrapped, (multi_year_s as f32).rem_euclid(4096.0));
+}
+
+#[test]
+fn wrap_shader_time_stays_strictly_below_4096_when_f64_remainder_rounds_up_to_4096() {
+    let near_upper = wrap_shader_time(4095.9999_f64);
+    assert!((0.0..4096.0).contains(&near_upper));
+    assert_approx(near_upper, 0.0, 1e-6);
+
+    let tiny_negative = wrap_shader_time(-1e-5_f64);
+    assert!((0.0..4096.0).contains(&tiny_negative));
+    assert_approx(tiny_negative, 0.0, 1e-6);
 }
 
 #[test]

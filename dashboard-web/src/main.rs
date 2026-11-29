@@ -7,10 +7,9 @@ use dashboard_core::departures::{
 };
 use dashboard_core::render::{
     StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
-    diorama_viewport_rect, hit_test, render_calendar_availability_note,
-    render_clock_weather_header, render_daylight_strip_at, render_departures_panel_3d,
-    render_screensaver_view_rich, render_standings_panel_3d, select_diorama_pointer,
-    weather_precip_probability,
+    hit_test, render_calendar_availability_note, render_clock_weather_header,
+    render_daylight_strip_at, render_departures_panel_3d, render_screensaver_view_rich,
+    render_standings_panel_3d, update_diorama_orbit, weather_precip_probability,
 };
 use dashboard_core::scene3d::{
     DioramaOrbitController, PanelFlipTransition, PanelSurfaceCache, SplitFlapBoard,
@@ -95,6 +94,32 @@ fn resolve_competition_index(
     }
 }
 
+fn playground_stations() -> [Station; 3] {
+    [
+        Station {
+            site_id: DUVBO_SITE_ID,
+            name: "Duvbo".to_string(),
+            mode: TransitMode::Metro,
+            walk_time_min: 10,
+            direction: "stockholm".to_string(),
+        },
+        Station {
+            site_id: SUNDBYBERG_SITE_ID,
+            name: "Sundbyberg".to_string(),
+            mode: TransitMode::Train,
+            walk_time_min: 15,
+            direction: "stockholm".to_string(),
+        },
+        Station {
+            site_id: SUNDBYBERG_SITE_ID,
+            name: "Sundbyberg".to_string(),
+            mode: TransitMode::Tram,
+            walk_time_min: 13,
+            direction: "sickla".to_string(),
+        },
+    ]
+}
+
 fn fixture_duvbo_departures(now: time::OffsetDateTime) -> Vec<RawDeparture> {
     let inbound = [10, 14, 22, 30].into_iter().map(|offset_min| RawDeparture {
         destination: "Kungsträdgården".to_string(),
@@ -128,15 +153,19 @@ fn fixture_duvbo_deviations(now: time::OffsetDateTime) -> Vec<RawDeviation> {
 
 fn fixture_sundbyberg_departures(now: time::OffsetDateTime) -> Vec<RawDeparture> {
     [
-        ("40", "Stockholm Central", 18),
-        ("41", "Stockholm Central", 24),
-        ("40", "Nynäshamn", 33),
+        ("40", "Stockholm Central", TransitMode::Train, 18),
+        ("41", "Stockholm Central", TransitMode::Train, 24),
+        ("40", "Nynäshamn", TransitMode::Train, 33),
+        ("30", "Sickla", TransitMode::Tram, 15),
+        ("30", "Sickla", TransitMode::Tram, 23),
+        ("30", "Sickla", TransitMode::Tram, 31),
+        ("30", "Solna station", TransitMode::Tram, 16),
     ]
     .into_iter()
-    .map(|(line, destination, offset_min)| RawDeparture {
+    .map(|(line, destination, mode, offset_min)| RawDeparture {
         destination: destination.to_string(),
         direction: Some(destination.to_string()),
-        transport_mode: TransitMode::Train,
+        transport_mode: mode,
         line_designation: line.to_string(),
         scheduled: now + Duration::minutes(offset_min),
         expected: Some(now + Duration::minutes(offset_min)),
@@ -343,37 +372,6 @@ fn collect_frame_taps() -> Vec<(f32, f32)> {
     taps
 }
 
-fn update_diorama_orbit(
-    controller: &mut DioramaOrbitController,
-    screen_width: f32,
-    daylight_top: f32,
-    frame_dt: f32,
-) {
-    let active_touches: Vec<(f32, f32)> = macroquad::input::touches()
-        .into_iter()
-        .filter(|touch| {
-            matches!(
-                touch.phase,
-                macroquad::input::TouchPhase::Started
-                    | macroquad::input::TouchPhase::Stationary
-                    | macroquad::input::TouchPhase::Moved
-            )
-        })
-        .map(|touch| (touch.position.x, touch.position.y))
-        .collect();
-    let mouse_down = if macroquad::input::is_mouse_button_down(macroquad::input::MouseButton::Left)
-    {
-        Some(macroquad::input::mouse_position())
-    } else {
-        None
-    };
-    let diorama_rect = diorama_viewport_rect(screen_width, daylight_top);
-    let (px, py, is_down, in_rect) =
-        select_diorama_pointer(&active_touches, mouse_down, diorama_rect);
-    controller.apply_pointer(px, py, is_down, in_rect);
-    controller.update(frame_dt);
-}
-
 #[macroquad::main("pi-dashboard (playground)")]
 async fn main() {
     let (mono_font, sans_font) = load_fonts().expect("vendored fonts must load");
@@ -422,22 +420,7 @@ async fn main() {
     };
     let mut touch_state = TouchState::new();
 
-    let stations = [
-        Station {
-            site_id: DUVBO_SITE_ID,
-            name: "Duvbo".to_string(),
-            mode: TransitMode::Metro,
-            walk_time_min: 10,
-            direction: "stockholm".to_string(),
-        },
-        Station {
-            site_id: SUNDBYBERG_SITE_ID,
-            name: "Sundbyberg".to_string(),
-            mode: TransitMode::Train,
-            walk_time_min: 15,
-            direction: "stockholm".to_string(),
-        },
-    ];
+    let stations = playground_stations();
 
     let mut daylight_date: Option<Date> = None;
     let mut daylight = None;
@@ -664,7 +647,7 @@ async fn main() {
             .map(|window| compute_solar_scene(window, now_utc, STOCKHOLM_TZ));
 
         let precip_pct = weather_precip_probability(&weather_state);
-        let orbit_time_s = macroquad::time::get_time() as f32;
+        let orbit_time_s = macroquad::time::get_time();
         let screen_height = macroquad::window::screen_height();
         if let Some(scene) = &solar_scene {
             render_dashboard_sky_backdrop_3d(
@@ -679,6 +662,7 @@ async fn main() {
 
         update_diorama_orbit(
             &mut diorama_orbit,
+            touch_config.enabled,
             screen_width,
             layout.daylight_top,
             frame_dt,
@@ -814,20 +798,49 @@ mod tests {
     }
 
     #[test]
-    fn fixture_sundbyberg_departures_generate_expected_train_departure_relative_to_now() {
+    fn playground_stations_configure_all_three_transit_routes() {
+        let stations = playground_stations();
+
+        assert_eq!(stations.len(), 3);
+
+        assert_eq!(stations[0].site_id, DUVBO_SITE_ID);
+        assert_eq!(stations[0].name, "Duvbo");
+        assert_eq!(stations[0].mode, TransitMode::Metro);
+        assert_eq!(stations[0].walk_time_min, 10);
+        assert_eq!(stations[0].direction, "stockholm");
+
+        assert_eq!(stations[1].site_id, SUNDBYBERG_SITE_ID);
+        assert_eq!(stations[1].name, "Sundbyberg");
+        assert_eq!(stations[1].mode, TransitMode::Train);
+        assert_eq!(stations[1].walk_time_min, 15);
+        assert_eq!(stations[1].direction, "stockholm");
+
+        assert_eq!(stations[2].site_id, SUNDBYBERG_SITE_ID);
+        assert_eq!(stations[2].name, "Sundbyberg");
+        assert_eq!(stations[2].mode, TransitMode::Tram);
+        assert_eq!(stations[2].walk_time_min, 13);
+        assert_eq!(stations[2].direction, "sickla");
+    }
+
+    #[test]
+    fn fixture_sundbyberg_departures_generate_expected_train_and_tram_departures_relative_to_now() {
         let now = datetime!(2026-11-24 20:00:00 UTC);
         let departures = fixture_sundbyberg_departures(now);
 
-        assert_eq!(departures.len(), 3);
+        assert_eq!(departures.len(), 7);
         let expected = [
-            ("40", "Stockholm Central", 18),
-            ("41", "Stockholm Central", 24),
-            ("40", "Nynäshamn", 33),
+            ("40", "Stockholm Central", TransitMode::Train, 18),
+            ("41", "Stockholm Central", TransitMode::Train, 24),
+            ("40", "Nynäshamn", TransitMode::Train, 33),
+            ("30", "Sickla", TransitMode::Tram, 15),
+            ("30", "Sickla", TransitMode::Tram, 23),
+            ("30", "Sickla", TransitMode::Tram, 31),
+            ("30", "Solna station", TransitMode::Tram, 16),
         ];
-        for (idx, (line, destination, offset_min)) in expected.into_iter().enumerate() {
+        for (idx, (line, destination, mode, offset_min)) in expected.into_iter().enumerate() {
             assert_eq!(departures[idx].line_designation, line);
             assert_eq!(departures[idx].destination, destination);
-            assert_eq!(departures[idx].transport_mode, TransitMode::Train);
+            assert_eq!(departures[idx].transport_mode, mode);
             assert_eq!(
                 departures[idx].scheduled,
                 now + Duration::minutes(offset_min)
@@ -845,20 +858,7 @@ mod tests {
         let mut board = DeparturesBoard::new();
         refresh_fixture_departures(&mut board, now, now);
 
-        let duvbo = Station {
-            site_id: DUVBO_SITE_ID,
-            name: "Duvbo".to_string(),
-            mode: TransitMode::Metro,
-            walk_time_min: 10,
-            direction: "stockholm".to_string(),
-        };
-        let sundbyberg = Station {
-            site_id: SUNDBYBERG_SITE_ID,
-            name: "Sundbyberg".to_string(),
-            mode: TransitMode::Train,
-            walk_time_min: 15,
-            direction: "stockholm".to_string(),
-        };
+        let [duvbo, sundbyberg_train, sundbyberg_tram] = playground_stations();
 
         let DeparturesPanelState::Fresh(duvbo_departures) = board.station_state(&duvbo, now) else {
             panic!("expected fresh Duvbo departures");
@@ -874,17 +874,44 @@ mod tests {
             );
         }
 
-        let DeparturesPanelState::Fresh(sundbyberg_departures) =
-            board.station_state(&sundbyberg, now)
+        let DeparturesPanelState::Fresh(sundbyberg_train_departures) =
+            board.station_state(&sundbyberg_train, now)
         else {
-            panic!("expected fresh Sundbyberg departures");
+            panic!("expected fresh Sundbyberg train departures");
         };
-        assert_eq!(sundbyberg_departures.len(), 3);
-        assert!(
-            sundbyberg_departures
+        assert_eq!(sundbyberg_train_departures.len(), 3);
+        assert_eq!(
+            sundbyberg_train_departures
                 .iter()
-                .all(|departure| departure.disruption.is_none())
+                .map(|departure| departure.countdown_min)
+                .collect::<Vec<_>>(),
+            vec![3, 9, 18]
         );
+        assert!(
+            sundbyberg_train_departures
+                .iter()
+                .all(|departure| departure.walk_time_min == 15 && departure.disruption.is_none())
+        );
+
+        let DeparturesPanelState::Fresh(sundbyberg_tram_departures) =
+            board.station_state(&sundbyberg_tram, now)
+        else {
+            panic!("expected fresh Sundbyberg tram departures");
+        };
+        assert_eq!(sundbyberg_tram_departures.len(), 3);
+        assert_eq!(
+            sundbyberg_tram_departures
+                .iter()
+                .map(|departure| departure.countdown_min)
+                .collect::<Vec<_>>(),
+            vec![2, 10, 18]
+        );
+        assert!(sundbyberg_tram_departures.iter().all(|departure| {
+            departure.line == "30"
+                && departure.destination == "Sickla"
+                && departure.walk_time_min == 13
+                && departure.disruption.is_none()
+        }));
     }
 
     #[test]
@@ -1013,20 +1040,7 @@ mod tests {
             now - STANDINGS_STALE_AFTER - Duration::hours(1),
         );
 
-        let duvbo = Station {
-            site_id: DUVBO_SITE_ID,
-            name: "Duvbo".to_string(),
-            mode: TransitMode::Metro,
-            walk_time_min: 10,
-            direction: "stockholm".to_string(),
-        };
-        let sundbyberg = Station {
-            site_id: SUNDBYBERG_SITE_ID,
-            name: "Sundbyberg".to_string(),
-            mode: TransitMode::Train,
-            walk_time_min: 15,
-            direction: "stockholm".to_string(),
-        };
+        let [duvbo, sundbyberg_train, sundbyberg_tram] = playground_stations();
 
         assert!(matches!(
             weather_store.state(now),
@@ -1060,7 +1074,11 @@ mod tests {
             DeparturesPanelState::Fresh(_)
         ));
         assert!(matches!(
-            departures_board.station_state(&sundbyberg, now),
+            departures_board.station_state(&sundbyberg_train, now),
+            DeparturesPanelState::Stale { .. }
+        ));
+        assert!(matches!(
+            departures_board.station_state(&sundbyberg_tram, now),
             DeparturesPanelState::Stale { .. }
         ));
 
@@ -1072,8 +1090,12 @@ mod tests {
             &mut standings_board,
         ));
         assert!(matches!(
-            departures_board.station_state(&sundbyberg, now),
-            DeparturesPanelState::Fresh(_)
+            departures_board.station_state(&sundbyberg_train, now),
+            DeparturesPanelState::Fresh(ref items) if items.len() == 3
+        ));
+        assert!(matches!(
+            departures_board.station_state(&sundbyberg_tram, now),
+            DeparturesPanelState::Fresh(ref items) if items.len() == 3
         ));
 
         assert!(matches!(

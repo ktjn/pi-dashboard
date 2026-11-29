@@ -17,6 +17,13 @@ mode = "TRAIN"
 walk_time_min = 15
 direction = "stockholm"
 
+[[stations]]
+site_id = 9325
+name = "Sundbyberg"
+mode = "TRAM"
+walk_time_min = 13
+direction = "sickla"
+
 [[competitions]]
 id = "allsvenskan"
 provider = "highlightly"

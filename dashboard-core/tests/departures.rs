@@ -448,3 +448,102 @@ fn snapshot_round_trips_through_json_preserving_departures_deviations_and_stalen
         other => panic!("expected Stale after restore, got {other:?}"),
     }
 }
+
+#[test]
+fn shared_site_id_partitions_train_and_tram_by_mode_direction_and_walk_time() {
+    let now = datetime!(2026-11-24 21:42:19 UTC);
+    let departures = vec![
+        RawDeparture {
+            destination: "Stockholm Central".to_string(),
+            direction: Some("Stockholm Central".to_string()),
+            transport_mode: TransitMode::Train,
+            line_designation: "41".to_string(),
+            scheduled: now + time::Duration::minutes(20),
+            expected: Some(now + time::Duration::minutes(20)),
+        },
+        RawDeparture {
+            destination: "Märsta".to_string(),
+            direction: Some("Märsta".to_string()),
+            transport_mode: TransitMode::Train,
+            line_designation: "40".to_string(),
+            scheduled: now + time::Duration::minutes(18),
+            expected: Some(now + time::Duration::minutes(18)),
+        },
+        RawDeparture {
+            destination: "Bålsta".to_string(),
+            direction: Some("Bålsta".to_string()),
+            transport_mode: TransitMode::Train,
+            line_designation: "43".to_string(),
+            scheduled: now + time::Duration::minutes(25),
+            expected: Some(now + time::Duration::minutes(25)),
+        },
+        RawDeparture {
+            destination: "Sickla".to_string(),
+            direction: Some("Sickla".to_string()),
+            transport_mode: TransitMode::Tram,
+            line_designation: "30".to_string(),
+            scheduled: now + time::Duration::minutes(17),
+            expected: Some(now + time::Duration::minutes(17)),
+        },
+        RawDeparture {
+            destination: "Solna station".to_string(),
+            direction: Some("Solna station".to_string()),
+            transport_mode: TransitMode::Tram,
+            line_designation: "30".to_string(),
+            scheduled: now + time::Duration::minutes(16),
+            expected: Some(now + time::Duration::minutes(16)),
+        },
+    ];
+
+    let tram_deviation = RawDeviation {
+        deviation_case_id: 932501,
+        header: "Tvärbanan försenad".to_string(),
+        importance_level: 5,
+        publish_from: Some(now - time::Duration::minutes(10)),
+        publish_upto: Some(now + time::Duration::hours(1)),
+        affected_modes: vec![TransitMode::Tram],
+    };
+
+    let mut board = DeparturesBoard::new();
+    board.record_departures_success(9325, departures, now);
+    board.record_deviations_success_at(9325, vec![tram_deviation], now);
+
+    let sundbyberg_train = Station {
+        site_id: 9325,
+        name: "Sundbyberg".to_string(),
+        mode: TransitMode::Train,
+        walk_time_min: 15,
+        direction: "stockholm".to_string(),
+    };
+    let sundbyberg_tram = Station {
+        site_id: 9325,
+        name: "Sundbyberg".to_string(),
+        mode: TransitMode::Tram,
+        walk_time_min: 13,
+        direction: "sickla".to_string(),
+    };
+
+    match board.station_state(&sundbyberg_train, now) {
+        DeparturesPanelState::Fresh(items) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].line, "41");
+            assert_eq!(items[0].destination, "Stockholm Central");
+            assert_eq!(items[0].walk_time_min, 15);
+            assert_eq!(items[0].countdown_min, 5);
+            assert_eq!(items[0].disruption, None);
+        }
+        other => panic!("expected Fresh train departures, got {other:?}"),
+    }
+
+    match board.station_state(&sundbyberg_tram, now) {
+        DeparturesPanelState::Fresh(items) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].line, "30");
+            assert_eq!(items[0].destination, "Sickla");
+            assert_eq!(items[0].walk_time_min, 13);
+            assert_eq!(items[0].countdown_min, 4);
+            assert_eq!(items[0].disruption.as_deref(), Some("Tvärbanan försenad"));
+        }
+        other => panic!("expected Fresh tram departures, got {other:?}"),
+    }
+}
