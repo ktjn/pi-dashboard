@@ -148,6 +148,15 @@ impl Poller {
         }
     }
 
+    /// Marks `kind` as due immediately (e.g. in response to a touch tap on
+    /// a stale panel). A no-op while that kind already has a request
+    /// in flight — it will be picked up once that one completes.
+    pub fn request_refetch(&mut self, kind: &Kind) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| &entry.kind == kind) {
+            entry.scheduled = None;
+        }
+    }
+
     /// Starts due requests and returns the finished ones.
     pub fn tick(
         &mut self,
@@ -290,5 +299,29 @@ mod tests {
         );
         let retried = poller.tick(jumped_back, 0.0, 0.0);
         assert_eq!(retried.len(), 1, "poller must retry after a backward clock jump");
+    }
+
+    #[test]
+    fn request_refetch_brings_a_settled_entry_due_immediately() {
+        let t0 = time::OffsetDateTime::UNIX_EPOCH;
+        let mut poller = Poller::new(vec![(Kind::Weather, time::Duration::minutes(10))]);
+        poller.tick(t0, 0.0, 0.0);
+        let completed_at = t0 + time::Duration::seconds(1);
+        let done = poller.tick(completed_at, 0.0, 0.0);
+        assert_eq!(done.len(), 1, "the first request should have completed");
+
+        let soon_after = completed_at + time::Duration::seconds(1);
+        assert!(
+            poller.tick(soon_after, 0.0, 0.0).is_empty(),
+            "nothing should be due yet, well within the 10 minute interval"
+        );
+
+        poller.request_refetch(&Kind::Weather);
+        assert!(
+            poller.tick(soon_after, 0.0, 0.0).is_empty(),
+            "the refetch just started"
+        );
+        let refetched = poller.tick(soon_after, 0.0, 0.0);
+        assert_eq!(refetched.len(), 1, "the requested refetch should complete");
     }
 }

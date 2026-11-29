@@ -362,9 +362,19 @@ fn apply_panel_refetch(
     weather_store: &mut WeatherSnapshotStore,
     departures_board: &mut DeparturesBoard,
     standings_board: &mut StandingsBoard,
+    live_poller: &mut live::Poller,
 ) -> bool {
-    if live::AVAILABLE && (provider == "weather" || provider.starts_with("departures:")) {
-        return false;
+    if live::AVAILABLE {
+        if provider == "weather" {
+            live_poller.request_refetch(&live::Kind::Weather);
+            return true;
+        }
+        if let Some(site_str) = provider.strip_prefix("departures:") {
+            return site_str.parse::<u32>().is_ok_and(|site_id| {
+                live_poller.request_refetch(&live::Kind::Departures(site_id));
+                true
+            });
+        }
     }
     if provider == "weather" {
         refresh_fixture_weather(weather_store, now_utc, now_utc);
@@ -639,6 +649,7 @@ async fn main() {
                             &mut weather_store,
                             &mut departures_board,
                             &mut standings_board,
+                            &mut live_poller,
                         );
                     }
                 }
@@ -976,6 +987,7 @@ mod tests {
         let mut weather_store = WeatherSnapshotStore::new();
         let mut departures_board = DeparturesBoard::new();
         let mut standings_board = StandingsBoard::new();
+        let mut live_poller = live::Poller::new(Vec::new());
 
         refresh_fixture_weather(
             &mut weather_store,
@@ -1004,6 +1016,7 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut live_poller,
         ));
         assert!(matches!(
             weather_store.state(now),
@@ -1020,6 +1033,7 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut live_poller,
         ));
         assert!(matches!(
             departures_board.station_state(&duvbo, now),
@@ -1040,6 +1054,7 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut live_poller,
         ));
         assert!(matches!(
             departures_board.station_state(&sundbyberg_train, now),
@@ -1060,6 +1075,7 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut live_poller,
         ));
         assert!(matches!(
             standings_board.competition_state(ALLSVENSKAN_ID, now),
@@ -1076,6 +1092,7 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut live_poller,
         ));
         assert!(matches!(
             standings_board.competition_state(SERIE_A_ID, now),
@@ -1088,6 +1105,7 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut live_poller,
         ));
     }
 }
