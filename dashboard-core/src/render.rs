@@ -483,7 +483,7 @@ pub fn compute_station_layout(
 
     let mut y = top + STATION_CARD_PADDING_Y + STATION_HEADER_HEIGHT;
     let mut rows = Vec::new();
-    let mut any_expanded = false;
+    let mut expanded_disruption: Option<String> = None;
 
     if departures.is_empty() {
         y += SECONDARY_ROW_HEIGHT;
@@ -505,6 +505,7 @@ pub fn compute_station_layout(
 
             let expanded = if expanded_departure == Some(group.departure_id.as_str()) {
                 format_expanded_departure_detail(state, &group.departure_id).map(|detail| {
+                    expanded_disruption = detail.full_disruption.clone();
                     let disruption_lines = expanded_disruption_lines(&detail);
                     let line_count =
                         disruption_lines.len() + usize::from(!detail.upcoming.is_empty());
@@ -521,7 +522,6 @@ pub fn compute_station_layout(
             } else {
                 None
             };
-            any_expanded |= expanded.is_some();
 
             rows.push(DepartureRowLayout {
                 y: row_y,
@@ -533,17 +533,18 @@ pub fn compute_station_layout(
         }
     }
 
-    // The expanded detail already carries the full disruption text.
-    let disruption = if any_expanded {
-        None
-    } else {
-        station_disruption(departures).map(|text| {
+    // The expanded detail already carries its own disruption text; show the
+    // first other one so a different group's disruption is not hidden.
+    let disruption = departures
+        .iter()
+        .filter_map(|departure| departure.disruption.as_deref())
+        .find(|text| expanded_disruption.as_deref() != Some(*text))
+        .map(|text| {
             let lines = clamp_disruption_lines(text);
             let block_y = y + DISRUPTION_PADDING;
             y = block_y + lines.len() as f32 * DISRUPTION_LINE_HEIGHT;
             DisruptionLayout { y: block_y, lines }
-        })
-    };
+        });
 
     let bottom = y + STATION_CARD_PADDING_Y;
     StationCardLayout {
@@ -670,8 +671,17 @@ pub fn select_standings_lines(
 
     match followed_index {
         Some(target) if target >= visible && visible >= 3 => {
-            let tail_start = target - 1;
-            let tail_end = (target + 1).min(teams.len() - 1);
+            // Keep at least one top row: drop the following, then the
+            // preceding neighbour when the tail would not fit.
+            let max_tail = visible - 2;
+            let mut tail_start = target - 1;
+            let mut tail_end = (target + 1).min(teams.len() - 1);
+            if tail_end - tail_start + 1 > max_tail {
+                tail_end = target;
+            }
+            if tail_end - tail_start + 1 > max_tail {
+                tail_start = target;
+            }
             let tail_len = tail_end - tail_start + 1;
             let top_len = visible - 1 - tail_len;
             let mut lines: Vec<StandingsLine> = (0..top_len).map(row).collect();
@@ -747,6 +757,7 @@ pub fn format_calendar_availability_note(availability: &CalendarAvailability) ->
 pub fn render_calendar_availability_note(
     availability: &CalendarAvailability,
     y: f32,
+    scale: f32,
     theme: &Theme,
 ) {
     use macroquad::text::{TextParams, draw_text_ex};
@@ -754,11 +765,11 @@ pub fn render_calendar_availability_note(
     if let Some(note) = format_calendar_availability_note(availability) {
         draw_text_ex(
             &note,
-            SCREEN_MARGIN_X,
+            SCREEN_MARGIN_X * scale,
             y,
             TextParams {
                 font: Some(theme.sans),
-                font_size: 30,
+                font_size: (30.0 * scale).round().max(12.0) as u16,
                 color: palette::MUTED,
                 ..Default::default()
             },
@@ -828,6 +839,9 @@ pub fn render_screensaver_view_rich(
     let screen_w = screen_width();
     let screen_h = screen_height();
     let time_s = macroquad::time::get_time();
+    // Text and fixed gaps scale with the window like the glance view does.
+    let k = crate::flat::Viewport::new(screen_w, screen_h).scale;
+    let font = |size: f32| (size * k).round().max(12.0) as u16;
 
     match scene {
         Some(scene) => render_dashboard_sky_backdrop_3d(
@@ -844,16 +858,16 @@ pub fn render_screensaver_view_rich(
     let (x, y, width, height) = screensaver_clock_rect(screen_w, screen_h, scene.is_some());
 
     let date = format_local_date(clock);
-    let date_dims = measure_text(&date, Some(theme.sans), 44, 1.0);
+    let date_dims = measure_text(&date, Some(theme.sans), font(44.0), 1.0);
     let date_x = centered_text_x(screen_w, date_dims.width);
-    let date_y = (y - 40.0).max(48.0);
+    let date_y = (y - 40.0 * k).max(48.0 * k);
     draw_text_ex(
         &date,
         date_x,
         date_y,
         TextParams {
             font: Some(theme.sans),
-            font_size: 44,
+            font_size: font(44.0),
             color: palette::TEXT,
             ..Default::default()
         },
@@ -863,10 +877,10 @@ pub fn render_screensaver_view_rich(
 
     let mut content_bottom = y + height;
     if let Some(scene) = scene {
-        let stage_x = SCREEN_MARGIN_X;
-        let stage_y = content_bottom + 120.0;
-        let stage_w = (screen_w - 2.0 * SCREEN_MARGIN_X).max(1.0);
-        let stage_h = (screen_h - stage_y - 200.0).clamp(1.0, 620.0);
+        let stage_x = SCREEN_MARGIN_X * k;
+        let stage_y = content_bottom + 120.0 * k;
+        let stage_w = (screen_w - 2.0 * SCREEN_MARGIN_X * k).max(1.0);
+        let stage_h = (screen_h - stage_y - 200.0 * k).clamp(1.0, 620.0 * k);
         render_solar_diorama_3d_shaded(
             theme.shaders,
             scene.solar,
@@ -882,22 +896,22 @@ pub fn render_screensaver_view_rich(
     }
 
     let hint = "Focus mode · tap anywhere to peek";
-    let hint_dims = measure_text(hint, Some(theme.sans), 32, 1.0);
+    let hint_dims = measure_text(hint, Some(theme.sans), font(32.0), 1.0);
     let hint_x = centered_text_x(screen_w, hint_dims.width);
-    let hint_y = (content_bottom + 80.0).min(screen_h - 80.0);
+    let hint_y = (content_bottom + 80.0 * k).min(screen_h - 80.0 * k);
     draw_text_ex(
         hint,
         hint_x,
         hint_y,
         TextParams {
             font: Some(theme.sans),
-            font_size: 32,
+            font_size: font(32.0),
             color: palette::TEXT,
             ..Default::default()
         },
     );
 
-    render_calendar_availability_note(availability, screen_h - 32.0, theme);
+    render_calendar_availability_note(availability, screen_h - 32.0 * k, k, theme);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2365,5 +2379,48 @@ mod tests {
             vec!["4", "*5"]
         );
         assert!(select_standings_lines(&names, 0, Some("Hammarby")).is_empty());
+    }
+
+    #[test]
+    fn standings_lines_never_underflow_with_three_visible_rows() {
+        let names = ["A", "B", "C", "Milan", "E"];
+        assert_eq!(
+            lines(&select_standings_lines(&names, 3, Some("Milan"))),
+            vec!["0", "…", "*3"]
+        );
+        let names = ["A", "B", "C", "D", "Milan", "F"];
+        assert_eq!(
+            lines(&select_standings_lines(&names, 4, Some("Milan"))),
+            vec!["0", "…", "3", "*4"]
+        );
+        for visible in 0..=8 {
+            for target in 0..8 {
+                let teams: Vec<String> = (0..8).map(|i| format!("T{i}")).collect();
+                let refs: Vec<&str> = teams.iter().map(String::as_str).collect();
+                let out = select_standings_lines(&refs, visible, Some(&format!("T{target}")));
+                assert!(out.len() <= visible.min(8));
+            }
+        }
+    }
+
+    #[test]
+    fn expanding_a_group_keeps_other_groups_disruption_visible() {
+        let mut a = departure("10", "Hjulsta", 4);
+        let b = {
+            let mut d = departure("11", "Akalla", 6);
+            d.disruption = Some("Signalfel på blå linjen".to_string());
+            d
+        };
+        let state = DeparturesPanelState::Fresh(vec![a.clone(), b.clone()]);
+        let id = departure_row_id(9325, "10", "Hjulsta");
+        let card = compute_station_layout(9325, &state, 0.0, Some(&id));
+        assert!(card.rows[0].expanded.is_some());
+        assert!(card.disruption.is_some());
+
+        a.disruption = b.disruption.clone();
+        let state = DeparturesPanelState::Fresh(vec![a, b]);
+        let card = compute_station_layout(9325, &state, 0.0, Some(&id));
+        assert!(card.rows[0].expanded.is_some());
+        assert!(card.disruption.is_none());
     }
 }

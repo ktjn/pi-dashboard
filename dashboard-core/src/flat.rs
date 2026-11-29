@@ -12,9 +12,10 @@ use crate::render::{
     STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT, STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT,
     StandingsLine, StandingsRenderContext, StandingsZone, StationCardLayout, StationHeaderMeta,
     classify_standings_zone, countdown_tone, format_daylight_strip, format_following_countdowns,
-    format_local_date, hero_countdown, select_standings_lines,
+    format_local_date, hero_countdown, render_calendar_availability_note, select_standings_lines,
 };
 use crate::scene3d::{SolarPhase, SolarSceneState};
+use crate::screensaver::CalendarAvailability;
 use crate::standings::{StandingsPanelState, StandingsRow};
 use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color, mode_label};
 use crate::weather::WeatherPanelState;
@@ -131,6 +132,74 @@ pub fn standings_rows_that_fit(table_top: f32, screen_height: f32) -> usize {
     ((available / STANDINGS_ROW_HEIGHT).floor() as usize).min(MAX_STANDINGS_ROWS_PER_PANEL)
 }
 
+/// Width the glance view is designed for: one fixed 1200 px column that is
+/// scaled uniformly to the window, so the panel's 1200×1920 layout stays
+/// identical on any resolution or aspect ratio.
+pub const DESIGN_WIDTH: f32 = 1200.0;
+/// Height at which the layout is complete: three station cards, the daylight
+/// bar and a standings table. Windows with a wider aspect than 1200:1920 are
+/// scaled to this height and the column is centered; taller windows extend
+/// the layout downward and show more standings rows.
+pub const DESIGN_HEIGHT: f32 = 1920.0;
+
+/// Mapping between window pixels and the glance view's logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    /// Window pixels per logical pixel.
+    pub scale: f32,
+    /// Logical size of the whole window (at least the design size).
+    pub logical_width: f32,
+    pub logical_height: f32,
+    /// Logical x of the 1200 px column's left edge.
+    pub column_x: f32,
+}
+
+impl Viewport {
+    pub fn new(window_width: f32, window_height: f32) -> Self {
+        let valid = |value: f32| value.is_finite() && value > 0.0;
+        let (width, height) = if valid(window_width) && valid(window_height) {
+            (window_width, window_height)
+        } else {
+            (DESIGN_WIDTH, DESIGN_HEIGHT)
+        };
+        let scale = (width / DESIGN_WIDTH).min(height / DESIGN_HEIGHT);
+        let logical_width = width / scale;
+        Viewport {
+            scale,
+            logical_width,
+            logical_height: height / scale,
+            column_x: (logical_width - DESIGN_WIDTH) / 2.0,
+        }
+    }
+
+    pub fn from_screen() -> Self {
+        Self::new(
+            macroquad::window::screen_width(),
+            macroquad::window::screen_height(),
+        )
+    }
+
+    /// Window-pixel position (a tap or the mouse) to logical coordinates,
+    /// where the column spans x = 0..DESIGN_WIDTH.
+    pub fn to_logical(&self, x: f32, y: f32) -> (f32, f32) {
+        (x / self.scale - self.column_x, y / self.scale)
+    }
+
+    /// Camera mapping logical coordinates (y down) onto the whole window.
+    /// `Camera2D::from_display_rect` negates the y zoom, which renders
+    /// mirrored in this macroquad version, so the zoom is built directly.
+    fn camera(&self) -> macroquad::camera::Camera2D {
+        macroquad::camera::Camera2D {
+            target: macroquad::math::vec2(
+                self.logical_width / 2.0 - self.column_x,
+                self.logical_height / 2.0,
+            ),
+            zoom: macroquad::math::vec2(2.0 / self.logical_width, 2.0 / self.logical_height),
+            ..Default::default()
+        }
+    }
+}
+
 pub struct FlatDashboardFrame<'a> {
     pub clock: &'a LocalClock,
     pub weather: &'a WeatherPanelState,
@@ -140,15 +209,20 @@ pub struct FlatDashboardFrame<'a> {
     pub palette: &'a GlancePalette,
     pub standings: StandingsRenderContext<'a>,
     pub standings_state: &'a StandingsPanelState,
+    pub viewport: Viewport,
+    /// Drawn as a footnote when present (calendar feed unavailable).
+    pub calendar_availability: Option<&'a CalendarAvailability>,
 }
 
 pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
-    use macroquad::window::{clear_background, screen_height, screen_width};
+    use macroquad::camera::{set_camera, set_default_camera};
+    use macroquad::window::clear_background;
 
-    let screen_w = screen_width();
-    let screen_h = screen_height();
+    let screen_w = DESIGN_WIDTH;
+    let screen_h = frame.viewport.logical_height;
     let colors = frame.palette;
     clear_background(colors.background);
+    set_camera(&frame.viewport.camera());
 
     draw_header(frame.clock, frame.weather, screen_w, colors, theme);
     for (meta, card) in frame.stations.iter().zip(frame.layout.stations.iter()) {
@@ -173,6 +247,11 @@ pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
         colors,
         theme,
     );
+    if let Some(availability) = frame.calendar_availability {
+        // Drawn inside the scaled camera, so the logical scale is 1.
+        render_calendar_availability_note(availability, screen_h - 24.0, 1.0, theme);
+    }
+    set_default_camera();
 }
 
 fn text_width(text: &str, font: &Font, size: u16) -> f32 {
@@ -1032,6 +1111,57 @@ mod tests {
             standings_rows_that_fit(-10_000.0, 1920.0),
             MAX_STANDINGS_ROWS_PER_PANEL
         );
+    }
+
+    #[test]
+    fn viewport_is_identity_at_the_native_panel_size() {
+        let viewport = Viewport::new(1200.0, 1920.0);
+        assert_eq!(viewport.scale, 1.0);
+        assert_eq!(viewport.column_x, 0.0);
+        assert_eq!(viewport.logical_height, 1920.0);
+        assert_eq!(viewport.to_logical(300.0, 400.0), (300.0, 400.0));
+    }
+
+    #[test]
+    fn viewport_scales_down_proportionally_for_smaller_same_aspect_windows() {
+        let viewport = Viewport::new(600.0, 960.0);
+        assert_eq!(viewport.scale, 0.5);
+        assert_eq!(viewport.logical_height, 1920.0);
+        assert_eq!(viewport.to_logical(300.0, 480.0), (600.0, 960.0));
+    }
+
+    #[test]
+    fn viewport_centers_the_column_in_wide_windows() {
+        let viewport = Viewport::new(1920.0, 1080.0);
+        assert!((viewport.scale - 0.5625).abs() < 1e-6);
+        assert!((viewport.logical_width - 3413.3333).abs() < 1e-2);
+        assert_eq!(viewport.logical_height, 1920.0);
+        let (x, _) = viewport.to_logical(960.0, 0.0);
+        assert!(
+            (x - 600.0).abs() < 1e-3,
+            "window center maps to column center"
+        );
+        let (left, _) = viewport.to_logical(0.0, 0.0);
+        assert!(left < 0.0);
+    }
+
+    #[test]
+    fn viewport_extends_the_layout_downward_in_tall_windows() {
+        let viewport = Viewport::new(600.0, 1600.0);
+        assert_eq!(viewport.scale, 0.5);
+        assert_eq!(viewport.logical_height, 3200.0);
+        assert_eq!(viewport.column_x, 0.0);
+        assert!(
+            standings_rows_that_fit(1400.0, viewport.logical_height)
+                > standings_rows_that_fit(1400.0, DESIGN_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn viewport_falls_back_to_the_design_size_for_invalid_windows() {
+        for (w, h) in [(0.0, 0.0), (f32::NAN, 1920.0), (1200.0, -5.0)] {
+            assert_eq!(Viewport::new(w, h), Viewport::new(1200.0, 1920.0));
+        }
     }
 
     #[test]
