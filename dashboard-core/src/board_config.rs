@@ -14,7 +14,6 @@ struct RawBoardConfig {
     competitions: Vec<RawCompetition>,
     #[serde(default)]
     display_windows: Vec<RawDisplayWindow>,
-    screensaver: Option<RawScreensaver>,
     panel_rotation: Option<RawPanelRotation>,
     touch: Option<RawTouch>,
 }
@@ -58,22 +57,6 @@ struct RawDisplayWindow {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawScreensaver {
-    calendar_id: String,
-    credential_ref: String,
-    #[serde(default)]
-    content_mode: Option<String>,
-    #[serde(default)]
-    rules: Vec<RawScreensaverRule>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawScreensaverRule {
-    pattern: String,
-    match_type: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct RawPanelRotation {
     interval_seconds: u32,
     #[serde(default)]
@@ -85,8 +68,6 @@ struct RawTouch {
     enabled: bool,
     #[serde(default)]
     wake_seconds: Option<u32>,
-    #[serde(default)]
-    screensaver_dismiss_seconds: Option<u32>,
     #[serde(default)]
     idle_timeout_seconds: Option<u32>,
 }
@@ -146,36 +127,6 @@ impl FootballProvider {
         match value {
             "football-data-org" => Some(Self::FootballDataOrg),
             "highlightly" => Some(Self::Highlightly),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchType {
-    Substring,
-    Regex,
-}
-
-impl MatchType {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "substring" => Some(Self::Substring),
-            "regex" => Some(Self::Regex),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContentMode {
-    Clock,
-}
-
-impl ContentMode {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "clock" => Some(Self::Clock),
             _ => None,
         }
     }
@@ -282,20 +233,6 @@ pub struct DisplayWindow {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ScreensaverRule {
-    pub pattern: String,
-    pub match_type: MatchType,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Screensaver {
-    pub calendar_id: String,
-    pub credential_ref: String,
-    pub content_mode: ContentMode,
-    pub rules: Vec<ScreensaverRule>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct PanelRotation {
     pub interval_seconds: u32,
     pub panels: Vec<String>,
@@ -309,7 +246,6 @@ pub struct BoardConfig {
     pub stations: Vec<Station>,
     pub competitions: Vec<Competition>,
     pub display_windows: Vec<DisplayWindow>,
-    pub screensaver: Option<Screensaver>,
     pub panel_rotation: Option<PanelRotation>,
     pub touch: Option<TouchConfig>,
 }
@@ -481,47 +417,6 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
         });
     }
 
-    let screensaver = match raw.screensaver {
-        Some(screensaver) => {
-            let content_mode = match screensaver.content_mode {
-                Some(value) => ContentMode::parse(&value).ok_or_else(|| {
-                    BoardConfigError::Invalid(format!(
-                        "screensaver.content_mode: '{value}' is not a recognized content mode (expected clock)"
-                    ))
-                })?,
-                None => ContentMode::Clock,
-            };
-            let mut rules = Vec::with_capacity(screensaver.rules.len());
-            for (index, rule) in screensaver.rules.into_iter().enumerate() {
-                let match_type = MatchType::parse(&rule.match_type).ok_or_else(|| {
-                    BoardConfigError::Invalid(format!(
-                        "screensaver.rules[{index}].match_type: '{}' is not a recognized match type (expected substring or regex)",
-                        rule.match_type
-                    ))
-                })?;
-                if match_type == MatchType::Regex {
-                    regex::Regex::new(&rule.pattern).map_err(|error| {
-                        BoardConfigError::Invalid(format!(
-                            "screensaver.rules[{index}].pattern: '{}' is not a valid regex: {error}",
-                            rule.pattern
-                        ))
-                    })?;
-                }
-                rules.push(ScreensaverRule {
-                    pattern: rule.pattern,
-                    match_type,
-                });
-            }
-            Some(Screensaver {
-                calendar_id: screensaver.calendar_id,
-                credential_ref: screensaver.credential_ref,
-                content_mode,
-                rules,
-            })
-        }
-        None => None,
-    };
-
     let panel_rotation = match raw.panel_rotation {
         Some(panel_rotation) => {
             if panel_rotation.interval_seconds == 0 {
@@ -547,20 +442,12 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
             let wake_seconds = touch
                 .wake_seconds
                 .unwrap_or(TouchConfig::DEFAULT_WAKE_SECONDS);
-            let screensaver_dismiss_seconds = touch
-                .screensaver_dismiss_seconds
-                .unwrap_or(TouchConfig::DEFAULT_SCREENSAVER_DISMISS_SECONDS);
             let idle_timeout_seconds = touch
                 .idle_timeout_seconds
                 .unwrap_or(TouchConfig::DEFAULT_IDLE_TIMEOUT_SECONDS);
             if wake_seconds == 0 {
                 return Err(BoardConfigError::Invalid(
                     "touch.wake_seconds: must be greater than 0".to_string(),
-                ));
-            }
-            if screensaver_dismiss_seconds == 0 {
-                return Err(BoardConfigError::Invalid(
-                    "touch.screensaver_dismiss_seconds: must be greater than 0".to_string(),
                 ));
             }
             if idle_timeout_seconds == 0 {
@@ -571,7 +458,6 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
             Some(TouchConfig {
                 enabled: touch.enabled,
                 wake_seconds,
-                screensaver_dismiss_seconds,
                 idle_timeout_seconds,
             })
         }
@@ -585,7 +471,6 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
         stations,
         competitions,
         display_windows,
-        screensaver,
         panel_rotation,
         touch,
     })

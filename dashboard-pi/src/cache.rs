@@ -1,6 +1,5 @@
 use crate::atomic_fs;
 use dashboard_core::departures::DeparturesCacheSnapshot;
-use dashboard_core::screensaver::CalendarCacheSnapshot;
 use dashboard_core::standings::StandingsCacheSnapshot;
 use dashboard_core::weather::WeatherCacheSnapshot;
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,6 @@ pub struct DashboardCache {
     pub weather: Option<WeatherCacheSnapshot>,
     pub departures: DeparturesCacheSnapshot,
     pub standings: StandingsCacheSnapshot,
-    pub calendar: CalendarCacheSnapshot,
 }
 
 pub fn save_cache_atomic(path: &Path, cache: &DashboardCache) -> io::Result<()> {
@@ -31,9 +29,6 @@ mod tests {
     use dashboard_core::board_config::{Station, TransitMode};
     use dashboard_core::departures::{
         DEPARTURES_STALE_AFTER, DeparturesBoard, DeparturesPanelState, RawDeparture, RawDeviation,
-    };
-    use dashboard_core::screensaver::{
-        CALENDAR_STALE_AFTER, CalendarAvailability, CalendarPollState,
     };
     use dashboard_core::standings::{
         STANDINGS_STALE_AFTER, StandingsBoard, StandingsPanelState, StandingsRow,
@@ -71,12 +66,7 @@ mod tests {
 
     fn populate_stores(
         now: OffsetDateTime,
-    ) -> (
-        WeatherSnapshotStore,
-        DeparturesBoard,
-        StandingsBoard,
-        CalendarPollState,
-    ) {
+    ) -> (WeatherSnapshotStore, DeparturesBoard, StandingsBoard) {
         let mut weather = WeatherSnapshotStore::new();
         weather.record_success(
             WeatherReading {
@@ -128,23 +118,19 @@ mod tests {
             now,
         );
 
-        let mut calendar = CalendarPollState::new();
-        calendar.record_success(true, now);
-
-        (weather, departures, standings, calendar)
+        (weather, departures, standings)
     }
 
     #[test]
-    fn save_and_load_cache_round_trips_all_four_snapshots() {
+    fn save_and_load_cache_round_trips_all_three_snapshots() {
         let path = unique_cache_path("roundtrip");
         let now = base_time();
-        let (weather, departures, standings, calendar) = populate_stores(now);
+        let (weather, departures, standings) = populate_stores(now);
 
         let original = DashboardCache {
             weather: weather.export_snapshot(),
             departures: departures.export_snapshot(),
             standings: standings.export_snapshot(),
-            calendar: calendar.export_snapshot(),
         };
 
         save_cache_atomic(&path, &original).expect("cache save must succeed");
@@ -158,13 +144,12 @@ mod tests {
     fn cold_boot_hydration_preserves_fresh_and_stale_states_across_all_stores() {
         let path = unique_cache_path("hydration");
         let fetched_at = base_time();
-        let (weather, departures, standings, calendar) = populate_stores(fetched_at);
+        let (weather, departures, standings) = populate_stores(fetched_at);
 
         let cache = DashboardCache {
             weather: weather.export_snapshot(),
             departures: departures.export_snapshot(),
             standings: standings.export_snapshot(),
-            calendar: calendar.export_snapshot(),
         };
         save_cache_atomic(&path, &cache).expect("cache save must succeed");
 
@@ -178,8 +163,6 @@ mod tests {
         restored_departures.restore_snapshot(loaded.departures);
         let mut restored_standings = StandingsBoard::new();
         restored_standings.restore_snapshot(loaded.standings);
-        let mut restored_calendar = CalendarPollState::new();
-        restored_calendar.restore_snapshot(loaded.calendar);
 
         let fresh_now = fetched_at + Duration::seconds(30);
         let station = sample_station();
@@ -195,11 +178,6 @@ mod tests {
             restored_standings.competition_state("serie-a", fresh_now),
             StandingsPanelState::Fresh(_)
         ));
-        assert_eq!(
-            restored_calendar.availability(fresh_now),
-            CalendarAvailability::Fresh
-        );
-        assert!(restored_calendar.screensaver_active());
 
         let weather_stale_now = fetched_at + WEATHER_STALE_AFTER + Duration::minutes(1);
         assert!(matches!(
@@ -215,11 +193,6 @@ mod tests {
         assert!(matches!(
             restored_standings.competition_state("serie-a", standings_stale_now),
             StandingsPanelState::Stale { .. }
-        ));
-        let calendar_stale_now = fetched_at + CALENDAR_STALE_AFTER + Duration::minutes(1);
-        assert!(matches!(
-            restored_calendar.availability(calendar_stale_now),
-            CalendarAvailability::Stale { .. }
         ));
 
         let _ = std::fs::remove_file(&path);

@@ -10,7 +10,6 @@ use dashboard_core::schedule::{
     DisplayState, OverridePower, OverrideState, active_override_power, is_within_display_window,
     next_window_boundary, reconcile, resolved_power,
 };
-use dashboard_core::screensaver::CalendarPollState;
 use dashboard_core::standings::StandingsPanelState;
 use dashboard_core::touch::{TouchMode, TouchState};
 use dashboard_core::weather::WeatherPanelState;
@@ -148,7 +147,6 @@ pub struct RemoteControlState {
     pub weather_store: Arc<Mutex<dashboard_core::weather::WeatherSnapshotStore>>,
     pub departures_board: Arc<Mutex<dashboard_core::departures::DeparturesBoard>>,
     pub standings_board: Arc<Mutex<dashboard_core::standings::StandingsBoard>>,
-    pub calendar_poll_state: Arc<Mutex<CalendarPollState>>,
     pub started_at: Instant,
 }
 
@@ -317,14 +315,9 @@ fn build_status_report(
     now_utc: OffsetDateTime,
 ) -> StatusReport {
     let override_active = active_override_power(override_state, now_utc);
-    let screensaver_active = state
-        .calendar_poll_state
-        .lock()
-        .expect("calendar poll state mutex poisoned")
-        .screensaver_active();
     let schedule_says_awake =
         is_within_display_window(&state.display_windows, &state.time_zone, now_utc).unwrap_or(true);
-    let display_state = reconcile(schedule_says_awake, override_active, screensaver_active);
+    let display_state = reconcile(schedule_says_awake, override_active);
 
     let touch_wake_active = {
         let touch = state
@@ -341,7 +334,6 @@ fn build_status_report(
             DisplayState::Normal => "normal",
             DisplayState::ScheduledStandby => "scheduled-standby",
             DisplayState::ManualOverride(_) => "manual-override",
-            DisplayState::Screensaver => "screensaver",
         }
     };
 
@@ -390,32 +382,7 @@ fn build_status_report(
         panel_freshness_label("standings", any_fresh, any_stale)
     };
 
-    let screensaver_label = {
-        let availability = state
-            .calendar_poll_state
-            .lock()
-            .expect("calendar poll state mutex poisoned")
-            .availability(now_utc);
-        panel_freshness_label(
-            "screensaver",
-            matches!(
-                availability,
-                dashboard_core::screensaver::CalendarAvailability::Fresh
-            ),
-            matches!(
-                availability,
-                dashboard_core::screensaver::CalendarAvailability::Stale { .. }
-            ),
-        )
-    };
-
-    let panel_freshness = [
-        weather_label,
-        departures_label,
-        standings_label,
-        screensaver_label,
-    ]
-    .join(",");
+    let panel_freshness = [weather_label, departures_label, standings_label].join(",");
 
     StatusReport {
         state: state_label.to_string(),
@@ -491,7 +458,6 @@ mod tests {
             weather_store: Arc::new(Mutex::new(WeatherSnapshotStore::new())),
             departures_board: Arc::new(Mutex::new(DeparturesBoard::new())),
             standings_board: Arc::new(Mutex::new(StandingsBoard::new())),
-            calendar_poll_state: Arc::new(Mutex::new(CalendarPollState::new())),
             started_at: Instant::now(),
         }
     }
@@ -833,7 +799,7 @@ mod tests {
         assert!(report.panel_freshness.contains("weather="));
         assert!(report.panel_freshness.contains("departures="));
         assert!(report.panel_freshness.contains("standings="));
-        assert!(report.panel_freshness.contains("screensaver="));
+        assert!(!report.panel_freshness.contains("screensaver"));
         assert!(!report.version.is_empty());
         assert!(report.uptime_s < 60);
     }
@@ -854,35 +820,6 @@ mod tests {
         let report: StatusReport =
             serde_json::from_slice(&bytes).expect("response must be a valid status-report");
         assert_eq!(report.state, "scheduled-standby");
-    }
-
-    #[tokio::test]
-    async fn status_reports_screensaver_when_the_schedule_is_awake_and_the_screensaver_is_active() {
-        let override_path = unique_override_path("status-screensaver");
-        let fixed_now = wednesday_midday_utc();
-        let state = test_state_with_clock(
-            override_path,
-            "secret-token",
-            weekday_windows(),
-            Arc::new(move || fixed_now),
-        );
-        state
-            .calendar_poll_state
-            .lock()
-            .expect("calendar poll state mutex poisoned")
-            .record_success(true, fixed_now);
-        let router = remote_control_router(state);
-        let request = Request::builder()
-            .method("GET")
-            .uri("/status")
-            .header("authorization", "Bearer secret-token")
-            .body(Body::empty())
-            .expect("request must build");
-        let response = router.oneshot(request).await.expect("router must respond");
-        let bytes = body_bytes(response).await;
-        let report: StatusReport =
-            serde_json::from_slice(&bytes).expect("response must be a valid status-report");
-        assert_eq!(report.state, "screensaver");
     }
 
     #[test]

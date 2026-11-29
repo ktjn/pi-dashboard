@@ -8,7 +8,6 @@ use time::macros::datetime;
 const ENABLED: TouchConfig = TouchConfig {
     enabled: true,
     wake_seconds: 120,
-    screensaver_dismiss_seconds: 45,
     idle_timeout_seconds: 45,
 };
 
@@ -92,41 +91,6 @@ fn the_wake_window_reverts_to_default_once_the_configured_duration_elapses() {
     let expired = revert_idle(&woken, woke_at + Duration::seconds(120), &ENABLED);
     assert_eq!(expired.mode, TouchMode::Default);
     assert_eq!(expired.wake_until, None);
-}
-
-#[test]
-fn a_tap_while_the_screensaver_is_active_shows_the_dashboard_without_touching_calendar_state() {
-    let now = datetime!(2026-11-26 20:00:00 UTC);
-    let (state, effects) = apply_touch(
-        &TouchState::new(),
-        DisplayContext::Screensaver,
-        TouchTarget::Header,
-        now,
-        &ENABLED,
-    );
-
-    assert_eq!(state.mode, TouchMode::ScreensaverDismissed);
-    assert_eq!(
-        state.screensaver_dismissed_until,
-        Some(now + Duration::seconds(45))
-    );
-    assert_eq!(effects, vec![TouchEffect::DismissScreensaverView]);
-}
-
-#[test]
-fn the_screensaver_dismissal_reverts_once_its_configured_duration_elapses() {
-    let dismissed_at = datetime!(2026-11-26 20:00:00 UTC);
-    let (dismissed, _) = apply_touch(
-        &TouchState::new(),
-        DisplayContext::Screensaver,
-        TouchTarget::Header,
-        dismissed_at,
-        &ENABLED,
-    );
-
-    let expired = revert_idle(&dismissed, dismissed_at + Duration::seconds(45), &ENABLED);
-    assert_eq!(expired.mode, TouchMode::Default);
-    assert_eq!(expired.screensaver_dismissed_until, None);
 }
 
 #[test]

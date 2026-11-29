@@ -18,8 +18,6 @@ fn parses_valid_board_toml() {
     assert_eq!(config.stations[0].walk_time_min, 10);
     assert_eq!(config.competitions.len(), 2);
     assert_eq!(config.display_windows.len(), 3);
-    let screensaver = config.screensaver.expect("screensaver must be present");
-    assert_eq!(screensaver.rules.len(), 2);
 }
 
 #[test]
@@ -65,12 +63,6 @@ fn rejects_display_window_ending_before_it_starts() {
 }
 
 #[test]
-fn rejects_invalid_match_type() {
-    let err = parse_board_config(&fixture("invalid_match_type.toml")).unwrap_err();
-    assert!(matches!(err, BoardConfigError::Invalid(_)));
-}
-
-#[test]
 fn rejects_invalid_football_provider() {
     let err = parse_board_config(&fixture("invalid_provider.toml")).unwrap_err();
     assert!(matches!(err, BoardConfigError::Invalid(_)));
@@ -93,12 +85,6 @@ fn error_messages_are_descriptive() {
 #[test]
 fn rejects_empty_display_windows() {
     let err = parse_board_config(&fixture("empty_display_windows.toml")).unwrap_err();
-    assert!(matches!(err, BoardConfigError::Invalid(_)));
-}
-
-#[test]
-fn rejects_invalid_content_mode() {
-    let err = parse_board_config(&fixture("invalid_content_mode.toml")).unwrap_err();
     assert!(matches!(err, BoardConfigError::Invalid(_)));
 }
 
@@ -179,10 +165,6 @@ fn touch_config_fills_in_defaults_for_omitted_durations() {
     assert!(touch.enabled);
     assert_eq!(touch.wake_seconds, TouchConfig::DEFAULT_WAKE_SECONDS);
     assert_eq!(
-        touch.screensaver_dismiss_seconds,
-        TouchConfig::DEFAULT_SCREENSAVER_DISMISS_SECONDS
-    );
-    assert_eq!(
         touch.idle_timeout_seconds,
         TouchConfig::DEFAULT_IDLE_TIMEOUT_SECONDS
     );
@@ -200,23 +182,6 @@ fn rejects_unrecognized_time_zone() {
     let err = parse_board_config(&input).unwrap_err();
     assert!(matches!(err, BoardConfigError::Invalid(_)));
     assert!(err.to_string().contains("Not/A_Real_Zone"));
-}
-
-#[test]
-fn rejects_invalid_screensaver_regex_pattern() {
-    let input = fixture("valid.toml").replace("^Away", "(unclosed");
-    let err = parse_board_config(&input).unwrap_err();
-    assert!(matches!(err, BoardConfigError::Invalid(_)));
-    assert!(err.to_string().contains("(unclosed"));
-}
-
-#[test]
-fn accepts_non_regex_syntax_in_substring_screensaver_rule() {
-    let input = fixture("valid.toml").replace("\"Focus\"", "\"(unclosed\"");
-    let config =
-        parse_board_config(&input).expect("substring rule must allow regex metacharacters");
-    let screensaver = config.screensaver.expect("screensaver must be present");
-    assert_eq!(screensaver.rules[0].pattern, "(unclosed");
 }
 
 #[test]

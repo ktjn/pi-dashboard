@@ -1,10 +1,9 @@
 //! Shared visual identity: the flat glance-view palettes (day and night),
-//! the ink-blue palette the 3D screensaver uses, and the vendored typefaces
+//! the vendored typefaces
 //! (`Inter Display SemiBold` for glanceable figures, `Inter` for prose,
 //! `Space Mono` for the split-flap clock), so every panel draws from the
 //! same tokens instead of ad hoc macroquad color constants.
 use crate::board_config::TransitMode;
-use crate::shaders3d::ShaderBank;
 use macroquad::color::Color;
 use macroquad::text::Font;
 
@@ -215,7 +214,6 @@ pub struct Theme<'a> {
     pub mono: &'a Font,
     pub sans: &'a Font,
     pub display: &'a Font,
-    pub shaders: &'a ShaderBank,
 }
 
 /// Flat, opaque color tokens for the glanceable main view. Two variants:

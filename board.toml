@@ -61,19 +61,6 @@ day_type = "weekend"
 start = "08:00"
 end = "23:00"
 
-[screensaver]
-calendar_id = "primary"
-credential_ref = "google-service-account"
-content_mode = "clock"
-
-[[screensaver.rules]]
-pattern = "Focus"
-match_type = "substring"
-
-[[screensaver.rules]]
-pattern = "^Away"
-match_type = "regex"
-
 [panel_rotation]
 interval_seconds = 15
 panels = ["football"]
@@ -81,5 +68,4 @@ panels = ["football"]
 [touch]
 enabled = true
 wake_seconds = 120
-screensaver_dismiss_seconds = 45
 idle_timeout_seconds = 45

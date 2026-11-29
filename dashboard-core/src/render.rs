@@ -2,14 +2,7 @@ use crate::board_config::TransitMode;
 use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::departures::{Departure, DeparturesPanelState};
-use crate::scene3d::{
-    SolarSceneState, SplitFlapBoard, render_dashboard_sky_backdrop_3d,
-    render_screensaver_backdrop_3d_shaded, render_solar_diorama_3d_shaded,
-    render_split_flap_clock_3d_shaded,
-};
-use crate::screensaver::CalendarAvailability;
 use crate::standings::StandingsPanelState;
-use crate::theme::{Theme, palette};
 use crate::touch::TouchTarget;
 use crate::weather::WeatherPanelState;
 
@@ -744,176 +737,6 @@ pub fn format_standings_panel(
     }
 }
 
-pub fn format_calendar_availability_note(availability: &CalendarAvailability) -> Option<String> {
-    match availability {
-        CalendarAvailability::Fresh => None,
-        CalendarAvailability::Stale { age } => {
-            Some(format!("calendar unavailable ({}m)", age.whole_minutes()))
-        }
-        CalendarAvailability::Unavailable => Some("calendar unavailable".to_string()),
-    }
-}
-
-pub fn render_calendar_availability_note(
-    availability: &CalendarAvailability,
-    y: f32,
-    scale: f32,
-    theme: &Theme,
-) {
-    use macroquad::text::{TextParams, draw_text_ex};
-
-    if let Some(note) = format_calendar_availability_note(availability) {
-        draw_text_ex(
-            &note,
-            SCREEN_MARGIN_X * scale,
-            y,
-            TextParams {
-                font: Some(theme.sans),
-                font_size: (30.0 * scale).round().max(12.0) as u16,
-                color: palette::MUTED,
-                ..Default::default()
-            },
-        );
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScreensaverDisplay {
-    pub time_text: String,
-    pub availability_note: Option<String>,
-}
-
-pub fn format_screensaver_view(
-    clock: &LocalClock,
-    availability: &CalendarAvailability,
-) -> ScreensaverDisplay {
-    let time_text = format!("{:02}:{:02}:{:02}", clock.hour, clock.minute, clock.second);
-    let availability_note = format_calendar_availability_note(availability);
-
-    ScreensaverDisplay {
-        time_text,
-        availability_note,
-    }
-}
-
-fn centered_text_x(screen_width: f32, text_width: f32) -> f32 {
-    ((screen_width - text_width) / 2.0).max(20.0)
-}
-
-fn screensaver_clock_rect(
-    screen_width: f32,
-    screen_height: f32,
-    with_diorama: bool,
-) -> (f32, f32, f32, f32) {
-    let width = (screen_width * 0.86).clamp(320.0, 1000.0);
-    let height = (width * 0.28).round();
-    let x = centered_text_x(screen_width, width);
-    let y = if with_diorama {
-        (screen_height * 0.26).round().max(20.0)
-    } else {
-        ((screen_height - height) / 2.0).max(20.0)
-    };
-    (x, y, width, height)
-}
-
-/// The 3D solar diorama and sky that decorate the screensaver. Absent when
-/// no daylight window could be computed; the screensaver then falls back to
-/// its plain animated backdrop.
-#[derive(Debug, Clone, Copy)]
-pub struct ScreensaverScene<'a> {
-    pub solar: &'a SolarSceneState,
-    pub precip_probability_pct: u8,
-    pub orbit_offset: (f32, f32),
-}
-
-pub fn render_screensaver_view_rich(
-    clock: &LocalClock,
-    split_flap: &SplitFlapBoard,
-    availability: &CalendarAvailability,
-    scene: Option<ScreensaverScene<'_>>,
-    theme: &Theme,
-) {
-    use macroquad::text::{TextParams, draw_text_ex, measure_text};
-    use macroquad::window::{screen_height, screen_width};
-
-    let screen_w = screen_width();
-    let screen_h = screen_height();
-    let time_s = macroquad::time::get_time();
-    // Text and fixed gaps scale with the window like the glance view does.
-    let k = crate::flat::Viewport::new(screen_w, screen_h).scale;
-    let font = |size: f32| (size * k).round().max(12.0) as u16;
-
-    match scene {
-        Some(scene) => render_dashboard_sky_backdrop_3d(
-            theme.shaders,
-            scene.solar,
-            scene.precip_probability_pct,
-            time_s,
-            screen_w,
-            screen_h,
-        ),
-        None => render_screensaver_backdrop_3d_shaded(theme.shaders, time_s, screen_w, screen_h),
-    }
-
-    let (x, y, width, height) = screensaver_clock_rect(screen_w, screen_h, scene.is_some());
-
-    let date = format_local_date(clock);
-    let date_dims = measure_text(&date, Some(theme.sans), font(44.0), 1.0);
-    let date_x = centered_text_x(screen_w, date_dims.width);
-    let date_y = (y - 40.0 * k).max(48.0 * k);
-    draw_text_ex(
-        &date,
-        date_x,
-        date_y,
-        TextParams {
-            font: Some(theme.sans),
-            font_size: font(44.0),
-            color: palette::TEXT,
-            ..Default::default()
-        },
-    );
-
-    render_split_flap_clock_3d_shaded(theme.shaders, split_flap, x, y, width, height);
-
-    let mut content_bottom = y + height;
-    if let Some(scene) = scene {
-        let stage_x = SCREEN_MARGIN_X * k;
-        let stage_y = content_bottom + 120.0 * k;
-        let stage_w = (screen_w - 2.0 * SCREEN_MARGIN_X * k).max(1.0);
-        let stage_h = (screen_h - stage_y - 200.0 * k).clamp(1.0, 620.0 * k);
-        render_solar_diorama_3d_shaded(
-            theme.shaders,
-            scene.solar,
-            scene.precip_probability_pct,
-            time_s,
-            scene.orbit_offset,
-            stage_x,
-            stage_y,
-            stage_w,
-            stage_h,
-        );
-        content_bottom = stage_y + stage_h;
-    }
-
-    let hint = "Focus mode · tap anywhere to peek";
-    let hint_dims = measure_text(hint, Some(theme.sans), font(32.0), 1.0);
-    let hint_x = centered_text_x(screen_w, hint_dims.width);
-    let hint_y = (content_bottom + 80.0 * k).min(screen_h - 80.0 * k);
-    draw_text_ex(
-        hint,
-        hint_x,
-        hint_y,
-        TextParams {
-            font: Some(theme.sans),
-            font_size: font(32.0),
-            color: palette::TEXT,
-            ..Default::default()
-        },
-    );
-
-    render_calendar_availability_note(availability, screen_h - 32.0 * k, k, theme);
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HitRect {
     pub x: f32,
@@ -1352,61 +1175,6 @@ mod tests {
         let display = format_standings_panel("allsvenskan", &StandingsPanelState::Unavailable);
         assert_eq!(display.header, "allsvenskan");
         assert_eq!(display.lines, vec!["standings unavailable".to_string()]);
-    }
-
-    #[test]
-    fn screensaver_view_shows_the_clock_with_no_note_when_the_calendar_check_is_fresh() {
-        let display = format_screensaver_view(&clock(), &CalendarAvailability::Fresh);
-        assert_eq!(display.time_text, "21:30:15");
-        assert_eq!(display.availability_note, None);
-    }
-
-    #[test]
-    fn screensaver_view_surfaces_an_unobtrusive_unavailable_note_without_a_calendar_check_yet() {
-        let display = format_screensaver_view(&clock(), &CalendarAvailability::Unavailable);
-        assert_eq!(
-            display.availability_note,
-            Some("calendar unavailable".to_string())
-        );
-    }
-
-    #[test]
-    fn screensaver_view_surfaces_a_stale_note_with_its_age() {
-        let display = format_screensaver_view(
-            &clock(),
-            &CalendarAvailability::Stale {
-                age: Duration::minutes(12),
-            },
-        );
-        assert_eq!(
-            display.availability_note,
-            Some("calendar unavailable (12m)".to_string())
-        );
-    }
-
-    #[test]
-    fn formats_calendar_availability_note_for_all_states() {
-        assert_eq!(
-            format_calendar_availability_note(&CalendarAvailability::Fresh),
-            None
-        );
-        assert_eq!(
-            format_calendar_availability_note(&CalendarAvailability::Stale {
-                age: Duration::minutes(12),
-            }),
-            Some("calendar unavailable (12m)".to_string())
-        );
-        assert_eq!(
-            format_calendar_availability_note(&CalendarAvailability::Unavailable),
-            Some("calendar unavailable".to_string())
-        );
-    }
-
-    #[test]
-    fn centered_screensaver_clock_x_centers_measured_width_and_clamps_to_margin() {
-        assert_eq!(centered_text_x(1200.0, 360.0), 420.0);
-        assert_eq!(centered_text_x(300.0, 400.0), 20.0);
-        assert_eq!(centered_text_x(400.0, 380.0), 20.0);
     }
 
     #[test]
@@ -2013,27 +1781,6 @@ mod tests {
             DAYLIGHT_STRIP_HEIGHT
         );
         assert_eq!(hit_test(&layout, 100.0, layout.daylight_top + 100.0), None);
-    }
-
-    #[test]
-    fn screensaver_clock_rect_centers_and_clamps_width_for_split_flap_3d() {
-        assert_eq!(
-            screensaver_clock_rect(1200.0, 1920.0, false),
-            (100.0, 820.0, 1000.0, 280.0)
-        );
-        assert_eq!(
-            screensaver_clock_rect(1200.0, 1920.0, true),
-            (100.0, 499.0, 1000.0, 280.0)
-        );
-        let (x, y, width, height) = screensaver_clock_rect(600.0, 800.0, false);
-        assert!((x - 42.0).abs() < 1e-3);
-        assert!((width - 516.0).abs() < 1e-3);
-        assert_eq!(height, 144.0);
-        assert_eq!(y, 328.0);
-        assert_eq!(
-            screensaver_clock_rect(320.0, 480.0, false),
-            (20.0, 195.0, 320.0, 90.0)
-        );
     }
 
     #[test]

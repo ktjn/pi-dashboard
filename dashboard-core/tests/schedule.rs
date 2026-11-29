@@ -161,34 +161,18 @@ fn fall_back_transition_day_at_the_weekend_window_start_is_inside() {
 
 #[test]
 fn normal_when_schedule_says_awake_and_nothing_else_is_active() {
-    assert_eq!(reconcile(true, None, false), DisplayState::Normal);
+    assert_eq!(reconcile(true, None), DisplayState::Normal);
 }
 
 #[test]
 fn scheduled_standby_when_schedule_says_asleep_and_nothing_else_is_active() {
+    assert_eq!(reconcile(false, None), DisplayState::ScheduledStandby);
+}
+
+#[test]
+fn manual_override_wins_over_an_awake_schedule() {
     assert_eq!(
-        reconcile(false, None, false),
-        DisplayState::ScheduledStandby
-    );
-}
-
-#[test]
-fn screensaver_when_schedule_says_awake_and_screensaver_is_active() {
-    assert_eq!(reconcile(true, None, true), DisplayState::Screensaver);
-}
-
-#[test]
-fn standby_overrides_screensaver_when_both_would_otherwise_apply() {
-    // spec.yaml's `schedule-display-power` invariant `standby_overrides_screensaver`:
-    // when the schedule says the display should be dark, that wins even if
-    // a screensaver would otherwise be active.
-    assert_eq!(reconcile(false, None, true), DisplayState::ScheduledStandby);
-}
-
-#[test]
-fn manual_override_wins_over_an_awake_schedule_and_no_screensaver() {
-    assert_eq!(
-        reconcile(true, Some(OverridePower::Off), false),
+        reconcile(true, Some(OverridePower::Off)),
         DisplayState::ManualOverride(OverridePower::Off)
     );
 }
@@ -196,23 +180,7 @@ fn manual_override_wins_over_an_awake_schedule_and_no_screensaver() {
 #[test]
 fn manual_override_wins_over_scheduled_standby() {
     assert_eq!(
-        reconcile(false, Some(OverridePower::On), false),
-        DisplayState::ManualOverride(OverridePower::On)
-    );
-}
-
-#[test]
-fn manual_override_wins_over_an_active_screensaver() {
-    assert_eq!(
-        reconcile(true, Some(OverridePower::Off), true),
-        DisplayState::ManualOverride(OverridePower::Off)
-    );
-}
-
-#[test]
-fn manual_override_wins_even_when_standby_and_screensaver_would_both_apply() {
-    assert_eq!(
-        reconcile(false, Some(OverridePower::On), true),
+        reconcile(false, Some(OverridePower::On)),
         DisplayState::ManualOverride(OverridePower::On)
     );
 }
@@ -224,17 +192,11 @@ fn reconcile_is_deterministic_given_fixed_inputs() {
     // mutable source mid-computation, so calling it repeatedly with the
     // same arguments always yields the same decision - there is nothing
     // inside reconcile that could observe a torn/partial update.
-    let first = reconcile(false, Some(OverridePower::On), true);
-    let second = reconcile(false, Some(OverridePower::On), true);
-    let third = reconcile(false, Some(OverridePower::On), true);
+    let first = reconcile(false, Some(OverridePower::On));
+    let second = reconcile(false, Some(OverridePower::On));
+    let third = reconcile(false, Some(OverridePower::On));
     assert_eq!(first, second);
     assert_eq!(second, third);
-}
-
-#[test]
-fn resolved_power_is_on_for_normal_and_screensaver() {
-    assert!(resolved_power(DisplayState::Normal));
-    assert!(resolved_power(DisplayState::Screensaver));
 }
 
 #[test]
@@ -407,4 +369,9 @@ fn an_override_past_its_expiry_is_no_longer_active() {
 fn no_override_state_resolves_to_no_active_override() {
     let now_utc = datetime!(2026-11-24 06:00:00 UTC);
     assert_eq!(active_override_power(None, now_utc), None);
+}
+
+#[test]
+fn resolved_power_is_on_for_normal() {
+    assert!(resolved_power(DisplayState::Normal));
 }

@@ -2,8 +2,7 @@
 //!
 //! Layout geometry and grouping live in `render.rs` (pure, tested); this
 //! module turns them into opaque 2D draws with no 3D passes, so the main
-//! view stays legible across a room and cheap to render. The 3D scenes are
-//! reserved for the screensaver.
+//! view stays legible across a room and cheap to render.
 use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::render::{
@@ -12,10 +11,8 @@ use crate::render::{
     STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT, STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT,
     StandingsLine, StandingsRenderContext, StandingsZone, StationCardLayout, StationHeaderMeta,
     classify_standings_zone, countdown_tone, format_daylight_strip, format_following_countdowns,
-    format_local_date, hero_countdown, render_calendar_availability_note, select_standings_lines,
+    format_local_date, hero_countdown, select_standings_lines,
 };
-use crate::scene3d::{SolarPhase, SolarSceneState};
-use crate::screensaver::CalendarAvailability;
 use crate::standings::{StandingsPanelState, StandingsRow};
 use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color, mode_label};
 use crate::weather::WeatherPanelState;
@@ -28,8 +25,14 @@ const HERO_BLOCK_WIDTH: f32 = 400.0;
 const STANDINGS_BOTTOM_MARGIN: f32 = 56.0;
 
 /// Night palette between civil dusk and civil dawn.
-pub fn use_night_palette(scene: Option<&SolarSceneState>) -> bool {
-    scene.is_some_and(|scene| scene.phase == SolarPhase::Night)
+pub fn use_night_palette(
+    window: Option<&DaylightWindow>,
+    now: Option<jiff::civil::DateTime>,
+) -> bool {
+    match (window, now) {
+        (Some(window), Some(now)) => now < window.civil_dawn || now > window.civil_dusk,
+        _ => false,
+    }
 }
 
 pub fn format_header_time(clock: &LocalClock) -> String {
@@ -211,8 +214,6 @@ pub struct FlatDashboardFrame<'a> {
     pub standings: Option<StandingsRenderContext<'a>>,
     pub standings_state: &'a StandingsPanelState,
     pub viewport: Viewport,
-    /// Drawn as a footnote when present (calendar feed unavailable).
-    pub calendar_availability: Option<&'a CalendarAvailability>,
 }
 
 pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
@@ -249,10 +250,6 @@ pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
             colors,
             theme,
         );
-    }
-    if let Some(availability) = frame.calendar_availability {
-        // Drawn inside the scaled camera, so the logical scale is 1.
-        render_calendar_availability_note(availability, screen_h - 24.0, 1.0, theme);
     }
     set_default_camera();
 }
@@ -1168,7 +1165,13 @@ mod tests {
     }
 
     #[test]
-    fn night_palette_only_during_solar_night() {
-        assert!(!use_night_palette(None));
+    fn night_palette_only_outside_civil_dawn_to_dusk() {
+        let w = window();
+        let date = jiff::civil::date(2026, 6, 21);
+        assert!(!use_night_palette(None, Some(date.at(3, 0, 0, 0))));
+        assert!(!use_night_palette(Some(&w), None));
+        assert!(use_night_palette(Some(&w), Some(date.at(1, 0, 0, 0))));
+        assert!(!use_night_palette(Some(&w), Some(date.at(12, 0, 0, 0))));
+        assert!(use_night_palette(Some(&w), Some(date.at(23, 30, 0, 0))));
     }
 }
