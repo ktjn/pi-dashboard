@@ -229,6 +229,36 @@ fn parses_the_live_sl_deviations_response_shape() {
 }
 
 #[test]
+fn a_deviation_scoped_to_an_unrecognized_transport_mode_affects_no_known_mode() {
+    let json = r#"[{
+        "deviation_case_id": 1,
+        "message_variants": [{"header": "Taxi replaces buses", "language": "sv"}],
+        "scope": {"lines": [{"transport_mode": "TAXI"}], "stop_areas": []}
+    }]"#;
+    let deviations = parse_sl_deviations_response(json).expect("valid response must parse");
+    assert_eq!(deviations[0].affected_modes, Vec::<TransitMode>::new());
+}
+
+#[test]
+fn a_deviation_with_no_scope_affects_every_known_mode() {
+    let json = r#"[{
+        "deviation_case_id": 2,
+        "message_variants": [{"header": "Network-wide disruption", "language": "sv"}]
+    }]"#;
+    let deviations = parse_sl_deviations_response(json).expect("valid response must parse");
+    for mode in [
+        TransitMode::Metro,
+        TransitMode::Train,
+        TransitMode::Tram,
+        TransitMode::Bus,
+        TransitMode::Ferry,
+        TransitMode::Ship,
+    ] {
+        assert!(deviations[0].affected_modes.contains(&mode));
+    }
+}
+
+#[test]
 fn active_disruption_overlays_matching_mode_departures_and_skips_expired_ones() {
     let departures =
         parse_sl_departures_response(&fixture("departures_duvbo.json"), "Europe/Stockholm")

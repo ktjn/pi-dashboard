@@ -8,6 +8,15 @@ use time::{Duration, OffsetDateTime};
 pub const DEPARTURES_STALE_AFTER: Duration = Duration::minutes(2);
 pub const DEVIATIONS_STALE_AFTER: Duration = Duration::minutes(10);
 
+const ALL_TRANSIT_MODES: [TransitMode; 6] = [
+    TransitMode::Metro,
+    TransitMode::Train,
+    TransitMode::Tram,
+    TransitMode::Bus,
+    TransitMode::Ferry,
+    TransitMode::Ship,
+];
+
 /// Mirrors `isTowardsStockholm` in the original React prototype
 /// (`sl-dashboard/src/utils.ts`): a destination/direction substring list
 /// that identifies "inbound to Stockholm" without a real routing graph.
@@ -318,13 +327,26 @@ pub fn parse_sl_deviations_response(json: &str) -> Result<Vec<RawDeviation>, Dep
                 .map(parse_sl_offset_time)
                 .transpose()?;
 
-            let affected_modes = message
+            // No scope, or a scope with no entries, genuinely means the
+            // deviation applies to every mode: represent that explicitly as
+            // the full set, rather than as an empty `Vec` that an
+            // unrecognized `transport_mode` (e.g. a mode SL adds later)
+            // would also produce, which would silently widen that
+            // deviation's alert to every mode instead of none.
+            let scope_entries: Vec<&SlScopeEntry> = message
                 .scope
                 .iter()
                 .flat_map(|scope| scope.lines.iter().chain(scope.stop_areas.iter()))
-                .filter_map(|entry| entry.transport_mode.as_deref())
-                .filter_map(TransitMode::parse)
                 .collect();
+            let affected_modes = if scope_entries.is_empty() {
+                ALL_TRANSIT_MODES.to_vec()
+            } else {
+                scope_entries
+                    .iter()
+                    .filter_map(|entry| entry.transport_mode.as_deref())
+                    .filter_map(TransitMode::parse)
+                    .collect()
+            };
 
             Ok(RawDeviation {
                 deviation_case_id: message.deviation_case_id,
@@ -384,9 +406,10 @@ fn active_disruption_text(
     let headers: Vec<&str> = snapshot
         .deviations
         .iter()
-        .filter(|deviation| {
-            deviation.affected_modes.is_empty() || deviation.affected_modes.contains(&mode)
-        })
+        // Parsing now represents "affects every mode" as the explicit full
+        // set (see ALL_TRANSIT_MODES in parse_sl_deviations_response), so an
+        // empty list unambiguously means "matches none" here.
+        .filter(|deviation| deviation.affected_modes.contains(&mode))
         .filter(|deviation| is_deviation_active(deviation, snapshot.fetched_at, now))
         .map(|deviation| deviation.header.as_str())
         .filter(|header| seen.insert(*header))
