@@ -968,16 +968,29 @@ fn draw_calendar(
         theme,
     );
 
+    if matches!(view.state, CalendarPanelState::Unavailable) {
+        draw_text(
+            "calendar unavailable",
+            left,
+            top + STANDINGS_HEADER_HEIGHT + 48.0,
+            theme.sans,
+            34,
+            colors.muted,
+        );
+        return;
+    }
+
     let visible = calendar_rows_that_fit(top, screen_h);
+    if visible == 0 {
+        // No vertical room for the list, not necessarily an empty
+        // calendar: drawing "inget på kalendern" here would misreport a
+        // too-short panel as having no upcoming events.
+        return;
+    }
     let rows = upcoming_calendar_rows(events, view.now, view.time_zone, visible);
     if rows.is_empty() {
-        let status = if matches!(view.state, CalendarPanelState::Unavailable) {
-            "calendar unavailable"
-        } else {
-            "inget på kalendern"
-        };
         draw_text(
-            status,
+            "inget på kalendern",
             left,
             top + STANDINGS_HEADER_HEIGHT + 48.0,
             theme.sans,
@@ -1062,6 +1075,13 @@ fn draw_standings(
         return;
     }
 
+    let visible = standings_rows_that_fit(top, screen_h);
+    if visible == 0 {
+        // No vertical room for any team row: skip the column header too,
+        // rather than drawing a header over an empty table.
+        return;
+    }
+
     let col_pos = left;
     let col_team = left + 72.0;
     let col_played = right - 250.0;
@@ -1075,7 +1095,6 @@ fn draw_standings(
     draw_text_right("Pts", col_pts, col_baseline, theme.sans, 26, colors.muted);
 
     let table_top = top + STANDINGS_HEADER_HEIGHT + STANDINGS_COL_HEADER_HEIGHT;
-    let visible = standings_rows_that_fit(top, screen_h);
     let teams: Vec<&str> = rows.iter().map(|row| row.team.as_str()).collect();
     let lines = select_standings_lines(&teams, visible, context.followed_team);
     for (slot, line) in lines.iter().enumerate() {
