@@ -551,21 +551,27 @@ async fn main() {
             match kind {
                 live::Kind::Weather => match parse_open_meteo_response(&body) {
                     Ok(reading) => weather_store.record_success(reading, now_utc),
-                    Err(error) => eprintln!("weather parse failed: {error:?}"),
+                    Err(error) => {
+                        macroquad::logging::warn!("weather parse failed: {error:?}");
+                    }
                 },
                 live::Kind::Departures(site) => {
                     match parse_sl_departures_response(&body, STOCKHOLM_TZ) {
                         Ok(departures) => {
                             departures_board.record_departures_success(site, departures, now_utc)
                         }
-                        Err(error) => eprintln!("departures parse failed: {error:?}"),
+                        Err(error) => {
+                            macroquad::logging::warn!("departures parse failed: {error:?}");
+                        }
                     }
                 }
                 live::Kind::Deviations(site) => match parse_sl_deviations_response(&body) {
                     Ok(deviations) => {
                         departures_board.record_deviations_success_at(site, deviations, now_utc)
                     }
-                    Err(error) => eprintln!("deviations parse failed: {error:?}"),
+                    Err(error) => {
+                        macroquad::logging::warn!("deviations parse failed: {error:?}");
+                    }
                 },
             }
         }
