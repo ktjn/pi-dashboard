@@ -129,6 +129,13 @@ fn wake(
     next.mode = TouchMode::Wake;
     next.wake_until = Some(now + Duration::seconds(i64::from(config.wake_seconds)));
     next.last_input_at = Some(now);
+    // A wake tap starts the dashboard from its default view, not whatever
+    // football rotation index or expanded departure happened to be
+    // showing when the display last blanked: that interaction is stale by
+    // the time anyone's looking at the screen again, and the data it
+    // referenced (e.g. a specific departure_id) may no longer even exist.
+    next.football_index = None;
+    next.expanded_departure = None;
     (
         next,
         vec![
@@ -203,6 +210,13 @@ pub fn revert_idle(state: &TouchState, now: OffsetDateTime, config: &TouchConfig
     if idle_expired {
         next.football_index = None;
         next.expanded_departure = None;
+        // Once idle has fully reverted the state it tracks, there's
+        // nothing left for it to describe; leaving the old timestamp in
+        // place would make the state look like input is still pending
+        // review (e.g. to anything comparing TouchState for equality or
+        // added later that checks `last_input_at.is_some()`), rather than
+        // genuinely idle.
+        next.last_input_at = None;
     }
 
     let rate_limit = Duration::seconds(i64::from(REFETCH_RATE_LIMIT_SECONDS));

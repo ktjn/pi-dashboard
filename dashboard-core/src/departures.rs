@@ -219,6 +219,14 @@ pub fn parse_sl_departures_response(
     Ok(departures)
 }
 
+/// `value` carries no UTC offset, so during a DST fall-back fold (the
+/// repeated local hour) this is genuinely ambiguous: `in_tz`'s default
+/// `Compatible` disambiguation silently picks the earlier of the two real
+/// instants, which could be a full hour off if SL actually meant the
+/// later one. There's no way to tell which was intended from the string
+/// alone, and no documented SL convention for this case to resolve it
+/// against -- left as a known, narrow (once-a-year, overnight) limitation
+/// rather than guessing a "fix" with no way to verify it's correct.
 fn parse_sl_local_time(
     value: &str,
     time_zone: &str,

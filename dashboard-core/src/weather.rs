@@ -153,7 +153,10 @@ struct OpenMeteoCurrent {
 #[derive(Debug, Deserialize)]
 struct OpenMeteoHourly {
     time: Vec<String>,
-    precipitation_probability: Vec<i64>,
+    // Open-Meteo can send `null` for a slot near the edge of its forecast
+    // window; a plain `Vec<i64>` would fail the whole response's parse on
+    // one missing hour instead of just skipping that hour.
+    precipitation_probability: Vec<Option<i64>>,
 }
 
 fn parse_open_meteo_time(value: &str) -> Result<OffsetDateTime, WeatherFetchError> {
@@ -174,24 +177,38 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
 
     let observed_at = parse_open_meteo_time(&parsed.current.time)?;
 
+    // Compares actual instants, not the raw time strings: those happen to
+    // sort the same way Open-Meteo's own fixed-width zero-padded format
+    // does today, but that's an implicit coupling to an exact string
+    // shape rather than the chronological order this is actually after.
     let next_hour_probability = parsed
         .hourly
         .time
         .iter()
         .zip(parsed.hourly.precipitation_probability.iter())
-        .find(|(time, _)| time.as_str() > parsed.current.time.as_str())
+        .filter_map(|(time, probability)| {
+            Some((parse_open_meteo_time(time).ok()?, (*probability)?))
+        })
+        .find(|(time, _)| *time > observed_at)
         .map(|(_, probability)| probability)
-        .or_else(|| parsed.hourly.precipitation_probability.last())
+        .or_else(|| {
+            parsed
+                .hourly
+                .precipitation_probability
+                .iter()
+                .rev()
+                .find_map(|probability| *probability)
+        })
         .ok_or_else(|| {
             WeatherFetchError::MissingData("hourly.precipitation_probability is empty".to_string())
         })?;
 
-    if !(0..=100).contains(next_hour_probability) {
+    if !(0..=100).contains(&next_hour_probability) {
         return Err(WeatherFetchError::MissingData(format!(
             "hourly.precipitation_probability value {next_hour_probability} is out of the expected 0-100 range"
         )));
     }
-    let precip_probability_pct = *next_hour_probability as u8;
+    let precip_probability_pct = next_hour_probability as u8;
 
     Ok(WeatherReading {
         temp_c: parsed.current.temperature_2m,

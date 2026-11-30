@@ -29,6 +29,32 @@ fn falls_back_to_last_hourly_entry_when_no_later_entry_exists() {
 }
 
 #[test]
+fn skips_a_null_hourly_slot_instead_of_failing_the_whole_response() {
+    let json = r#"{
+        "current": {"time": "2026-11-24T20:00", "temperature_2m": 0.5},
+        "hourly": {
+            "time": ["2026-11-24T20:00", "2026-11-24T21:00", "2026-11-24T22:00"],
+            "precipitation_probability": [10, null, 55]
+        }
+    }"#;
+    let reading = parse_open_meteo_response(json).expect("a null slot must not fail parsing");
+    assert_eq!(reading.precip_probability_pct, 55);
+}
+
+#[test]
+fn falls_back_to_the_last_non_null_hourly_value_when_every_later_slot_is_null() {
+    let json = r#"{
+        "current": {"time": "2026-11-24T20:00", "temperature_2m": 0.5},
+        "hourly": {
+            "time": ["2026-11-24T20:00", "2026-11-24T21:00", "2026-11-24T22:00"],
+            "precipitation_probability": [10, null, null]
+        }
+    }"#;
+    let reading = parse_open_meteo_response(json).expect("must fall back to the last known value");
+    assert_eq!(reading.precip_probability_pct, 10);
+}
+
+#[test]
 fn rejects_malformed_json() {
     let error = parse_open_meteo_response("{not json").unwrap_err();
     assert!(matches!(error, WeatherFetchError::InvalidJson(_)));
