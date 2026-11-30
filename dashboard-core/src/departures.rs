@@ -715,7 +715,9 @@ impl DeparturesBoard {
             .collect();
         departures.sort_by_key(|departure| departure.countdown_min);
 
-        let age = now - snapshot.fetched_at;
+        // A backward clock step (e.g. an NTP correction) must not surface
+        // as a negative age in the UI.
+        let age = (now - snapshot.fetched_at).max(Duration::ZERO);
         if age <= DEPARTURES_STALE_AFTER {
             DeparturesPanelState::Fresh(departures)
         } else {

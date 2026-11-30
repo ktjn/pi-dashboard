@@ -130,6 +130,24 @@ fn fresh_panel_reports_the_age_of_its_last_reading_measured_from_observed_at() {
 }
 
 #[test]
+fn a_backward_clock_step_never_reports_a_negative_age() {
+    let mut store = WeatherSnapshotStore::new();
+    let reading = WeatherReading {
+        temp_c: 1.0,
+        precip_probability_pct: 20,
+        observed_at: datetime!(2026-11-24 20:00:00 UTC),
+    };
+    store.record_success(reading, reading.observed_at);
+
+    let now = datetime!(2026-11-24 19:58:00 UTC);
+
+    match store.state(now) {
+        WeatherPanelState::Fresh { age, .. } => assert_eq!(age, time::Duration::ZERO),
+        other => panic!("expected Fresh, got {other:?}"),
+    }
+}
+
+#[test]
 fn panel_becomes_stale_once_the_reading_exceeds_the_staleness_threshold() {
     let mut store = WeatherSnapshotStore::new();
     let reading = WeatherReading {

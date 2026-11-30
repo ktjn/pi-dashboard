@@ -497,7 +497,9 @@ impl StandingsBoard {
             return StandingsPanelState::Unavailable;
         };
 
-        let age = now - snapshot.fetched_at;
+        // A backward clock step (e.g. an NTP correction) must not surface
+        // as a negative age in the UI.
+        let age = (now - snapshot.fetched_at).max(Duration::ZERO);
         if age <= STANDINGS_STALE_AFTER {
             StandingsPanelState::Fresh(snapshot.rows.clone())
         } else {

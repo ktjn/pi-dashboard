@@ -127,7 +127,9 @@ impl WeatherSnapshotStore {
         match self.last_successful {
             None => WeatherPanelState::Unavailable,
             Some(reading) => {
-                let age = now - reading.observed_at;
+                // A backward clock step (e.g. an NTP correction) must not
+                // surface as a negative age in the UI.
+                let age = (now - reading.observed_at).max(Duration::ZERO);
                 if age <= WEATHER_STALE_AFTER {
                     WeatherPanelState::Fresh { reading, age }
                 } else {

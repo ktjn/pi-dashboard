@@ -248,7 +248,9 @@ impl CalendarStore {
         match self.fetched_at {
             None => CalendarPanelState::Unavailable,
             Some(fetched_at) => {
-                let age = now - fetched_at;
+                // A backward clock step (e.g. an NTP correction) must not
+                // surface as a negative age in the UI.
+                let age = (now - fetched_at).max(Duration::ZERO);
                 if age <= CALENDAR_STALE_AFTER {
                     CalendarPanelState::Fresh(self.events.clone())
                 } else {
