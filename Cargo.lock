@@ -355,9 +355,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "time",
  "tokio",
  "tower",
+ "tower-http",
 ]
 
 [[package]]
@@ -2128,6 +2130,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",

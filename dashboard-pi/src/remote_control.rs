@@ -1,7 +1,7 @@
 use crate::atomic_fs;
 use crate::power::WakeSignal;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,9 +20,11 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
 use std::time::Instant;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tower_http::timeout::TimeoutLayer;
 
 /// `override-request`'s `action` vocabulary. `spec.yaml` only specifies the
 /// field is a `string`; `pi-dashboard-spec.md`'s PI-08 section describes an
@@ -165,11 +167,28 @@ pub struct RemoteControlState {
     pub started_at: Instant,
 }
 
+/// The only valid `/control` body is `{"action":"on"|"off"|"clear"}`, a few
+/// dozen bytes; axum's 2 MiB default body limit would let an unauthenticated
+/// caller force that much buffering before `authorize` ever runs.
+const CONTROL_BODY_LIMIT_BYTES: usize = 4 * 1024;
+const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// Generic 500 body: the real cause is logged server-side via `eprintln!`
+/// instead, so a client never sees internal details like a filesystem path
+/// or an I/O error message.
+const INTERNAL_ERROR_BODY: &str = "internal error";
+
 pub fn remote_control_router(state: RemoteControlState) -> Router {
     Router::new()
         .route("/", get(index_handler))
-        .route("/control", post(control_handler))
+        .route(
+            "/control",
+            post(control_handler).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES)),
+        )
         .route("/status", get(status_handler))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            REQUEST_TIMEOUT,
+        ))
         .with_state(state)
 }
 
@@ -184,15 +203,15 @@ async fn index_handler() -> Html<&'static str> {
     Html(include_str!("../web/control.html"))
 }
 
+/// Delegates to `subtle` rather than a hand-rolled accumulator: a
+/// branchless XOR-and-OR loop is the right shape for constant-time
+/// comparison, but nothing stops LLVM from "optimizing" it back into a
+/// short-circuiting comparison since the compiler has no way to know the
+/// timing side-channel matters. `subtle::ConstantTimeEq` uses
+/// `black_box`-style barriers specifically to prevent that.
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = left.len() ^ right.len();
-    let max_len = left.len().max(right.len());
-    for index in 0..max_len {
-        let a = left.get(index).copied().unwrap_or(0);
-        let b = right.get(index).copied().unwrap_or(0);
-        diff |= usize::from(a ^ b);
-    }
-    diff == 0
+    use subtle::ConstantTimeEq;
+    left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
 fn authorize(headers: &HeaderMap, expected_token: &str) -> bool {
@@ -253,11 +272,11 @@ async fn control_handler(
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => {
                     eprintln!("override file clear failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
                 }
                 Err(error) => {
                     eprintln!("override file clear task failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
                 }
             }
         }
@@ -271,7 +290,8 @@ async fn control_handler(
                 match next_window_boundary(&state.display_windows, &state.time_zone, now_utc) {
                     Ok(expires_at) => expires_at,
                     Err(error) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                        eprintln!("next window boundary computation failed: {error}");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
                             .into_response();
                     }
                 };
@@ -291,11 +311,11 @@ async fn control_handler(
                 Ok(Ok(updated)) => Some(updated),
                 Ok(Err(error)) => {
                     eprintln!("override file write failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
                 }
                 Err(error) => {
                     eprintln!("override file write task failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
                 }
             }
         }
@@ -324,7 +344,7 @@ async fn status_handler(State(state): State<RemoteControlState>, headers: Header
             Ok(override_state) => override_state,
             Err(error) => {
                 eprintln!("override file read task failed: {error}");
-                return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
             }
         };
     *state
@@ -732,6 +752,49 @@ mod tests {
             .expect("request must build");
         let response = router.oneshot(request).await.expect("router must respond");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn control_rejects_an_oversized_body_before_it_is_fully_buffered() {
+        let override_path = unique_override_path("oversized-body");
+        let router = remote_control_router(test_state(override_path, "secret-token"));
+        let oversized = format!(
+            "{{\"action\":\"off\",\"padding\":\"{}\"}}",
+            "x".repeat(CONTROL_BODY_LIMIT_BYTES)
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri("/control")
+            .header("authorization", "Bearer secret-token")
+            .header("content-type", "application/json")
+            .body(Body::from(oversized))
+            .expect("request must build");
+        let response = router.oneshot(request).await.expect("router must respond");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn control_returns_a_generic_500_body_not_the_underlying_io_error() {
+        // A directory, not a file: write_override_atomic's rename onto it
+        // fails, giving a real OverrideFileError to render into the
+        // response -- which must not leak its message (e.g. a filesystem
+        // path) to the client.
+        let override_dir = unique_override_path("generic-500-body");
+        std::fs::create_dir_all(&override_dir).expect("setup dir must be created");
+        let router = remote_control_router(test_state(override_dir.clone(), "secret-token"));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/control")
+            .header("authorization", "Bearer secret-token")
+            .header("content-type", "application/json")
+            .body(Body::from("{\"action\":\"off\"}"))
+            .expect("request must build");
+        let response = router.oneshot(request).await.expect("router must respond");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = body_bytes(response).await;
+        assert_eq!(bytes, INTERNAL_ERROR_BODY.as_bytes());
+
+        std::fs::remove_dir_all(&override_dir).ok();
     }
 
     /// Any file in `path`'s parent directory whose name starts with `path`'s
