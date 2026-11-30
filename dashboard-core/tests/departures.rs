@@ -214,7 +214,6 @@ fn parses_the_live_sl_deviations_response_shape() {
     let deviation = &deviations[0];
     assert_eq!(deviation.deviation_case_id, 93075231);
     assert_eq!(deviation.header, "Indragna hållplatser");
-    assert_eq!(deviation.importance_level, 7);
     assert_eq!(deviation.affected_modes, vec![TransitMode::Bus]);
     assert_eq!(
         deviation.publish_from,
@@ -269,7 +268,7 @@ fn active_disruption_overlays_matching_mode_departures_and_skips_expired_ones() 
     let mut board = DeparturesBoard::new();
     let now = datetime!(2026-11-24 21:42:19 UTC);
     board.record_departures_success(9324, departures, now);
-    board.record_deviations_success(9324, deviations);
+    board.record_deviations_success_at(9324, deviations, now);
 
     let station = duvbo(TransitMode::Metro, 10, "stockholm");
     match board.station_state(&station, now) {
@@ -298,7 +297,7 @@ fn disruption_for_a_different_mode_is_not_surfaced() {
     let mut board = DeparturesBoard::new();
     let now = datetime!(2026-11-24 21:42:19 UTC);
     board.record_departures_success(9324, departures, now);
-    board.record_deviations_success(9324, deviations);
+    board.record_deviations_success_at(9324, deviations, now);
 
     let station = duvbo(TransitMode::Metro, 10, "stockholm");
     match board.station_state(&station, now) {
@@ -371,7 +370,6 @@ fn fixture_sources_are_available_behind_the_fixtures_feature() {
     let deviation = RawDeviation {
         deviation_case_id: 1,
         header: "test".to_string(),
-        importance_level: 1,
         publish_from: None,
         publish_upto: None,
         affected_modes: vec![TransitMode::Metro],
@@ -398,7 +396,6 @@ fn undated_deviations_expire_once_their_fetch_exceeds_staleness_threshold() {
     let undated = RawDeviation {
         deviation_case_id: 101,
         header: "Undated warning".to_string(),
-        importance_level: 5,
         publish_from: None,
         publish_upto: None,
         affected_modes: vec![TransitMode::Metro],
@@ -406,7 +403,6 @@ fn undated_deviations_expire_once_their_fetch_exceeds_staleness_threshold() {
     let dated = RawDeviation {
         deviation_case_id: 102,
         header: "Dated warning".to_string(),
-        importance_level: 5,
         publish_from: Some(datetime!(2026-11-24 21:00:00 UTC)),
         publish_upto: Some(datetime!(2026-11-24 22:30:00 UTC)),
         affected_modes: vec![TransitMode::Metro],
@@ -571,7 +567,6 @@ fn shared_site_id_partitions_train_and_tram_by_mode_direction_and_walk_time() {
     let tram_deviation = RawDeviation {
         deviation_case_id: 932501,
         header: "Tvärbanan försenad".to_string(),
-        importance_level: 5,
         publish_from: Some(now - time::Duration::minutes(10)),
         publish_upto: Some(now + time::Duration::hours(1)),
         affected_modes: vec![TransitMode::Tram],

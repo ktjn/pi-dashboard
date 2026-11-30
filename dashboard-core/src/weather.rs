@@ -101,7 +101,11 @@ impl WeatherSnapshotStore {
         Self::default()
     }
 
-    pub fn record_success(&mut self, reading: WeatherReading, _fetched_at: OffsetDateTime) {
+    /// Unlike the other three stores' `record_success`, this takes no
+    /// separate `fetched_at`: a reading's age is always measured from its
+    /// own `observed_at` (Open-Meteo's own reading timestamp), which is
+    /// the authoritative one when the two differ.
+    pub fn record_success(&mut self, reading: WeatherReading) {
         self.last_successful = Some(reading);
     }
 

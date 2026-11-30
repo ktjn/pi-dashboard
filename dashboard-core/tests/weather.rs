@@ -88,8 +88,7 @@ fn panel_is_fresh_immediately_after_a_successful_fetch() {
         precip_probability_pct: 20,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
-    let fetched_at = datetime!(2026-11-24 20:00:00 UTC);
-    store.record_success(reading, fetched_at);
+    store.record_success(reading);
 
     assert_eq!(
         store.state(reading.observed_at),
@@ -101,35 +100,6 @@ fn panel_is_fresh_immediately_after_a_successful_fetch() {
 }
 
 #[test]
-fn fresh_panel_reports_the_age_of_its_last_reading_measured_from_observed_at() {
-    // observed_at and fetched_at deliberately differ: the HTTP call happened
-    // 5 minutes after Open-Meteo's own reading timestamp. Age must be
-    // measured from observed_at, not from fetched_at.
-    let mut store = WeatherSnapshotStore::new();
-    let reading = WeatherReading {
-        temp_c: 1.0,
-        precip_probability_pct: 20,
-        observed_at: datetime!(2026-11-24 20:00:00 UTC),
-    };
-    let fetched_at = datetime!(2026-11-24 20:05:00 UTC);
-    store.record_success(reading, fetched_at);
-
-    let now = datetime!(2026-11-24 20:07:00 UTC);
-
-    match store.state(now) {
-        WeatherPanelState::Fresh {
-            reading: observed,
-            age,
-        } => {
-            assert_eq!(observed, reading);
-            assert_eq!(age, now - reading.observed_at);
-            assert_ne!(age, now - fetched_at);
-        }
-        other => panic!("expected Fresh, got {other:?}"),
-    }
-}
-
-#[test]
 fn a_backward_clock_step_never_reports_a_negative_age() {
     let mut store = WeatherSnapshotStore::new();
     let reading = WeatherReading {
@@ -137,7 +107,7 @@ fn a_backward_clock_step_never_reports_a_negative_age() {
         precip_probability_pct: 20,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
-    store.record_success(reading, reading.observed_at);
+    store.record_success(reading);
 
     let now = datetime!(2026-11-24 19:58:00 UTC);
 
@@ -155,8 +125,7 @@ fn panel_becomes_stale_once_the_reading_exceeds_the_staleness_threshold() {
         precip_probability_pct: 20,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
-    let fetched_at = datetime!(2026-11-24 20:00:00 UTC);
-    store.record_success(reading, fetched_at);
+    store.record_success(reading);
 
     let now = reading.observed_at + WEATHER_STALE_AFTER + time::Duration::seconds(1);
 
@@ -178,7 +147,7 @@ fn clock_keeps_advancing_through_an_hour_boundary_while_the_weather_endpoint_is_
         precip_probability_pct: 5,
         observed_at: datetime!(2026-11-24 23:50:00 UTC),
     };
-    store.record_success(reading, datetime!(2026-11-24 23:50:00 UTC));
+    store.record_success(reading);
 
     // ...and the weather endpoint is now offline.
     let mut offline_source = FixtureWeatherSource::new(vec![Err(WeatherFetchError::MissingData(
@@ -261,7 +230,7 @@ fn snapshot_round_trips_through_json_preserving_fresh_and_stale_age() {
         precip_probability_pct: 40,
         observed_at,
     };
-    store.record_success(reading, observed_at + time::Duration::minutes(2));
+    store.record_success(reading);
 
     let exported = store.export_snapshot().expect("snapshot must exist");
     let json = serde_json::to_string(&exported).expect("must serialize");

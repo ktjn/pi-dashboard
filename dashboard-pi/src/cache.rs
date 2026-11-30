@@ -96,14 +96,11 @@ mod tests {
         CalendarStore,
     ) {
         let mut weather = WeatherSnapshotStore::new();
-        weather.record_success(
-            WeatherReading {
-                temp_c: 4.5,
-                precip_probability_pct: 30,
-                observed_at: now,
-            },
-            now,
-        );
+        weather.record_success(WeatherReading {
+            temp_c: 4.5,
+            precip_probability_pct: 30,
+            observed_at: now,
+        });
 
         let mut departures = DeparturesBoard::new();
         departures.record_departures_success(
@@ -123,7 +120,6 @@ mod tests {
             vec![RawDeviation {
                 deviation_case_id: 42,
                 header: "Minor delay".to_string(),
-                importance_level: 3,
                 publish_from: Some(now - Duration::minutes(5)),
                 publish_upto: Some(now + Duration::hours(1)),
                 affected_modes: vec![TransitMode::Metro],

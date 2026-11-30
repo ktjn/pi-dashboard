@@ -151,7 +151,6 @@ pub struct RawDeparture {
 pub struct RawDeviation {
     pub deviation_case_id: i64,
     pub header: String,
-    pub importance_level: i64,
     pub publish_from: Option<OffsetDateTime>,
     pub publish_upto: Option<OffsetDateTime>,
     pub affected_modes: Vec<TransitMode>,
@@ -255,8 +254,6 @@ struct SlDeviationMessage {
     #[serde(default)]
     publish: Option<SlPublish>,
     #[serde(default)]
-    priority: Option<SlPriority>,
-    #[serde(default)]
     message_variants: Vec<SlMessageVariant>,
     #[serde(default)]
     scope: Option<SlScope>,
@@ -268,12 +265,6 @@ struct SlPublish {
     from: Option<String>,
     #[serde(default)]
     upto: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SlPriority {
-    #[serde(default)]
-    importance_level: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -359,10 +350,6 @@ pub fn parse_sl_deviations_response(json: &str) -> Result<Vec<RawDeviation>, Dep
             Ok(RawDeviation {
                 deviation_case_id: message.deviation_case_id,
                 header,
-                importance_level: message
-                    .priority
-                    .and_then(|priority| priority.importance_level)
-                    .unwrap_or(0),
                 publish_from,
                 publish_upto,
                 affected_modes,
@@ -482,7 +469,6 @@ pub struct CachedSiteDepartures {
 pub struct CachedDeviation {
     pub deviation_case_id: i64,
     pub header: String,
-    pub importance_level: i64,
     pub publish_from_unix: Option<i64>,
     pub publish_upto_unix: Option<i64>,
     pub affected_modes: Vec<TransitMode>,
@@ -523,16 +509,6 @@ impl DeparturesBoard {
             SiteDeparturesSnapshot {
                 departures,
                 fetched_at,
-            },
-        );
-    }
-
-    pub fn record_deviations_success(&mut self, site_id: u32, deviations: Vec<RawDeviation>) {
-        self.deviations.insert(
-            site_id,
-            SiteDeviationsSnapshot {
-                deviations,
-                fetched_at: None,
             },
         );
     }
@@ -587,7 +563,6 @@ impl DeparturesBoard {
                     .map(|raw| CachedDeviation {
                         deviation_case_id: raw.deviation_case_id,
                         header: raw.header.clone(),
-                        importance_level: raw.importance_level,
                         publish_from_unix: raw.publish_from.map(OffsetDateTime::unix_timestamp),
                         publish_upto_unix: raw.publish_upto.map(OffsetDateTime::unix_timestamp),
                         affected_modes: raw.affected_modes.clone(),
@@ -664,7 +639,6 @@ impl DeparturesBoard {
                     Some(RawDeviation {
                         deviation_case_id: raw.deviation_case_id,
                         header: raw.header,
-                        importance_level: raw.importance_level,
                         publish_from,
                         publish_upto,
                         affected_modes: raw.affected_modes,

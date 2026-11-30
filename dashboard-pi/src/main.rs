@@ -26,7 +26,7 @@ use dashboard_core::standings::{
     parse_football_data_standings_response, parse_highlightly_current_season_response,
     parse_highlightly_standings_response,
 };
-use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_fonts};
+use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_sans_font};
 use dashboard_core::touch::{
     DisplayContext, TouchConfig, TouchEffect, TouchMode, TouchState, TouchTarget, apply_touch,
     revert_idle,
@@ -300,7 +300,7 @@ fn spawn_weather_refresh_thread(
                 Ok(reading) => {
                     {
                         let mut guard = store.lock().expect("weather store mutex poisoned");
-                        guard.record_success(reading, OffsetDateTime::now_utc());
+                        guard.record_success(reading);
                     }
                     cache_persister.save();
                 }
@@ -832,7 +832,10 @@ fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
     let bind_address =
         remote_control_bind_address(std::env::var(REMOTE_CONTROL_BIND_ADDRESS_ENV_VAR).ok());
     std::thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
+        // This is a small, bearer-token-gated LAN control server running
+        // on its own dedicated OS thread already - a worker-thread pool
+        // buys it nothing it needs.
+        let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()
         {
@@ -1053,10 +1056,9 @@ async fn main() {
         }
     }
 
-    let (mono_font, sans_font) = load_fonts().expect("vendored fonts must load");
+    let sans_font = load_sans_font().expect("vendored sans font must load");
     let display_font = load_display_font().expect("vendored display font must load");
     let theme = Theme {
-        mono: &mono_font,
         sans: &sans_font,
         display: &display_font,
     };

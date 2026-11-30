@@ -21,7 +21,7 @@ use dashboard_core::standings::{
     FixtureStandingsSource, STANDINGS_STALE_AFTER, StandingsBoard, StandingsPanelState,
     StandingsRotation, StandingsRow, StandingsSource,
 };
-use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_fonts};
+use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_sans_font};
 use dashboard_core::touch::{
     DisplayContext, TouchConfig, TouchEffect, TouchState, apply_touch, revert_idle,
 };
@@ -160,7 +160,6 @@ fn fixture_duvbo_deviations(now: time::OffsetDateTime) -> Vec<RawDeviation> {
     vec![RawDeviation {
         deviation_case_id: 932401,
         header: "Signalfel vid Västra skogen — räkna med 5–10 min förseningar.".to_string(),
-        importance_level: 5,
         publish_from: Some(now - Duration::minutes(15)),
         publish_upto: Some(now + Duration::hours(2)),
         affected_modes: vec![TransitMode::Metro],
@@ -228,18 +227,14 @@ fn refresh_fixture_departures(
     }
 }
 
-fn refresh_fixture_weather(
-    store: &mut WeatherSnapshotStore,
-    observed_at: time::OffsetDateTime,
-    fetched_at: time::OffsetDateTime,
-) {
+fn refresh_fixture_weather(store: &mut WeatherSnapshotStore, observed_at: time::OffsetDateTime) {
     let mut weather_source = FixtureWeatherSource::new(vec![Ok(WeatherReading {
         temp_c: 3.5,
         precip_probability_pct: 45,
         observed_at,
     })]);
     if let Ok(reading) = weather_source.fetch() {
-        store.record_success(reading, fetched_at);
+        store.record_success(reading);
     }
 }
 
@@ -383,7 +378,7 @@ fn apply_panel_refetch(
         }
     }
     if provider == "weather" {
-        refresh_fixture_weather(weather_store, now_utc, now_utc);
+        refresh_fixture_weather(weather_store, now_utc);
         return true;
     }
     if let Some(site_str) = provider.strip_prefix("departures:") {
@@ -419,10 +414,9 @@ fn collect_frame_taps() -> Vec<(f32, f32)> {
 
 #[macroquad::main("pi-dashboard (playground)")]
 async fn main() {
-    let (mono_font, sans_font) = load_fonts().expect("vendored fonts must load");
+    let sans_font = load_sans_font().expect("vendored sans font must load");
     let display_font = load_display_font().expect("vendored display font must load");
     let theme = Theme {
-        mono: &mono_font,
         sans: &sans_font,
         display: &display_font,
     };
@@ -498,7 +492,7 @@ async fn main() {
                 }
                 DemoPhase::Fresh => {
                     if !live::AVAILABLE {
-                        refresh_fixture_weather(&mut weather_store, now_utc, now_utc);
+                        refresh_fixture_weather(&mut weather_store, now_utc);
                         last_weather_refresh = now_utc;
                         refresh_fixture_departures(&mut departures_board, now_utc, now_utc);
                         last_departures_refresh = now_utc;
@@ -511,7 +505,7 @@ async fn main() {
                     if !live::AVAILABLE {
                         let weather_observed_at =
                             now_utc - WEATHER_STALE_AFTER - Duration::minutes(5);
-                        refresh_fixture_weather(&mut weather_store, weather_observed_at, now_utc);
+                        refresh_fixture_weather(&mut weather_store, weather_observed_at);
                         let departures_fetched_at =
                             now_utc - DEPARTURES_STALE_AFTER - Duration::minutes(1);
                         refresh_fixture_departures(
@@ -541,7 +535,7 @@ async fn main() {
             && !live::AVAILABLE
             && now_utc - last_weather_refresh >= PLAYGROUND_WEATHER_REFRESH_INTERVAL
         {
-            refresh_fixture_weather(&mut weather_store, now_utc, now_utc);
+            refresh_fixture_weather(&mut weather_store, now_utc);
             last_weather_refresh = now_utc;
         }
         if phase == DemoPhase::Fresh
@@ -555,7 +549,7 @@ async fn main() {
             let Ok(body) = result else { continue };
             match kind {
                 live::Kind::Weather => match parse_open_meteo_response(&body) {
-                    Ok(reading) => weather_store.record_success(reading, now_utc),
+                    Ok(reading) => weather_store.record_success(reading),
                     Err(error) => {
                         macroquad::logging::warn!("weather parse failed: {error:?}");
                     }
@@ -602,11 +596,9 @@ async fn main() {
             competition_ids.iter().map(|id| id.to_string()).collect(),
             STANDINGS_ROTATION_INTERVAL_SECONDS,
         );
-        let auto_competition_id = if competition_ids.is_empty() {
-            ""
-        } else {
-            standings_rotation.active_competition(now_utc)
-        };
+        // competition_ids always has at least the just-pushed
+        // CALENDAR_PANEL_ID, so it's never actually empty here.
+        let auto_competition_id = standings_rotation.active_competition(now_utc);
 
         let mut weather_state = weather_store.state(now_utc);
         let mut station_states: Vec<DeparturesPanelState> = stations
@@ -733,7 +725,9 @@ async fn main() {
                     daylight.as_ref(),
                     local_civil_now(&clock),
                 )),
-                standings: (!competition_ids.is_empty()).then(|| StandingsRenderContext {
+                // competition_ids always has at least the calendar panel,
+                // so this panel is never actually absent in the playground.
+                standings: Some(StandingsRenderContext {
                     competition_label: active_competition_id,
                     panel_count: competition_ids.len(),
                     active_index: active_competition_index,
@@ -1029,11 +1023,7 @@ mod tests {
         let mut calendar_store = CalendarStore::new();
         let mut live_poller = live::Poller::new(Vec::new());
 
-        refresh_fixture_weather(
-            &mut weather_store,
-            now - WEATHER_STALE_AFTER - Duration::minutes(5),
-            now,
-        );
+        refresh_fixture_weather(&mut weather_store, now - WEATHER_STALE_AFTER - Duration::minutes(5));
         refresh_fixture_departures(
             &mut departures_board,
             now,

@@ -849,8 +849,8 @@ mod tests {
         // `<path>.tmp` name never collides, and a leftover temp file is
         // vacuously absent in a sequential test too. Spawning several
         // concurrent writer threads against the same path is what actually
-        // exercises `tmp_path_for`'s per-call uniqueness (fix 2) and
-        // confirms no staging file is ever left behind once every write has
+        // exercises `tmp_path_for`'s per-call uniqueness and confirms no
+        // staging file is ever left behind once every write has
         // completed - not just that a single write happens to clean up.
         let override_path = unique_override_path("atomic-write-concurrent");
         let writer_count = 8;
@@ -891,11 +891,11 @@ mod tests {
         // `req-override-concurrency`'s companion failure mode to the
         // torn-read test below: this one is about writer-vs-writer
         // collision on the shared staging file, not writer-vs-reader
-        // visibility. Before fix 2, a fixed `<path>.tmp` name let two
-        // concurrent writers interleave as
+        // visibility. A fixed `<path>.tmp` name would let two concurrent
+        // writers interleave as
         // `A:write(tmp) -> B:write(tmp) -> A:rename(tmp->path) ->
-        // B:rename(tmp->path)`, so B's rename failed with ENOENT because
-        // A's rename had already consumed the shared tmp file. Every write
+        // B:rename(tmp->path)`, so B's rename fails with ENOENT because
+        // A's rename already consumed the shared tmp file. Every write
         // across every thread must succeed once each writer's temp file is
         // unique.
         let override_path = unique_override_path("writer-collision");
@@ -1046,8 +1046,8 @@ mod tests {
         const STALE: (bool, bool) = (false, true);
         const UNAVAILABLE: (bool, bool) = (false, false);
 
-        // The bug this fixes: one fresh station alongside one down station
-        // used to report the whole panel as "fresh", hiding the outage.
+        // Worst-case, not best-case: one fresh station alongside one down
+        // station must still surface the outage, not report "fresh".
         assert_eq!(
             group_freshness_label("departures", &[FRESH, UNAVAILABLE]),
             "departures=unavailable"

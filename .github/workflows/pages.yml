@@ -20,11 +20,20 @@ jobs:
         with:
           persist-credentials: false
 
+      # dtolnay/rust-toolchain has no way to read rust-toolchain.toml
+      # itself (its `toolchain:` input must be set explicitly), so the
+      # version is read here instead of duplicating it as a literal.
+      - name: Read Rust toolchain version from rust-toolchain.toml
+        id: toolchain-version
+        run: |
+          version="$(grep -m1 '^channel' rust-toolchain.toml | sed -E 's/channel = "([^"]+)"/\1/')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       # Pinned to a commit, not @master: the action has no version tags, so
       # a floating ref would let an upstream change run unreviewed in CI.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 2026-11-15
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ steps.toolchain-version.outputs.version }}
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
