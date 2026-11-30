@@ -102,16 +102,16 @@ fn fraction_between(
 pub fn daylight_bar(window: &DaylightWindow, now: jiff::civil::DateTime) -> Option<DaylightBar> {
     let sunrise = fraction_between(window.civil_dawn, window.civil_dusk, window.sunrise)?.clamp(0.0, 1.0);
     let sunset = fraction_between(window.civil_dawn, window.civil_dusk, window.sunset)?.clamp(0.0, 1.0);
+    // An out-of-order solar event pairing shouldn't be possible, but
+    // `draw_daylight` clamps `now` into `sunrise..=sunset`, which panics if
+    // `sunrise > sunset`. Rather than silently swap the two (which would
+    // draw a bar lit in the wrong place), treat it the same as any other
+    // unusable window: no bar at all.
+    if sunrise > sunset {
+        return None;
+    }
     let now = fraction_between(window.civil_dawn, window.civil_dusk, now)
         .filter(|fraction| (0.0..=1.0).contains(fraction));
-    // `draw_daylight` clamps `now` into `sunrise..=sunset`, which panics if
-    // `sunrise > sunset` - an out-of-order solar event pairing shouldn't be
-    // possible, but the bar must not crash the whole render if it is.
-    let (sunrise, sunset) = if sunrise <= sunset {
-        (sunrise, sunset)
-    } else {
-        (sunset, sunrise)
-    };
     Some(DaylightBar { sunrise, sunset, now })
 }
 
@@ -1282,14 +1282,13 @@ mod tests {
     }
 
     #[test]
-    fn daylight_bar_swaps_sunrise_and_sunset_instead_of_producing_an_inverted_range() {
+    fn daylight_bar_is_none_for_an_inverted_sunrise_sunset_pairing_instead_of_lying_about_it() {
         let date = jiff::civil::date(2026, 6, 21);
         let mut inverted = window();
         inverted.sunrise = date.at(20, 0, 0, 0);
         inverted.sunset = date.at(4, 0, 0, 0);
 
-        let bar = daylight_bar(&inverted, date.at(12, 0, 0, 0)).unwrap();
-        assert!(bar.sunrise <= bar.sunset);
+        assert_eq!(daylight_bar(&inverted, date.at(12, 0, 0, 0)), None);
     }
 
     #[test]
