@@ -418,7 +418,7 @@ fn revert_idle_preserves_active_refetch_rate_limit_and_prunes_expired_entries() 
 }
 
 #[test]
-fn clear_wake_ends_an_active_wake_window_immediately() {
+fn clear_wake_ends_an_active_wake_window_but_leaves_other_state_untouched() {
     let now = datetime!(2026-11-26 20:00:00 UTC);
     let (woken, _) = apply_touch(
         &TouchState::new(),
@@ -427,16 +427,35 @@ fn clear_wake_ends_an_active_wake_window_immediately() {
         now,
         &ENABLED,
     );
+    let mut woken = woken;
+    woken.football_index = Some(2);
+    woken.expanded_departure = Some("9324:10:Kungsträdgården".to_string());
+    woken
+        .last_refetch_at
+        .insert("weather".to_string(), now);
     assert_eq!(woken.mode, TouchMode::Wake);
     assert!(woken.wake_until.is_some());
 
     let cleared = clear_wake(&woken);
     assert_eq!(cleared.mode, TouchMode::Default);
     assert_eq!(cleared.wake_until, None);
+    assert_eq!(cleared.football_index, woken.football_index);
+    assert_eq!(cleared.expanded_departure, woken.expanded_departure);
+    assert_eq!(cleared.last_input_at, woken.last_input_at);
+    assert_eq!(cleared.last_refetch_at, woken.last_refetch_at);
 }
 
 #[test]
 fn clear_wake_is_a_no_op_outside_an_active_wake_window() {
-    let default_state = TouchState::new();
+    // mode is already Default (not Wake), but every other field is
+    // populated: if clear_wake ever stopped checking `mode` and just
+    // force-reset the whole state, this would catch it.
+    let mut default_state = TouchState::new();
+    default_state.football_index = Some(1);
+    default_state.expanded_departure = Some("9325:40:Stockholm Central".to_string());
+    default_state.last_input_at = Some(datetime!(2026-11-26 20:00:00 UTC));
+    default_state
+        .last_refetch_at
+        .insert("standings:serie-a".to_string(), datetime!(2026-11-26 20:00:00 UTC));
     assert_eq!(clear_wake(&default_state), default_state);
 }
