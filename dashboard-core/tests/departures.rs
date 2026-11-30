@@ -480,6 +480,49 @@ fn snapshot_round_trips_through_json_preserving_departures_deviations_and_stalen
 }
 
 #[test]
+fn departures_within_the_same_displayed_minute_still_sort_by_the_exact_departure_time() {
+    let now = datetime!(2026-11-24 21:42:19 UTC);
+    let mut board = DeparturesBoard::new();
+    // Both round down to the same whole-minute countdown (4), but the raw
+    // API order lists the later one first - a sort keyed on the rounded
+    // minute would leave it there, reporting it as if it departed first.
+    let departures = vec![
+        RawDeparture {
+            destination: "Hjulsta".to_string(),
+            direction: Some("Hjulsta".to_string()),
+            transport_mode: TransitMode::Metro,
+            line_designation: "10".to_string(),
+            scheduled: now + time::Duration::minutes(4) + time::Duration::seconds(50),
+            expected: Some(now + time::Duration::minutes(4) + time::Duration::seconds(50)),
+        },
+        RawDeparture {
+            destination: "Kungsträdgården".to_string(),
+            direction: Some("Kungsträdgården".to_string()),
+            transport_mode: TransitMode::Metro,
+            line_designation: "10".to_string(),
+            scheduled: now + time::Duration::minutes(4) + time::Duration::seconds(10),
+            expected: Some(now + time::Duration::minutes(4) + time::Duration::seconds(10)),
+        },
+    ];
+    board.record_departures_success(9324, departures, now);
+
+    let station = duvbo(TransitMode::Metro, 0, "all");
+    match board.station_state(&station, now) {
+        DeparturesPanelState::Fresh(departures) => {
+            assert_eq!(departures.len(), 2);
+            assert_eq!(departures[0].countdown_min, 4);
+            assert_eq!(departures[1].countdown_min, 4);
+            assert_eq!(
+                departures[0].destination, "Kungsträdgården",
+                "the 4:10 departure must sort before the 4:50 one despite listing after it"
+            );
+            assert_eq!(departures[1].destination, "Hjulsta");
+        }
+        other => panic!("expected Fresh, got {other:?}"),
+    }
+}
+
+#[test]
 fn shared_site_id_partitions_train_and_tram_by_mode_direction_and_walk_time() {
     let now = datetime!(2026-11-24 21:42:19 UTC);
     let departures = vec![

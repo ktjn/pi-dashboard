@@ -691,7 +691,7 @@ impl DeparturesBoard {
             .get(&station.site_id)
             .and_then(|deviations| active_disruption_text(deviations, station.mode, now));
 
-        let mut departures: Vec<Departure> = snapshot
+        let mut departures: Vec<(OffsetDateTime, Departure)> = snapshot
             .departures
             .iter()
             .filter(|raw| raw.transport_mode == station.mode)
@@ -703,17 +703,25 @@ impl DeparturesBoard {
                 }
                 let minutes_to_departure = (actual_departure - now).whole_minutes();
                 let countdown_min = minutes_to_departure - i64::from(station.walk_time_min);
-                Some(Departure {
-                    site_id: station.site_id,
-                    line: raw.line_designation.clone(),
-                    destination: raw.destination.clone(),
-                    countdown_min,
-                    walk_time_min: station.walk_time_min,
-                    disruption: disruption.clone(),
-                })
+                Some((
+                    actual_departure,
+                    Departure {
+                        site_id: station.site_id,
+                        line: raw.line_designation.clone(),
+                        destination: raw.destination.clone(),
+                        countdown_min,
+                        walk_time_min: station.walk_time_min,
+                        disruption: disruption.clone(),
+                    },
+                ))
             })
             .collect();
-        departures.sort_by_key(|departure| departure.countdown_min);
+        // Sorts by the exact departure instant, not the already-rounded
+        // countdown_min: two departures within the same displayed minute
+        // would otherwise tie and keep whatever order the API happened to
+        // return them in, rather than their true chronological order.
+        departures.sort_by_key(|(actual_departure, _)| *actual_departure);
+        let departures: Vec<Departure> = departures.into_iter().map(|(_, d)| d).collect();
 
         // A backward clock step (e.g. an NTP correction) must not surface
         // as a negative age in the UI.

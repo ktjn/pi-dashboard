@@ -188,7 +188,15 @@ pub fn parse_google_calendar_events_response(
                         .max(first);
                     EventWhen::AllDay { first, last }
                 }
-                _ => continue,
+                // Neither a timed nor an all-day shape resolved: per this
+                // function's contract, an unresolvable non-cancelled event
+                // fails the response rather than silently vanishing.
+                _ => {
+                    return Err(CalendarFetchError::MissingData(format!(
+                        "event '{}' has neither a resolvable dateTime nor date",
+                        item.id
+                    )));
+                }
             },
         };
         events.push(CalendarEvent {
@@ -519,6 +527,15 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn rejects_rather_than_silently_drops_an_event_with_neither_a_datetime_nor_a_date() {
+        let json = r#"{"items":[{"id":"a","start":{},"end":{}}]}"#;
+        assert!(matches!(
+            parse_google_calendar_events_response(json),
+            Err(CalendarFetchError::MissingData(_))
+        ));
     }
 
     #[test]

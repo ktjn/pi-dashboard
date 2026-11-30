@@ -56,6 +56,15 @@ fn timestamp_to_julian_day(timestamp: Timestamp) -> f64 {
 }
 
 fn seconds_to_timestamp(total_seconds: f64) -> Result<Timestamp, DaylightError> {
+    // `as i64` on a non-finite float saturates rather than erroring - for
+    // +-infinity that still ends up out of `Timestamp`'s valid range and
+    // fails below, but NaN saturates to 0 and would otherwise silently
+    // resolve to the Unix epoch instead of a reported error.
+    if !total_seconds.is_finite() {
+        return Err(DaylightError::InvalidTimestamp(format!(
+            "{total_seconds} is not a finite number of seconds"
+        )));
+    }
     let whole_seconds_f64 = total_seconds.floor();
     let mut whole_seconds = whole_seconds_f64 as i64;
     let mut nanosecond = ((total_seconds - whole_seconds_f64) * 1e9).round() as i32;
@@ -245,5 +254,21 @@ mod tests {
         let negative =
             seconds_to_timestamp(-0.000_000_000_1).expect("must carry negative overflow");
         assert_eq!(negative, Timestamp::new(0, 0).unwrap());
+    }
+
+    #[test]
+    fn seconds_to_timestamp_rejects_non_finite_input_instead_of_silently_returning_the_epoch() {
+        assert!(matches!(
+            seconds_to_timestamp(f64::NAN),
+            Err(DaylightError::InvalidTimestamp(_))
+        ));
+        assert!(matches!(
+            seconds_to_timestamp(f64::INFINITY),
+            Err(DaylightError::InvalidTimestamp(_))
+        ));
+        assert!(matches!(
+            seconds_to_timestamp(f64::NEG_INFINITY),
+            Err(DaylightError::InvalidTimestamp(_))
+        ));
     }
 }
