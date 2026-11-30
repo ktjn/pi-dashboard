@@ -74,7 +74,8 @@ const DEFAULT_TOUCH_WAKE_FILE_PATH: &str = "touch-wake-until.txt";
 const DASHBOARD_CACHE_PATH_ENV_VAR: &str = "DASHBOARD_CACHE_PATH";
 const DEFAULT_DASHBOARD_CACHE_PATH: &str = "dashboard-cache.json";
 const REMOTE_CONTROL_TOKEN_ENV_VAR: &str = "REMOTE_CONTROL_TOKEN";
-const REMOTE_CONTROL_BIND_ADDRESS: &str = "0.0.0.0:8080";
+const REMOTE_CONTROL_BIND_ADDRESS_ENV_VAR: &str = "REMOTE_CONTROL_BIND_ADDRESS";
+const REMOTE_CONTROL_BIND_ADDRESS_DEFAULT: &str = "0.0.0.0:8080";
 const UPDATE_AGENT_POLL_INTERVAL: StdDuration = StdDuration::from_secs(30 * 60);
 const UPDATE_AGENT_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 const UPDATE_AGENT_LATEST_RELEASE_URL: &str =
@@ -128,8 +129,13 @@ impl CachePersister {
     }
 }
 
+/// Trims the same way `control.html` trims the token before sending it
+/// (`tokenInput.value.trim()`) - an env var with incidental surrounding
+/// whitespace (e.g. from a systemd `EnvironmentFile`) must not become a
+/// token the browser client can never actually match.
 fn parse_remote_control_token(raw: Option<String>) -> Option<String> {
-    raw.filter(|token| !token.trim().is_empty())
+    raw.map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
 }
 
 fn effective_display_power(
@@ -788,7 +794,17 @@ fn spawn_display_power_reconciliation_thread(
     });
 }
 
+/// Lets a deployment bind somewhere other than every interface on 8080
+/// (e.g. a loopback-only address behind a reverse proxy) without a
+/// rebuild; an unset or blank override keeps today's default.
+fn remote_control_bind_address(raw: Option<String>) -> String {
+    raw.filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| REMOTE_CONTROL_BIND_ADDRESS_DEFAULT.to_string())
+}
+
 fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
+    let bind_address =
+        remote_control_bind_address(std::env::var(REMOTE_CONTROL_BIND_ADDRESS_ENV_VAR).ok());
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_io()
@@ -802,7 +818,7 @@ fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
         };
         runtime.block_on(async move {
             let router = remote_control::remote_control_router(state);
-            match tokio::net::TcpListener::bind(REMOTE_CONTROL_BIND_ADDRESS).await {
+            match tokio::net::TcpListener::bind(&bind_address).await {
                 Ok(listener) => {
                     if let Err(error) = axum::serve(listener, router).await {
                         eprintln!("remote-control server failed: {error}");
@@ -1302,6 +1318,31 @@ mod tests {
         assert_eq!(
             parse_remote_control_token(Some("secret-token".to_string())),
             Some("secret-token".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_remote_control_token_trims_surrounding_whitespace_like_the_browser_client_does() {
+        // control.html trims the token before sending it
+        // (`tokenInput.value.trim()`); an env var with incidental
+        // surrounding whitespace must resolve to the same value or the
+        // browser client could never successfully authenticate.
+        assert_eq!(
+            parse_remote_control_token(Some("  secret-token\t\n".to_string())),
+            Some("secret-token".to_string())
+        );
+    }
+
+    #[test]
+    fn remote_control_bind_address_falls_back_to_the_default_when_unset_or_blank() {
+        assert_eq!(remote_control_bind_address(None), REMOTE_CONTROL_BIND_ADDRESS_DEFAULT);
+        assert_eq!(
+            remote_control_bind_address(Some("   ".to_string())),
+            REMOTE_CONTROL_BIND_ADDRESS_DEFAULT
+        );
+        assert_eq!(
+            remote_control_bind_address(Some("127.0.0.1:9000".to_string())),
+            "127.0.0.1:9000"
         );
     }
 

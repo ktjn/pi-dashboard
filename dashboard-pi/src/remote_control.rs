@@ -1341,6 +1341,10 @@ mod tests {
         // must hide the card rather than show a permanent false outage.
         assert!(html.contains("optional: true"));
         assert!(html.contains("!optional || parsed.has(key)"));
+        // A slow refreshStatus() poll resolving after a faster sendAction()
+        // must not overwrite the UI with a stale status report.
+        assert!(html.contains("requestSeq"));
+        assert!(html.contains("latestAppliedSeq"));
     }
 
     #[tokio::test]

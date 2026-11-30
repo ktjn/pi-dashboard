@@ -551,6 +551,13 @@ let pollTimer = null;
 let sessionGeneration = 0;
 let isRefreshing = false;
 let lastFreshnessKey = null;
+// refreshStatus() and sendAction() issue independent requests that can
+// resolve out of order (a slow poll's response can arrive after a
+// faster control action's). Each request claims a sequence number before
+// it's sent, and a response older than the latest one already applied is
+// dropped rather than overwriting the UI with stale data.
+let requestSeq = 0;
+let latestAppliedSeq = 0;
 
 function token() {
   return localStorage.getItem(STORAGE_KEY);
@@ -746,6 +753,7 @@ async function refreshStatus() {
     return;
   }
   const generation = sessionGeneration;
+  const seq = ++requestSeq;
   isRefreshing = true;
   try {
     const response = await authedFetch("/status", undefined, generation);
@@ -757,9 +765,10 @@ async function refreshStatus() {
       return;
     }
     const report = await response.json();
-    if (generation !== sessionGeneration) {
+    if (generation !== sessionGeneration || seq <= latestAppliedSeq) {
       return;
     }
+    latestAppliedSeq = seq;
     setError("");
     renderStatusReport(report);
   } catch (error) {
@@ -781,6 +790,7 @@ async function sendAction(action, triggerButton) {
     return;
   }
   const generation = sessionGeneration;
+  const seq = ++requestSeq;
   const labelMap = {
     on: "Sending Turn On...",
     off: "Sending Turn Off...",
@@ -810,8 +820,11 @@ async function sendAction(action, triggerButton) {
     if (generation !== sessionGeneration) {
       return;
     }
-    setError("");
-    renderStatusReport(report);
+    if (seq > latestAppliedSeq) {
+      latestAppliedSeq = seq;
+      setError("");
+      renderStatusReport(report);
+    }
     nextFeedback = `Applied at ${formatTimestamp(new Date())}`;
   } catch (error) {
     if (generation !== sessionGeneration) {
