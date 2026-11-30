@@ -1001,13 +1001,16 @@ fn draw_calendar(
     );
 
     if matches!(view.state, CalendarPanelState::Unavailable) {
+        // Matches draw_station_card: an actual fetch failure is drawn in
+        // colors.down, distinct from the merely-empty "nothing scheduled"
+        // case below.
         draw_text(
             "calendar unavailable",
             left,
             top + STANDINGS_HEADER_HEIGHT + 48.0,
             theme.sans,
             34,
-            colors.muted,
+            colors.down,
         );
         return;
     }
@@ -1038,13 +1041,18 @@ fn draw_calendar(
         let row_top = top + STANDINGS_HEADER_HEIGHT + slot as f32 * CALENDAR_ROW_HEIGHT;
         let baseline = row_top + 54.0;
         if row.happening_now {
+            // Unlike draw_station_card, this panel draws no background of
+            // its own - it sits directly on colors.background, where
+            // colors.surface (normally a card background) is too close in
+            // lightness to read as a highlight. colors.rule is the
+            // lighter of the two existing non-text tokens.
             fill_rounded_rect(
                 left - 12.0,
                 row_top + 4.0,
                 right - left + 24.0,
                 CALENDAR_ROW_HEIGHT - 8.0,
                 10.0,
-                colors.surface,
+                colors.rule,
             );
         }
         draw_text(&row.day, left, baseline, theme.sans, 32, colors.muted);
@@ -1091,18 +1099,22 @@ fn draw_standings(
     );
 
     if rows.is_empty() {
-        let status = if matches!(state, StandingsPanelState::Unavailable) {
+        let unavailable = matches!(state, StandingsPanelState::Unavailable);
+        let status = if unavailable {
             "standings unavailable"
         } else {
             "no standings"
         };
+        // Matches draw_station_card: an actual fetch failure is drawn in
+        // colors.down, distinct from the merely-empty case.
+        let color = if unavailable { colors.down } else { colors.muted };
         draw_text(
             status,
             left,
             top + STANDINGS_HEADER_HEIGHT + 48.0,
             theme.sans,
             34,
-            colors.muted,
+            color,
         );
         return;
     }
@@ -1140,13 +1152,18 @@ fn draw_standings(
         };
         let row = &rows[index];
         if followed {
+            // Unlike draw_station_card, this panel draws no background of
+            // its own - it sits directly on colors.background, where
+            // colors.surface (normally a card background) is too close in
+            // lightness to read as a highlight. colors.rule is the
+            // lighter of the two existing non-text tokens.
             fill_rounded_rect(
                 left - 12.0,
                 row_y + 2.0,
                 right - left + 24.0,
                 STANDINGS_ROW_HEIGHT - 4.0,
                 10.0,
-                colors.surface,
+                colors.rule,
             );
             fill_rounded_rect(
                 left - 12.0,

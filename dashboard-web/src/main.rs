@@ -316,12 +316,17 @@ fn refresh_fixture_standings_for_competition(
 }
 
 fn fixture_calendar_events(now: time::OffsetDateTime) -> Vec<CalendarEvent> {
-    let today = now.unix_timestamp() / 86_400;
-    let all_day_first = jiff::Timestamp::from_second((today + 3) * 86_400)
+    // "In 3 days" means 3 days from today in the board's own time zone, not
+    // from a UTC day boundary - near midnight in Stockholm (UTC+1/+2) those
+    // disagree on which day "today" even is.
+    let today_stockholm = jiff::Timestamp::from_second(now.unix_timestamp())
         .expect("valid timestamp")
-        .in_tz("UTC")
-        .expect("UTC resolves")
+        .in_tz(STOCKHOLM_TZ)
+        .expect("Stockholm resolves")
         .date();
+    let all_day_first = today_stockholm
+        .checked_add(jiff::Span::new().days(3))
+        .expect("valid date");
     let timed = |id: &str, title: &str, from: Duration, length: Duration| CalendarEvent {
         event_id: id.to_string(),
         title: title.to_string(),
@@ -770,6 +775,25 @@ mod tests {
         assert_eq!(demo_phase(Duration::seconds(224)), DemoPhase::Fresh);
         assert_eq!(demo_phase(Duration::seconds(225)), DemoPhase::Unavailable);
         assert_eq!(demo_phase(Duration::seconds(239)), DemoPhase::Unavailable);
+    }
+
+    #[test]
+    fn fixture_calendar_all_day_event_counts_from_stockholm_today_not_a_utc_day_boundary() {
+        use dashboard_core::calendar::EventWhen;
+
+        // 23:30 UTC in November is already past midnight in Stockholm
+        // (UTC+1): "today" there is the 25th, not the 24th.
+        let now = datetime!(2026-11-24 23:30:00 UTC);
+        let events = fixture_calendar_events(now);
+        let all_day = events
+            .iter()
+            .find_map(|event| match &event.when {
+                EventWhen::AllDay { first, .. } => Some(*first),
+                EventWhen::Timed { .. } => None,
+            })
+            .expect("an all-day event must be present");
+
+        assert_eq!(all_day, jiff::civil::date(2026, 11, 28));
     }
 
     #[test]
