@@ -317,6 +317,72 @@ fn next_boundary_is_dst_correct_across_the_spring_forward_transition() {
 }
 
 #[test]
+fn next_boundary_finds_the_second_fall_back_occurrence_of_a_boundary() {
+    // 2026-10-25 is Europe/Stockholm's fall-back date: civil 02:00-02:59
+    // happens twice (03:00 CEST -> 02:00 CET at UTC 01:00). A window ending
+    // at 02:30 crosses that boundary once per occurrence: first at
+    // 2026-10-25 00:30 UTC (CEST), then again at 01:30 UTC (CET) after the
+    // clock folds back. `now` sits between the fold (01:00 UTC, which
+    // re-enters the window since 02:00 < 02:30) and the second occurrence,
+    // so the correct next boundary is that second occurrence, not a whole
+    // week later because the (Compatible-disambiguated) first occurrence
+    // had already passed.
+    let windows = vec![DisplayWindow {
+        day_type: DayType::Weekend,
+        start: time!(01:00),
+        end: time!(02:30),
+    }];
+    let now_utc = datetime!(2026-10-25 01:15:00 UTC);
+    let boundary = next_window_boundary(&windows, STOCKHOLM_TZ, now_utc)
+        .expect("a boundary must be found within the search horizon");
+    assert_eq!(boundary, datetime!(2026-10-25 01:30:00 UTC));
+}
+
+#[test]
+fn next_boundary_uses_the_real_gap_transition_not_a_shifted_civil_time() {
+    // 2026-03-29 is Europe/Stockholm's spring-forward date: civil clocks
+    // jump 02:00 CET -> 03:00 CEST at 2026-03-29 01:00 UTC, so civil
+    // 02:00-02:59 never happens. A window ending at 02:30 (inside the gap)
+    // actually closes exactly at that gap transition (01:00 UTC), because
+    // the civil clock jumps straight past 02:30 to 03:00. The default
+    // (Compatible) disambiguation of civil 02:30 instead lands on
+    // 01:30 UTC -- 30 minutes late.
+    let windows = vec![DisplayWindow {
+        day_type: DayType::Weekend,
+        start: time!(01:30),
+        end: time!(02:30),
+    }];
+    let now_utc = datetime!(2026-03-29 00:45:00 UTC);
+    let boundary = next_window_boundary(&windows, STOCKHOLM_TZ, now_utc)
+        .expect("a boundary must be found within the search horizon");
+    assert_eq!(boundary, datetime!(2026-03-29 01:00:00 UTC));
+}
+
+#[test]
+fn next_boundary_skips_the_shared_edge_of_adjacent_windows() {
+    // Two adjacent weekday windows share the 09:00 edge; membership is
+    // unbroken across it, so it must not be reported as a boundary. The
+    // real next boundary is the second window's end, 12:00.
+    let windows = vec![
+        DisplayWindow {
+            day_type: DayType::Weekday,
+            start: time!(06:00),
+            end: time!(09:00),
+        },
+        DisplayWindow {
+            day_type: DayType::Weekday,
+            start: time!(09:00),
+            end: time!(12:00),
+        },
+    ];
+    // 2026-11-24 is a Tuesday; Stockholm is UTC+1 in November.
+    let now_utc = datetime!(2026-11-24 06:00:00 UTC);
+    let boundary = next_window_boundary(&windows, STOCKHOLM_TZ, now_utc)
+        .expect("a boundary must be found within the search horizon");
+    assert_eq!(boundary, datetime!(2026-11-24 11:00:00 UTC));
+}
+
+#[test]
 fn next_boundary_rejects_an_unrecognized_time_zone_without_panicking() {
     let now_utc = datetime!(2026-11-24 05:30:00 UTC);
     let error = next_window_boundary(&weekday_windows(), "Not/AZone", now_utc).unwrap_err();

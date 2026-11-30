@@ -362,9 +362,20 @@ fn apply_panel_refetch(
     weather_store: &mut WeatherSnapshotStore,
     departures_board: &mut DeparturesBoard,
     standings_board: &mut StandingsBoard,
+    calendar_store: &mut CalendarStore,
+    live_poller: &mut live::Poller,
 ) -> bool {
-    if live::AVAILABLE && (provider == "weather" || provider.starts_with("departures:")) {
-        return false;
+    if live::AVAILABLE {
+        if provider == "weather" {
+            live_poller.request_refetch(&live::Kind::Weather);
+            return true;
+        }
+        if let Some(site_str) = provider.strip_prefix("departures:") {
+            return site_str.parse::<u32>().is_ok_and(|site_id| {
+                live_poller.request_refetch(&live::Kind::Departures(site_id));
+                true
+            });
+        }
     }
     if provider == "weather" {
         refresh_fixture_weather(weather_store, now_utc, now_utc);
@@ -374,6 +385,12 @@ fn apply_panel_refetch(
         return site_str.parse::<u32>().is_ok_and(|site_id| {
             refresh_fixture_departures_for_site(departures_board, site_id, now_utc, now_utc)
         });
+    }
+    // The calendar panel is always fixture-driven, even when live:: AVAILABLE,
+    // since it needs credentials the playground never has.
+    if provider == CALENDAR_PANEL_ID {
+        calendar_store.record_success(fixture_calendar_events(now_utc), now_utc);
+        return true;
     }
     if let Some(competition_id) = provider.strip_prefix("standings:") {
         return refresh_fixture_standings_for_competition(standings_board, competition_id, now_utc);
@@ -639,6 +656,8 @@ async fn main() {
                             &mut weather_store,
                             &mut departures_board,
                             &mut standings_board,
+                            &mut calendar_store,
+                            &mut live_poller,
                         );
                     }
                 }
@@ -731,6 +750,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dashboard_core::calendar::CalendarPanelState;
     use time::macros::datetime;
 
     #[test]
@@ -976,6 +996,8 @@ mod tests {
         let mut weather_store = WeatherSnapshotStore::new();
         let mut departures_board = DeparturesBoard::new();
         let mut standings_board = StandingsBoard::new();
+        let mut calendar_store = CalendarStore::new();
+        let mut live_poller = live::Poller::new(Vec::new());
 
         refresh_fixture_weather(
             &mut weather_store,
@@ -1004,6 +1026,8 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut calendar_store,
+            &mut live_poller,
         ));
         assert!(matches!(
             weather_store.state(now),
@@ -1020,6 +1044,8 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut calendar_store,
+            &mut live_poller,
         ));
         assert!(matches!(
             departures_board.station_state(&duvbo, now),
@@ -1040,6 +1066,8 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut calendar_store,
+            &mut live_poller,
         ));
         assert!(matches!(
             departures_board.station_state(&sundbyberg_train, now),
@@ -1060,6 +1088,8 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut calendar_store,
+            &mut live_poller,
         ));
         assert!(matches!(
             standings_board.competition_state(ALLSVENSKAN_ID, now),
@@ -1076,10 +1106,27 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut calendar_store,
+            &mut live_poller,
         ));
         assert!(matches!(
             standings_board.competition_state(SERIE_A_ID, now),
             StandingsPanelState::Fresh(_)
+        ));
+
+        assert_eq!(calendar_store.state(now), CalendarPanelState::Unavailable);
+        assert!(apply_panel_refetch(
+            CALENDAR_PANEL_ID,
+            now,
+            &mut weather_store,
+            &mut departures_board,
+            &mut standings_board,
+            &mut calendar_store,
+            &mut live_poller,
+        ));
+        assert!(matches!(
+            calendar_store.state(now),
+            CalendarPanelState::Fresh(_)
         ));
 
         assert!(!apply_panel_refetch(
@@ -1088,6 +1135,8 @@ mod tests {
             &mut weather_store,
             &mut departures_board,
             &mut standings_board,
+            &mut calendar_store,
+            &mut live_poller,
         ));
     }
 }

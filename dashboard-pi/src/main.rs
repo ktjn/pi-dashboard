@@ -158,12 +158,14 @@ fn notify_all_departures(departures_wakes: &HashMap<u32, WakeSignal>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_touch_effects(
     effects: &[TouchEffect],
     power_wake: &WakeSignal,
     weather_wake: &WakeSignal,
     departures_wakes: &HashMap<u32, WakeSignal>,
     standings_wakes: &HashMap<String, WakeSignal>,
+    calendar_wake: &WakeSignal,
 ) {
     for effect in effects {
         match effect {
@@ -180,6 +182,8 @@ fn dispatch_touch_effects(
                     {
                         signal.notify();
                     }
+                } else if provider == CALENDAR_PANEL_ID {
+                    calendar_wake.notify();
                 } else if provider == "standings" {
                     for signal in standings_wakes.values() {
                         signal.notify();
@@ -198,6 +202,7 @@ fn spawn_calendar_poll_thread(
     calendar: CalendarConfig,
     store: Arc<Mutex<CalendarStore>>,
     cache_persister: CachePersister,
+    wake_signal: WakeSignal,
 ) {
     std::thread::spawn(move || {
         let mut source = GoogleCalendarSource::new(calendar.credential_ref.clone());
@@ -213,7 +218,7 @@ fn spawn_calendar_poll_thread(
                 // Never log event content; the error text carries none.
                 Err(error) => eprintln!("calendar fetch failed: {error}"),
             }
-            std::thread::sleep(CALENDAR_POLL_INTERVAL);
+            wake_signal.wait_timeout(CALENDAR_POLL_INTERVAL);
         }
     });
 }
@@ -880,12 +885,14 @@ async fn main() {
         .iter()
         .map(|competition| (competition.id.clone(), WakeSignal::new()))
         .collect();
+    let calendar_wake = WakeSignal::new();
 
     if let Some(calendar) = board_config.calendar.clone() {
         spawn_calendar_poll_thread(
             calendar,
             Arc::clone(&calendar_store),
             cache_persister.clone(),
+            calendar_wake.clone(),
         );
     }
 
@@ -938,7 +945,9 @@ async fn main() {
                 expected_token: Arc::new(expected_token),
                 override_path: Arc::clone(&override_path),
                 override_cache: Arc::clone(&override_cache),
+                override_write_lock: Arc::new(Mutex::new(())),
                 touch_state: Arc::clone(&touch_state),
+                power_wake: power_wake.clone(),
                 now: Arc::new(OffsetDateTime::now_utc),
                 time_zone: Arc::new(board_config.time_zone.clone()),
                 display_windows: Arc::new(board_config.display_windows.clone()),
@@ -1026,6 +1035,7 @@ async fn main() {
                     &weather_wake,
                     &departures_wakes,
                     &standings_wakes,
+                    &calendar_wake,
                 );
                 power_on = effective_display_power(display_state, &current_touch, now_utc);
             }
@@ -1151,6 +1161,7 @@ async fn main() {
                                 &weather_wake,
                                 &departures_wakes,
                                 &standings_wakes,
+                                &calendar_wake,
                             );
                             touched = true;
                         }
@@ -1294,6 +1305,7 @@ mod tests {
         let dep_9324 = WakeSignal::new();
         let dep_9325 = WakeSignal::new();
         let standings_sa = WakeSignal::new();
+        let calendar_wake = WakeSignal::new();
 
         let mut departures_wakes = HashMap::new();
         departures_wakes.insert(9324, dep_9324.clone());
@@ -1307,12 +1319,14 @@ mod tests {
         let d1 = dep_9324.clone();
         let d2 = dep_9325.clone();
         let sw = standings_sa.clone();
+        let cw = calendar_wake.clone();
 
         let h_power = std::thread::spawn(move || pw.wait_timeout(StdDuration::from_secs(2)));
         let h_weather = std::thread::spawn(move || ww.wait_timeout(StdDuration::from_secs(2)));
         let h_dep1 = std::thread::spawn(move || d1.wait_timeout(StdDuration::from_secs(2)));
         let h_dep2 = std::thread::spawn(move || d2.wait_timeout(StdDuration::from_millis(80)));
         let h_standings = std::thread::spawn(move || sw.wait_timeout(StdDuration::from_secs(2)));
+        let h_calendar = std::thread::spawn(move || cw.wait_timeout(StdDuration::from_secs(2)));
 
         std::thread::sleep(StdDuration::from_millis(20));
 
@@ -1328,16 +1342,21 @@ mod tests {
                 TouchEffect::RequestPanelRefetch {
                     provider: "standings:serie-a".to_string(),
                 },
+                TouchEffect::RequestPanelRefetch {
+                    provider: CALENDAR_PANEL_ID.to_string(),
+                },
             ],
             &power_wake,
             &weather_wake,
             &departures_wakes,
             &standings_wakes,
+            &calendar_wake,
         );
 
         assert!(h_power.join().expect("thread must not panic"));
         assert!(h_weather.join().expect("thread must not panic"));
         assert!(h_dep1.join().expect("thread must not panic"));
+        assert!(h_calendar.join().expect("thread must not panic"));
         assert!(!h_dep2.join().expect("thread must not panic"));
         assert!(h_standings.join().expect("thread must not panic"));
     }
@@ -1367,6 +1386,7 @@ mod tests {
             &weather_wake,
             &departures_wakes,
             &standings_wakes,
+            &WakeSignal::new(),
         );
 
         assert!(h1.join().expect("thread must not panic"));

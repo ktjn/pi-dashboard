@@ -163,12 +163,18 @@ pub fn daylight_window(
     let start_jd = timestamp_to_julian_day(query_start);
     let end_jd = timestamp_to_julian_day(query_end);
 
-    let noon_timestamp = date
+    // Only a rough reference point for picking the right day's transit
+    // below, not the value `pick_bracketing_pair` actually brackets around:
+    // at high latitudes / far west of the time-zone meridian, true solar
+    // noon can be well off civil noon, and bracketing against civil noon
+    // directly can pick the wrong rise/set pair (even pairing yesterday's
+    // sunrise with today's sunset).
+    let approx_noon_timestamp = date
         .at(12, 0, 0, 0)
         .in_tz(time_zone)
         .map_err(|_| DaylightError::UnknownTimeZone(time_zone.to_string()))?
         .timestamp();
-    let noon_jd = timestamp_to_julian_day(noon_timestamp);
+    let approx_noon_jd = timestamp_to_julian_day(approx_noon_timestamp);
 
     let delta_t = solar_positioning::delta_t::estimate(f64::from(date.year()))
         .map_err(|error| DaylightError::Computation(error.to_string()))?;
@@ -184,6 +190,16 @@ pub fn daylight_window(
     let twilight_events = events
         .for_interval_from_julian(start_jd, end_jd, location, delta_t, Horizon::CivilTwilight)
         .map_err(|error| DaylightError::Computation(error.to_string()))?;
+
+    // The actual upper meridian transit (true solar noon) nearest the civil
+    // reference point, independent of horizon -- `sun_events.transits` and
+    // `twilight_events.transits` are the same instants.
+    let noon_jd = sun_events
+        .transits
+        .iter()
+        .copied()
+        .min_by(|a, b| (a - approx_noon_jd).abs().total_cmp(&(b - approx_noon_jd).abs()))
+        .unwrap_or(approx_noon_jd);
 
     let (sunrise_jd, sunset_jd) = pick_bracketing_pair(
         &sun_events.rises,

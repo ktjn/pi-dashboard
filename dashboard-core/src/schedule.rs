@@ -85,6 +85,57 @@ const BOUNDARY_SEARCH_HORIZON_DAYS: i32 = 8;
 /// `override_expires_at_next_schedule_boundary` invariant uses this to give
 /// a manual override a real, bounded lifetime: it must clear itself at the
 /// next boundary, not persist forever.
+/// Resolves a window's `start`/`end` civil time on `date` to the real UTC
+/// instant(s) it corresponds to, handling a fold the default (`Compatible`)
+/// disambiguation `in_tz` uses gets wrong for this purpose: during a
+/// **fold** (fall-back), the civil time occurs *twice*, and `Compatible`
+/// silently keeps only the earlier occurrence, so the second real crossing
+/// of this boundary is missed entirely. Returns both instants for a fold.
+///
+/// During a **gap** (spring-forward), the civil time never occurs at all,
+/// so there is no boundary instant to report here; any resulting state
+/// change happens at the gap's transition instant itself and is caught by
+/// the separate time-zone-transition scan in `next_window_boundary`
+/// instead (see there for why that scan exists independently of this
+/// per-window-boundary resolution).
+fn resolve_boundary_instants(
+    tz: &jiff::tz::TimeZone,
+    date: jiff::civil::Date,
+    boundary_time: Time,
+) -> Result<Vec<Timestamp>, ScheduleError> {
+    let civil_time = jiff::civil::Time::new(
+        boundary_time.hour() as i8,
+        boundary_time.minute() as i8,
+        boundary_time.second() as i8,
+        0,
+    )
+    .map_err(|error| ScheduleError::InvalidTimestamp(error.to_string()))?;
+    let civil_datetime = jiff::civil::DateTime::from_parts(date, civil_time);
+    let ambiguous = tz.to_ambiguous_zoned_datetime(civil_datetime);
+
+    match ambiguous.offset() {
+        jiff::tz::AmbiguousOffset::Unambiguous { .. } => Ok(vec![
+            ambiguous
+                .compatible()
+                .map_err(|error| ScheduleError::InvalidTimestamp(error.to_string()))?
+                .timestamp(),
+        ]),
+        jiff::tz::AmbiguousOffset::Fold { .. } => {
+            let earlier = ambiguous
+                .clone()
+                .earlier()
+                .map_err(|error| ScheduleError::InvalidTimestamp(error.to_string()))?
+                .timestamp();
+            let later = ambiguous
+                .later()
+                .map_err(|error| ScheduleError::InvalidTimestamp(error.to_string()))?
+                .timestamp();
+            Ok(vec![earlier, later])
+        }
+        jiff::tz::AmbiguousOffset::Gap { .. } => Ok(Vec::new()),
+    }
+}
+
 pub fn next_window_boundary(
     windows: &[DisplayWindow],
     time_zone: &str,
@@ -98,8 +149,40 @@ pub fn next_window_boundary(
         .in_tz(time_zone)
         .map_err(|_| ScheduleError::UnknownTimeZone(time_zone.to_string()))?;
     let today = zoned_now.date();
+    let tz = jiff::tz::TimeZone::get(time_zone)
+        .map_err(|_| ScheduleError::UnknownTimeZone(time_zone.to_string()))?;
+
+    let horizon_end = today
+        .checked_add(jiff::Span::new().days(BOUNDARY_SEARCH_HORIZON_DAYS))
+        .map_err(|error| ScheduleError::InvalidTimestamp(error.to_string()))?
+        .at(0, 0, 0, 0)
+        .in_tz(time_zone)
+        .map_err(|_| ScheduleError::UnknownTimeZone(time_zone.to_string()))?
+        .timestamp();
 
     let mut earliest: Option<OffsetDateTime> = None;
+    let mut consider = |instant: Timestamp| -> Result<(), ScheduleError> {
+        let instant_utc = OffsetDateTime::from_unix_timestamp(instant.as_second())
+            .map_err(|error| ScheduleError::InvalidTimestamp(error.to_string()))?;
+
+        // Adjacent/overlapping windows can share an edge (e.g.
+        // [06:00,09:00) and [09:00,12:00)) that is a candidate `start`/`end`
+        // for one of them but not a real state change: membership across
+        // the two is unbroken. Only accept instants where the schedule's
+        // actual in/out state differs just before and at-or-after it.
+        let before = instant_utc - time::Duration::seconds(1);
+        let changes_state = is_within_display_window(windows, time_zone, before)?
+            != is_within_display_window(windows, time_zone, instant_utc)?;
+
+        if changes_state
+            && instant_utc > now_utc
+            && earliest.is_none_or(|current| instant_utc < current)
+        {
+            earliest = Some(instant_utc);
+        }
+        Ok(())
+    };
+
     for day_offset in 0..BOUNDARY_SEARCH_HORIZON_DAYS {
         let date = today
             .checked_add(jiff::Span::new().days(day_offset))
@@ -108,27 +191,25 @@ pub fn next_window_boundary(
 
         for window in windows.iter().filter(|window| window.day_type == day_type) {
             for boundary_time in [window.start, window.end] {
-                let civil_time = jiff::civil::Time::new(
-                    boundary_time.hour() as i8,
-                    boundary_time.minute() as i8,
-                    boundary_time.second() as i8,
-                    0,
-                )
-                .map_err(|error| ScheduleError::InvalidTimestamp(error.to_string()))?;
-                let civil_datetime = jiff::civil::DateTime::from_parts(date, civil_time);
-                let zoned_boundary = civil_datetime
-                    .in_tz(time_zone)
-                    .map_err(|_| ScheduleError::UnknownTimeZone(time_zone.to_string()))?;
-                let boundary_instant = zoned_boundary.timestamp();
-                let boundary_utc =
-                    OffsetDateTime::from_unix_timestamp(boundary_instant.as_second())
-                        .map_err(|error| ScheduleError::InvalidTimestamp(error.to_string()))?;
-
-                if boundary_utc > now_utc && earliest.is_none_or(|current| boundary_utc < current) {
-                    earliest = Some(boundary_utc);
+                for boundary_instant in resolve_boundary_instants(&tz, date, boundary_time)? {
+                    consider(boundary_instant)?;
                 }
             }
         }
+    }
+
+    // A DST transition itself can flip is_within_display_window's result
+    // even when it falls inside a window rather than exactly on a
+    // configured start/end (e.g. a fall-back that jumps the civil clock
+    // backward across a boundary, or a spring-forward gap that jumps it
+    // forward past one) -- scanned independently of any window's
+    // boundaries, which the loop above resolves assuming the civil time in
+    // question is itself one of `window.start`/`window.end`.
+    for transition in tz.following(timestamp) {
+        if transition.timestamp() >= horizon_end {
+            break;
+        }
+        consider(transition.timestamp())?;
     }
 
     earliest.ok_or(ScheduleError::NoUpcomingBoundary)

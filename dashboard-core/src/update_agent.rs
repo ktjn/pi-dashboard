@@ -115,14 +115,27 @@ pub fn parse_github_latest_release(json: &str) -> Result<ReleaseAssets, ReleaseC
     })
 }
 
+/// A SHA-256 digest is exactly 64 hex characters; rejects anything else
+/// (garbage, truncated downloads, or the empty string) rather than letting
+/// it reach `stage_if_digest_matches` as a token that merely happens to
+/// equal another malformed token.
+fn is_well_formed_sha256_hex(candidate: &str) -> bool {
+    candidate.len() == 64 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Extracts the hex digest out of a `sha256sum`-style line (`<hex>  <filename>`
 /// or just `<hex>`), matching how `ci.yml` writes the `.sha256` asset.
 pub fn parse_sha256sum_digest(contents: &str) -> Result<String, ReleaseCheckError> {
-    contents
+    let token = contents
         .split_whitespace()
         .next()
-        .map(str::to_string)
-        .ok_or_else(|| ReleaseCheckError::InvalidJson("digest file is empty".to_string()))
+        .ok_or_else(|| ReleaseCheckError::InvalidJson("digest file is empty".to_string()))?;
+    if !is_well_formed_sha256_hex(token) {
+        return Err(ReleaseCheckError::InvalidJson(format!(
+            "'{token}' is not a 64-character hex sha256 digest"
+        )));
+    }
+    Ok(token.to_ascii_lowercase())
 }
 
 /// What a poll of the Releases API should do next. No I/O happens inside
@@ -193,14 +206,25 @@ pub enum DigestOutcome {
 /// staged or activated - the candidate is dropped entirely rather than left
 /// half-recorded, so a later poll re-stages it from scratch instead of
 /// treating it as already seen.
+///
+/// Hex digests are compared case-insensitively (SHA-256 hex has no
+/// canonical case) and only ever "match" if both are well-formed 64-char
+/// hex -- two malformed or empty strings are never treated as equal.
+/// Staging also requires `state.candidate_version` to already be set: a
+/// caller invoking this with no candidate in flight is a logic error, not
+/// a result worth recording as `Staged`.
 pub fn stage_if_digest_matches(
     state: &UpdateAgentState,
     published_digest: &str,
     downloaded_digest: &str,
 ) -> (UpdateAgentState, DigestOutcome) {
     let mut next = state.clone();
-    if published_digest == downloaded_digest {
-        next.candidate_digest = Some(published_digest.to_string());
+    let verified = state.candidate_version.is_some()
+        && is_well_formed_sha256_hex(published_digest)
+        && is_well_formed_sha256_hex(downloaded_digest)
+        && published_digest.eq_ignore_ascii_case(downloaded_digest);
+    if verified {
+        next.candidate_digest = Some(published_digest.to_ascii_lowercase());
         next.status = UpdateAgentStatus::Staged;
         (next, DigestOutcome::Verified)
     } else {

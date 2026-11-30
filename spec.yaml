@@ -80,7 +80,7 @@ capabilities:
     preconditions: [fixture_data_available]
     postconditions: [playground_deployed]
     invariants: [no_real_credentials_required]
-    failure_modes: [deploy_failed]
+    failure_modes: [deploy_failed, live_fetch_unavailable, live_fetch_failed]
 
 components:
   - id: dashboard-core
@@ -159,9 +159,9 @@ components:
     owner: homelab
     provides: [preview-playground]
     owns_data: []
-    source_paths: [.github/workflows/pages.yml, dashboard-web/src/main.rs, dashboard-web/web]
-    test_paths: [dashboard-web/src/main.rs]
-    formal_assessment: { applies: false, rationale: "Static fixture-driven demo build with a scripted timeline; no concurrency, external credentials, or safety-critical behavior." }
+    source_paths: [.github/workflows/pages.yml, dashboard-web/src/main.rs, dashboard-web/src/live.rs, dashboard-web/web]
+    test_paths: [dashboard-web/src/main.rs, dashboard-web/src/live.rs]
+    formal_assessment: { applies: false, rationale: "Scripted demo timeline over fixture data, plus live keyless polling of SL and Open-Meteo through the shared parsers; no concurrency, external credentials, or safety-critical behavior." }
 
 data_models:
   - id: departure

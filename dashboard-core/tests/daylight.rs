@@ -239,6 +239,25 @@ fn daylight_duration_is_never_negative_at_a_far_west_of_meridian_high_latitude_s
 }
 
 #[test]
+fn bracketing_uses_true_solar_noon_not_civil_noon_near_the_winter_solstice() {
+    // Nome, Alaska: longitude -165.4 is far enough west of the
+    // America/Nome meridian, combined with the short winter daylight
+    // window, that bracketing against *civil* noon instead of true solar
+    // noon mis-paired the previous day's sunrise with today's sunset --
+    // confirmed by probing this exact date/location against the
+    // pre-fix bracketing logic, which reported a >27-hour span with
+    // `sunrise.date() != sunset.date()`.
+    let window = daylight_window("America/Nome", 64.5, -165.4, date(2026, 12, 21))
+        .expect("solar calculation must succeed for a valid date/location");
+    let duration = window.daylight_duration().expect("must compute");
+
+    assert!(window.sunset > window.sunrise);
+    assert!(duration.get_hours() < 24, "daylight span must not exceed a single day");
+    assert_eq!(window.sunrise.date(), window.date);
+    assert_eq!(window.sunset.date(), window.date);
+}
+
+#[test]
 fn daylight_duration_uses_utc_instants_across_dst_transitions() {
     let day = date(2026, 3, 29);
     let spring_forward = DaylightWindow {
