@@ -252,7 +252,20 @@ pub fn format_expanded_departure_detail(
     let full_disruption = selected
         .iter()
         .find_map(|departure| departure.disruption.clone());
-    let upcoming = selected
+
+    // Matches `group_departures`: a rider expanding this row wants to see
+    // what they can still catch, not departures already gone. Falls back
+    // to the raw list if every match is `TooLate`, same as there.
+    let catchable: Vec<&&Departure> = selected
+        .iter()
+        .filter(|departure| countdown_tone(departure.countdown_min) != CountdownTone::TooLate)
+        .collect();
+    let upcoming_source: Vec<&Departure> = if catchable.is_empty() {
+        selected.clone()
+    } else {
+        catchable.into_iter().copied().collect()
+    };
+    let upcoming = upcoming_source
         .iter()
         .take(3)
         .map(|departure| format_countdown(departure.countdown_min))
@@ -864,41 +877,46 @@ pub fn compute_dashboard_layout(
         panel_count: standings_panel_count,
         current_index: standings_current_index,
     };
-    if standings_is_stale {
-        hit_regions.push(DashboardHitRegion {
-            rect: HitRect {
-                x: 0.0,
-                y: standings_top,
-                width: screen_width,
-                height: STANDINGS_HEADER_HEIGHT,
-            },
-            target: TouchTarget::StalePanel {
-                provider: if active_competition_id == CALENDAR_PANEL_ID {
-                    CALENDAR_PANEL_ID.to_string()
-                } else {
-                    format!("standings:{active_competition_id}")
+    // `standings_panel_count == 0` means neither a competition nor the
+    // calendar has a panel to show, so `render_flat_dashboard` draws
+    // nothing in this area at all - no hit region belongs over blank space.
+    if standings_panel_count > 0 {
+        if standings_is_stale {
+            hit_regions.push(DashboardHitRegion {
+                rect: HitRect {
+                    x: 0.0,
+                    y: standings_top,
+                    width: screen_width,
+                    height: STANDINGS_HEADER_HEIGHT,
                 },
-            },
-        });
-        hit_regions.push(DashboardHitRegion {
-            rect: HitRect {
-                x: 0.0,
-                y: standings_top + STANDINGS_HEADER_HEIGHT,
-                width: screen_width,
-                height: STANDINGS_BODY_HEIGHT,
-            },
-            target: football_target,
-        });
-    } else {
-        hit_regions.push(DashboardHitRegion {
-            rect: HitRect {
-                x: 0.0,
-                y: standings_top,
-                width: screen_width,
-                height: STANDINGS_HEADER_HEIGHT + STANDINGS_BODY_HEIGHT,
-            },
-            target: football_target,
-        });
+                target: TouchTarget::StalePanel {
+                    provider: if active_competition_id == CALENDAR_PANEL_ID {
+                        CALENDAR_PANEL_ID.to_string()
+                    } else {
+                        format!("standings:{active_competition_id}")
+                    },
+                },
+            });
+            hit_regions.push(DashboardHitRegion {
+                rect: HitRect {
+                    x: 0.0,
+                    y: standings_top + STANDINGS_HEADER_HEIGHT,
+                    width: screen_width,
+                    height: STANDINGS_BODY_HEIGHT,
+                },
+                target: football_target,
+            });
+        } else {
+            hit_regions.push(DashboardHitRegion {
+                rect: HitRect {
+                    x: 0.0,
+                    y: standings_top,
+                    width: screen_width,
+                    height: STANDINGS_HEADER_HEIGHT + STANDINGS_BODY_HEIGHT,
+                },
+                target: football_target,
+            });
+        }
     }
 
     DashboardLayout {
@@ -1272,6 +1290,63 @@ mod tests {
                 "Gå om 24 min".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn expanded_departure_detail_upcoming_skips_already_missed_departures() {
+        use crate::departures::Departure;
+
+        let state = DeparturesPanelState::Fresh(vec![
+            Departure {
+                site_id: 9324,
+                line: "10".to_string(),
+                destination: "Kungsträdgården".to_string(),
+                countdown_min: -5,
+                walk_time_min: 10,
+                disruption: None,
+            },
+            Departure {
+                site_id: 9324,
+                line: "10".to_string(),
+                destination: "Kungsträdgården".to_string(),
+                countdown_min: 4,
+                walk_time_min: 10,
+                disruption: None,
+            },
+            Departure {
+                site_id: 9324,
+                line: "10".to_string(),
+                destination: "Kungsträdgården".to_string(),
+                countdown_min: 14,
+                walk_time_min: 10,
+                disruption: None,
+            },
+        ]);
+
+        let detail = format_expanded_departure_detail(&state, "9324:10:Kungsträdgården")
+            .expect("detail present");
+        assert_eq!(
+            detail.upcoming,
+            vec!["Gå om 4 min".to_string(), "Gå om 14 min".to_string()]
+        );
+    }
+
+    #[test]
+    fn expanded_departure_detail_upcoming_falls_back_to_too_late_entries_if_none_are_catchable() {
+        use crate::departures::Departure;
+
+        let state = DeparturesPanelState::Fresh(vec![Departure {
+            site_id: 9324,
+            line: "10".to_string(),
+            destination: "Kungsträdgården".to_string(),
+            countdown_min: -5,
+            walk_time_min: 10,
+            disruption: None,
+        }]);
+
+        let detail = format_expanded_departure_detail(&state, "9324:10:Kungsträdgården")
+            .expect("detail present");
+        assert_eq!(detail.upcoming, vec!["För sent".to_string()]);
     }
 
     #[test]
