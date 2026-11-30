@@ -63,11 +63,42 @@ pub fn wlr_randr_args(output: &str, on: bool) -> [String; 3] {
     ]
 }
 
+/// A hung `wlr-randr` (e.g. a frozen Wayland compositor) must not be able to
+/// block the display-power reconciliation thread forever.
+const WLR_RANDR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Polls `child` for up to `timeout`, killing it if it hasn't exited by
+/// then. `std::process::Command` has no built-in timeout, so this spawns
+/// and waits manually instead of using `.status()`, which blocks
+/// unconditionally until the child exits.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("process did not exit within {timeout:?}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl DisplayPowerControl for WlrRandrDisplayPowerControl {
     fn set_power(&mut self, on: bool) -> Result<(), DisplayPowerError> {
-        let status = Command::new("wlr-randr")
+        let mut child = Command::new("wlr-randr")
             .args(wlr_randr_args(&self.output, on))
-            .status()
+            .spawn()
+            .map_err(|error| DisplayPowerError::BacklightControlUnavailable(error.to_string()))?;
+        let status = wait_with_timeout(&mut child, WLR_RANDR_TIMEOUT)
             .map_err(|error| DisplayPowerError::BacklightControlUnavailable(error.to_string()))?;
         if !status.success() {
             return Err(DisplayPowerError::BacklightControlUnavailable(format!(
@@ -166,6 +197,51 @@ mod tests {
             wlr_randr_args("HDMI-A-1", false),
             ["--output", "HDMI-A-1", "--off"]
         );
+    }
+
+    fn quick_exit_command() -> Command {
+        if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "exit 0"]);
+            command
+        } else {
+            Command::new("true")
+        }
+    }
+
+    fn sleep_command(seconds: u64) -> Command {
+        if cfg!(windows) {
+            let mut command = Command::new("powershell");
+            command.args([
+                "-NoProfile",
+                "-Command",
+                &format!("Start-Sleep -Seconds {seconds}"),
+            ]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg(seconds.to_string());
+            command
+        }
+    }
+
+    #[test]
+    fn wait_with_timeout_returns_the_exit_status_of_a_process_that_finishes_in_time() {
+        let mut child = quick_exit_command().spawn().expect("process must spawn");
+        let status = wait_with_timeout(&mut child, Duration::from_secs(5))
+            .expect("process must exit before the timeout");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn wait_with_timeout_kills_and_errors_on_a_process_that_outlives_the_timeout() {
+        let mut child = sleep_command(30).spawn().expect("process must spawn");
+        let result = wait_with_timeout(&mut child, Duration::from_millis(200));
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // The process must actually have been killed, not just abandoned:
+        // a non-blocking wait on an already-reaped child returns Some(_).
+        assert!(child.try_wait().expect("try_wait must not error").is_some());
     }
 
     #[test]

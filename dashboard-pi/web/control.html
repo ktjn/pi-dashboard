@@ -515,7 +515,12 @@ const PANEL_ORDER = [
   { key: "weather", title: "Weather" },
   { key: "departures", title: "Departures" },
   { key: "standings", title: "Standings" },
-  { key: "calendar", title: "Calendar" },
+  // Server only emits "calendar=..." when a calendar is configured
+  // (dashboard-pi/src/remote_control.rs's build_status_report); on a board
+  // without one this key is simply absent, not "unavailable" -- so its
+  // card must be hidden rather than shown as a permanent, misleading
+  // outage indicator.
+  { key: "calendar", title: "Calendar", optional: true },
 ];
 const STATE_LABELS = {
   normal: "Normal",
@@ -616,7 +621,10 @@ function renderFreshnessGrid(panelFreshness) {
   }
   lastFreshnessKey = freshnessKey;
   const parsed = parsePanelFreshness(freshnessKey);
-  const cards = PANEL_ORDER.map(({ key, title }) => {
+  const visiblePanels = PANEL_ORDER.filter(
+    ({ key, optional }) => !optional || parsed.has(key)
+  );
+  const cards = visiblePanels.map(({ key, title }) => {
     const rawStatus = parsed.get(key) || "unavailable";
     const normalized = Object.hasOwn(FRESHNESS_LABELS, rawStatus) ? rawStatus : "unavailable";
 

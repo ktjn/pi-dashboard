@@ -1336,6 +1336,11 @@ mod tests {
         assert!(html.contains("isRefreshing"));
         assert!(html.contains("lastFreshnessKey"));
         assert!(html.contains("renderStatusReport"));
+        // The calendar card is optional: the server only ever emits
+        // "calendar=..." when one is configured, so a board without one
+        // must hide the card rather than show a permanent false outage.
+        assert!(html.contains("optional: true"));
+        assert!(html.contains("!optional || parsed.has(key)"));
     }
 
     #[tokio::test]

@@ -60,6 +60,10 @@ const STANDINGS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(60 * 60);
 const STANDINGS_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 const STANDINGS_ROTATION_DEFAULT_INTERVAL_SECONDS: u32 = 15;
 const DISPLAY_POWER_RECONCILE_INTERVAL: StdDuration = StdDuration::from_secs(60);
+/// Floor for the blanked-screen render loop, independent of vsync: there's
+/// nothing time-critical to redraw while blanked, so this just bounds CPU
+/// use if vsync isn't actually throttling the frame rate.
+const BLANKED_LOOP_SLEEP: StdDuration = StdDuration::from_millis(50);
 const BOARD_CONFIG_PATH_ENV_VAR: &str = "BOARD_CONFIG_PATH";
 const DEFAULT_BOARD_CONFIG_PATH: &str = "board.toml";
 const OVERRIDE_FILE_PATH_ENV_VAR: &str = "OVERRIDE_FILE_PATH";
@@ -1041,6 +1045,12 @@ async fn main() {
             }
             if !power_on {
                 macroquad::window::clear_background(macroquad::color::BLACK);
+                // next_frame() alone relies on vsync to throttle the loop;
+                // without it (e.g. a software-rendered or headless backend)
+                // this would busy-spin redrawing a black screen as fast as
+                // possible. There's nothing time-critical to redraw while
+                // blanked, so an explicit sleep is a safe floor regardless.
+                std::thread::sleep(BLANKED_LOOP_SLEEP);
                 macroquad::window::next_frame().await;
                 continue;
             }
