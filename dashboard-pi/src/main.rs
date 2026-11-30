@@ -138,14 +138,29 @@ fn parse_remote_control_token(raw: Option<String>) -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
+fn touch_wake_active(touch_state: &TouchState, now_utc: OffsetDateTime) -> bool {
+    touch_state.mode == TouchMode::Wake && touch_state.wake_until.is_some_and(|u| now_utc < u)
+}
+
+/// A touch-driven wake already requested its own departures refresh
+/// (`touch::wake()` -> `TouchEffect::RefreshDeparturesRequested`,
+/// dispatched as soon as the tap is handled); only the display-power
+/// reconciliation loop's own schedule/override-driven wake needs this
+/// second trigger, or a touch wake during standby fetches twice.
+fn should_refresh_departures_on_wake(
+    power_was_off: bool,
+    power_on: bool,
+    touch_wake_active: bool,
+) -> bool {
+    power_was_off && power_on && !touch_wake_active
+}
+
 fn effective_display_power(
     display_state: DisplayState,
     touch_state: &TouchState,
     now_utc: OffsetDateTime,
 ) -> bool {
-    let touch_wake_active =
-        touch_state.mode == TouchMode::Wake && touch_state.wake_until.is_some_and(|u| now_utc < u);
-    resolved_power(display_state) || touch_wake_active
+    resolved_power(display_state) || touch_wake_active(touch_state, now_utc)
 }
 
 fn sync_touch_wake_file(previous_mode: TouchMode, next: &TouchState, touch_wake_path: &Path) {
@@ -583,6 +598,15 @@ fn spawn_departures_refresh_threads(
     }
 }
 
+/// A key set to a blank string (e.g. an empty `EnvironmentFile` entry) must
+/// fail the same way an unset one does, rather than being sent to the
+/// upstream API as an empty credential and surfacing as a confusing 401.
+fn required_api_key(env_var: &str, raw: Option<String>) -> Result<String, StandingsFetchError> {
+    raw.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| StandingsFetchError::MissingData(format!("{env_var} is not set")))
+}
+
 struct FootballDataStandingsSource {
     client: reqwest::blocking::Client,
     api_key: Result<String, StandingsFetchError>,
@@ -594,9 +618,8 @@ impl FootballDataStandingsSource {
             .timeout(STANDINGS_HTTP_TIMEOUT)
             .build()
             .expect("reqwest client must build");
-        let api_key = std::env::var("FOOTBALL_DATA_ORG_API_KEY").map_err(|_| {
-            StandingsFetchError::MissingData("FOOTBALL_DATA_ORG_API_KEY is not set".to_string())
-        });
+        let env_var = "FOOTBALL_DATA_ORG_API_KEY";
+        let api_key = required_api_key(env_var, std::env::var(env_var).ok());
         Self { client, api_key }
     }
 }
@@ -636,9 +659,8 @@ impl HighlightlyStandingsSource {
             .timeout(STANDINGS_HTTP_TIMEOUT)
             .build()
             .expect("reqwest client must build");
-        let api_key = std::env::var("HIGHLIGHTLY_API_KEY").map_err(|_| {
-            StandingsFetchError::MissingData("HIGHLIGHTLY_API_KEY is not set".to_string())
-        });
+        let env_var = "HIGHLIGHTLY_API_KEY";
+        let api_key = required_api_key(env_var, std::env::var(env_var).ok());
         Self { client, api_key }
     }
 }
@@ -779,7 +801,11 @@ fn spawn_display_power_reconciliation_thread(
                         if let Err(error) = power_control.set_power(power_on) {
                             eprintln!("display power control failed: {error}");
                         } else {
-                            if last_power == Some(false) && power_on {
+                            if should_refresh_departures_on_wake(
+                                last_power == Some(false),
+                                power_on,
+                                touch_wake_active(&touch_snapshot, now_utc),
+                            ) {
                                 notify_all_departures(&departures_wakes);
                             }
                             last_power = Some(power_on);
@@ -1334,6 +1360,16 @@ mod tests {
     }
 
     #[test]
+    fn required_api_key_rejects_a_blank_value_the_same_as_an_unset_one() {
+        assert!(required_api_key("SOME_API_KEY", None).is_err());
+        assert!(required_api_key("SOME_API_KEY", Some("   ".to_string())).is_err());
+        assert_eq!(
+            required_api_key("SOME_API_KEY", Some("  real-key  ".to_string())).unwrap(),
+            "real-key"
+        );
+    }
+
+    #[test]
     fn remote_control_bind_address_falls_back_to_the_default_when_unset_or_blank() {
         assert_eq!(remote_control_bind_address(None), REMOTE_CONTROL_BIND_ADDRESS_DEFAULT);
         assert_eq!(
@@ -1380,6 +1416,18 @@ mod tests {
             &awake,
             now + time::Duration::seconds(60)
         ));
+    }
+
+    #[test]
+    fn should_refresh_departures_on_wake_skips_the_duplicate_touch_triggered_refresh() {
+        // Schedule/override-driven wake: refresh, as before.
+        assert!(should_refresh_departures_on_wake(true, true, false));
+        // Touch-driven wake: skip, since touch::wake() already requested
+        // its own refresh when the tap was handled.
+        assert!(!should_refresh_departures_on_wake(true, true, true));
+        // No transition, or turning off: never refresh.
+        assert!(!should_refresh_departures_on_wake(false, true, false));
+        assert!(!should_refresh_departures_on_wake(true, false, false));
     }
 
     #[test]

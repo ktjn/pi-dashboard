@@ -23,8 +23,24 @@ pub fn save_cache_atomic(path: &Path, cache: &DashboardCache) -> io::Result<()> 
 }
 
 pub fn load_cache(path: &Path) -> Option<DashboardCache> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        // A missing file is the expected first-boot state, not worth
+        // logging; any other read failure (permissions, a damaged
+        // filesystem) silently cold-booting the dashboard is not.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("cache read failed for {}: {error}", path.display());
+            return None;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            eprintln!("cache at {} is corrupt, starting cold: {error}", path.display());
+            None
+        }
+    }
 }
 
 #[cfg(test)]
