@@ -265,6 +265,21 @@ mod tests {
     }
 
     #[test]
+    fn clamp_expires_in_at_the_exact_lower_boundary() {
+        // Exactly at the skew: too small to clear it, must still clamp up.
+        assert_eq!(
+            clamp_expires_in(Some(CALENDAR_TOKEN_REFRESH_SKEW_SECONDS)),
+            CALENDAR_TOKEN_REFRESH_SKEW_SECONDS + 1
+        );
+        // One second above: the lowest value that's actually valid, passes
+        // through unchanged.
+        assert_eq!(
+            clamp_expires_in(Some(CALENDAR_TOKEN_REFRESH_SKEW_SECONDS + 1)),
+            CALENDAR_TOKEN_REFRESH_SKEW_SECONDS + 1
+        );
+    }
+
+    #[test]
     fn clamp_expires_in_never_exceeds_what_was_actually_requested() {
         assert_eq!(
             clamp_expires_in(Some(CALENDAR_TOKEN_LIFETIME_SECONDS * 100)),

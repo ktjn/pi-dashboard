@@ -367,6 +367,25 @@ fn panel_freshness_label(label: &str, fresh: bool, stale: bool) -> String {
     format!("{label}={status}")
 }
 
+/// Worst-case aggregation across a multi-item panel (every configured
+/// station, every configured competition): any single unavailable item
+/// makes the whole label `unavailable`, and any stale item (with nothing
+/// unavailable) makes it `stale`. The previous "fresh if *any* item is
+/// fresh" rule hid a real partial outage -- e.g. one station down while
+/// another was fresh reported the whole panel as `fresh`.
+fn group_freshness_label(label: &str, items: &[(bool, bool)]) -> String {
+    let any_unavailable = items.iter().any(|&(fresh, stale)| !fresh && !stale);
+    let any_stale = items.iter().any(|&(_, stale)| stale);
+    let status = if items.is_empty() || any_unavailable {
+        "unavailable"
+    } else if any_stale {
+        "stale"
+    } else {
+        "fresh"
+    };
+    format!("{label}={status}")
+}
+
 fn build_status_report(
     state: &RemoteControlState,
     override_state: Option<OverrideState>,
@@ -411,16 +430,16 @@ fn build_status_report(
             .departures_board
             .lock()
             .expect("departures board mutex poisoned");
-        let mut any_fresh = false;
-        let mut any_stale = false;
-        for station in state.stations.iter() {
-            match board.station_state(station, now_utc) {
-                DeparturesPanelState::Fresh(_) => any_fresh = true,
-                DeparturesPanelState::Stale { .. } => any_stale = true,
-                DeparturesPanelState::Unavailable => {}
-            }
-        }
-        panel_freshness_label("departures", any_fresh, any_stale)
+        let items: Vec<(bool, bool)> = state
+            .stations
+            .iter()
+            .map(|station| match board.station_state(station, now_utc) {
+                DeparturesPanelState::Fresh(_) => (true, false),
+                DeparturesPanelState::Stale { .. } => (false, true),
+                DeparturesPanelState::Unavailable => (false, false),
+            })
+            .collect();
+        group_freshness_label("departures", &items)
     };
 
     let standings_label = {
@@ -428,16 +447,18 @@ fn build_status_report(
             .standings_board
             .lock()
             .expect("standings board mutex poisoned");
-        let mut any_fresh = false;
-        let mut any_stale = false;
-        for competition_id in state.competition_ids.iter() {
-            match board.competition_state(competition_id, now_utc) {
-                StandingsPanelState::Fresh(_) => any_fresh = true,
-                StandingsPanelState::Stale { .. } => any_stale = true,
-                StandingsPanelState::Unavailable => {}
-            }
-        }
-        panel_freshness_label("standings", any_fresh, any_stale)
+        let items: Vec<(bool, bool)> = state
+            .competition_ids
+            .iter()
+            .map(
+                |competition_id| match board.competition_state(competition_id, now_utc) {
+                    StandingsPanelState::Fresh(_) => (true, false),
+                    StandingsPanelState::Stale { .. } => (false, true),
+                    StandingsPanelState::Unavailable => (false, false),
+                },
+            )
+            .collect();
+        group_freshness_label("standings", &items)
     };
 
     let mut labels = vec![weather_label, departures_label, standings_label];
@@ -1017,6 +1038,36 @@ mod tests {
         assert!(!constant_time_eq(b"a", b""));
         assert!(!constant_time_eq(b"abc", b"abc\0"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn group_freshness_label_reports_the_worst_item_not_the_best() {
+        const FRESH: (bool, bool) = (true, false);
+        const STALE: (bool, bool) = (false, true);
+        const UNAVAILABLE: (bool, bool) = (false, false);
+
+        // The bug this fixes: one fresh station alongside one down station
+        // used to report the whole panel as "fresh", hiding the outage.
+        assert_eq!(
+            group_freshness_label("departures", &[FRESH, UNAVAILABLE]),
+            "departures=unavailable"
+        );
+        assert_eq!(
+            group_freshness_label("departures", &[FRESH, STALE]),
+            "departures=stale"
+        );
+        assert_eq!(
+            group_freshness_label("departures", &[FRESH, FRESH]),
+            "departures=fresh"
+        );
+        assert_eq!(
+            group_freshness_label("departures", &[STALE, UNAVAILABLE]),
+            "departures=unavailable"
+        );
+        assert_eq!(
+            group_freshness_label("departures", &[]),
+            "departures=unavailable"
+        );
     }
 
     #[tokio::test]
