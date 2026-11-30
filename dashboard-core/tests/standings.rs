@@ -124,6 +124,24 @@ fn highlightly_computes_goal_difference_from_scored_and_received_goals() {
 }
 
 #[test]
+fn highlightly_goal_difference_saturates_instead_of_overflowing() {
+    let json = r#"{
+        "groups": [{
+            "name": "Extreme",
+            "standings": [{
+                "position": 1,
+                "points": 10,
+                "team": {"id": 1, "name": "Overflow FC", "logo": "https://example.invalid/x.png"},
+                "total": {"games": 1, "wins": 1, "draws": 0, "loses": 0, "scoredGoals": 2147483647, "receivedGoals": -2147483648}
+            }]
+        }],
+        "league": {"id": 1, "name": "Extreme", "logo": "https://example.invalid/x.png", "season": 2025}
+    }"#;
+    let rows = parse_highlightly_standings_response(json).expect("valid response must parse");
+    assert_eq!(rows[0].goal_difference, i32::MAX);
+}
+
+#[test]
 fn highlightly_rejects_malformed_json() {
     let error = parse_highlightly_standings_response("{not json").unwrap_err();
     assert!(matches!(error, StandingsFetchError::InvalidJson(_)));

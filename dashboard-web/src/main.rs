@@ -21,7 +21,7 @@ use dashboard_core::standings::{
     FixtureStandingsSource, STANDINGS_STALE_AFTER, StandingsBoard, StandingsPanelState,
     StandingsRotation, StandingsRow, StandingsSource,
 };
-use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_fonts};
+use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_sans_font};
 use dashboard_core::touch::{
     DisplayContext, TouchConfig, TouchEffect, TouchState, apply_touch, revert_idle,
 };
@@ -160,7 +160,6 @@ fn fixture_duvbo_deviations(now: time::OffsetDateTime) -> Vec<RawDeviation> {
     vec![RawDeviation {
         deviation_case_id: 932401,
         header: "Signalfel vid Västra skogen — räkna med 5–10 min förseningar.".to_string(),
-        importance_level: 5,
         publish_from: Some(now - Duration::minutes(15)),
         publish_upto: Some(now + Duration::hours(2)),
         affected_modes: vec![TransitMode::Metro],
@@ -228,18 +227,14 @@ fn refresh_fixture_departures(
     }
 }
 
-fn refresh_fixture_weather(
-    store: &mut WeatherSnapshotStore,
-    observed_at: time::OffsetDateTime,
-    fetched_at: time::OffsetDateTime,
-) {
+fn refresh_fixture_weather(store: &mut WeatherSnapshotStore, observed_at: time::OffsetDateTime) {
     let mut weather_source = FixtureWeatherSource::new(vec![Ok(WeatherReading {
         temp_c: 3.5,
         precip_probability_pct: 45,
         observed_at,
     })]);
     if let Ok(reading) = weather_source.fetch() {
-        store.record_success(reading, fetched_at);
+        store.record_success(reading);
     }
 }
 
@@ -316,12 +311,17 @@ fn refresh_fixture_standings_for_competition(
 }
 
 fn fixture_calendar_events(now: time::OffsetDateTime) -> Vec<CalendarEvent> {
-    let today = now.unix_timestamp() / 86_400;
-    let all_day_first = jiff::Timestamp::from_second((today + 3) * 86_400)
+    // "In 3 days" means 3 days from today in the board's own time zone, not
+    // from a UTC day boundary - near midnight in Stockholm (UTC+1/+2) those
+    // disagree on which day "today" even is.
+    let today_stockholm = jiff::Timestamp::from_second(now.unix_timestamp())
         .expect("valid timestamp")
-        .in_tz("UTC")
-        .expect("UTC resolves")
+        .in_tz(STOCKHOLM_TZ)
+        .expect("Stockholm resolves")
         .date();
+    let all_day_first = today_stockholm
+        .checked_add(jiff::Span::new().days(3))
+        .expect("valid date");
     let timed = |id: &str, title: &str, from: Duration, length: Duration| CalendarEvent {
         event_id: id.to_string(),
         title: title.to_string(),
@@ -378,7 +378,7 @@ fn apply_panel_refetch(
         }
     }
     if provider == "weather" {
-        refresh_fixture_weather(weather_store, now_utc, now_utc);
+        refresh_fixture_weather(weather_store, now_utc);
         return true;
     }
     if let Some(site_str) = provider.strip_prefix("departures:") {
@@ -414,10 +414,9 @@ fn collect_frame_taps() -> Vec<(f32, f32)> {
 
 #[macroquad::main("pi-dashboard (playground)")]
 async fn main() {
-    let (mono_font, sans_font) = load_fonts().expect("vendored fonts must load");
+    let sans_font = load_sans_font().expect("vendored sans font must load");
     let display_font = load_display_font().expect("vendored display font must load");
     let theme = Theme {
-        mono: &mono_font,
         sans: &sans_font,
         display: &display_font,
     };
@@ -493,7 +492,7 @@ async fn main() {
                 }
                 DemoPhase::Fresh => {
                     if !live::AVAILABLE {
-                        refresh_fixture_weather(&mut weather_store, now_utc, now_utc);
+                        refresh_fixture_weather(&mut weather_store, now_utc);
                         last_weather_refresh = now_utc;
                         refresh_fixture_departures(&mut departures_board, now_utc, now_utc);
                         last_departures_refresh = now_utc;
@@ -506,7 +505,7 @@ async fn main() {
                     if !live::AVAILABLE {
                         let weather_observed_at =
                             now_utc - WEATHER_STALE_AFTER - Duration::minutes(5);
-                        refresh_fixture_weather(&mut weather_store, weather_observed_at, now_utc);
+                        refresh_fixture_weather(&mut weather_store, weather_observed_at);
                         let departures_fetched_at =
                             now_utc - DEPARTURES_STALE_AFTER - Duration::minutes(1);
                         refresh_fixture_departures(
@@ -536,7 +535,7 @@ async fn main() {
             && !live::AVAILABLE
             && now_utc - last_weather_refresh >= PLAYGROUND_WEATHER_REFRESH_INTERVAL
         {
-            refresh_fixture_weather(&mut weather_store, now_utc, now_utc);
+            refresh_fixture_weather(&mut weather_store, now_utc);
             last_weather_refresh = now_utc;
         }
         if phase == DemoPhase::Fresh
@@ -550,22 +549,28 @@ async fn main() {
             let Ok(body) = result else { continue };
             match kind {
                 live::Kind::Weather => match parse_open_meteo_response(&body) {
-                    Ok(reading) => weather_store.record_success(reading, now_utc),
-                    Err(error) => eprintln!("weather parse failed: {error:?}"),
+                    Ok(reading) => weather_store.record_success(reading),
+                    Err(error) => {
+                        macroquad::logging::warn!("weather parse failed: {error:?}");
+                    }
                 },
                 live::Kind::Departures(site) => {
                     match parse_sl_departures_response(&body, STOCKHOLM_TZ) {
                         Ok(departures) => {
                             departures_board.record_departures_success(site, departures, now_utc)
                         }
-                        Err(error) => eprintln!("departures parse failed: {error:?}"),
+                        Err(error) => {
+                            macroquad::logging::warn!("departures parse failed: {error:?}");
+                        }
                     }
                 }
                 live::Kind::Deviations(site) => match parse_sl_deviations_response(&body) {
                     Ok(deviations) => {
                         departures_board.record_deviations_success_at(site, deviations, now_utc)
                     }
-                    Err(error) => eprintln!("deviations parse failed: {error:?}"),
+                    Err(error) => {
+                        macroquad::logging::warn!("deviations parse failed: {error:?}");
+                    }
                 },
             }
         }
@@ -591,11 +596,9 @@ async fn main() {
             competition_ids.iter().map(|id| id.to_string()).collect(),
             STANDINGS_ROTATION_INTERVAL_SECONDS,
         );
-        let auto_competition_id = if competition_ids.is_empty() {
-            ""
-        } else {
-            standings_rotation.active_competition(now_utc)
-        };
+        // competition_ids always has at least the just-pushed
+        // CALENDAR_PANEL_ID, so it's never actually empty here.
+        let auto_competition_id = standings_rotation.active_competition(now_utc);
 
         let mut weather_state = weather_store.state(now_utc);
         let mut station_states: Vec<DeparturesPanelState> = stations
@@ -722,7 +725,9 @@ async fn main() {
                     daylight.as_ref(),
                     local_civil_now(&clock),
                 )),
-                standings: (!competition_ids.is_empty()).then(|| StandingsRenderContext {
+                // competition_ids always has at least the calendar panel,
+                // so this panel is never actually absent in the playground.
+                standings: Some(StandingsRenderContext {
                     competition_label: active_competition_id,
                     panel_count: competition_ids.len(),
                     active_index: active_competition_index,
@@ -764,6 +769,25 @@ mod tests {
         assert_eq!(demo_phase(Duration::seconds(224)), DemoPhase::Fresh);
         assert_eq!(demo_phase(Duration::seconds(225)), DemoPhase::Unavailable);
         assert_eq!(demo_phase(Duration::seconds(239)), DemoPhase::Unavailable);
+    }
+
+    #[test]
+    fn fixture_calendar_all_day_event_counts_from_stockholm_today_not_a_utc_day_boundary() {
+        use dashboard_core::calendar::EventWhen;
+
+        // 23:30 UTC in November is already past midnight in Stockholm
+        // (UTC+1): "today" there is the 25th, not the 24th.
+        let now = datetime!(2026-11-24 23:30:00 UTC);
+        let events = fixture_calendar_events(now);
+        let all_day = events
+            .iter()
+            .find_map(|event| match &event.when {
+                EventWhen::AllDay { first, .. } => Some(*first),
+                EventWhen::Timed { .. } => None,
+            })
+            .expect("an all-day event must be present");
+
+        assert_eq!(all_day, jiff::civil::date(2026, 11, 28));
     }
 
     #[test]
@@ -999,11 +1023,7 @@ mod tests {
         let mut calendar_store = CalendarStore::new();
         let mut live_poller = live::Poller::new(Vec::new());
 
-        refresh_fixture_weather(
-            &mut weather_store,
-            now - WEATHER_STALE_AFTER - Duration::minutes(5),
-            now,
-        );
+        refresh_fixture_weather(&mut weather_store, now - WEATHER_STALE_AFTER - Duration::minutes(5));
         refresh_fixture_departures(
             &mut departures_board,
             now,

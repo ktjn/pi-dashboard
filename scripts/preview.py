@@ -1,6 +1,8 @@
 import argparse
+import ipaddress
 import os
 import shutil
+import socket
 import subprocess
 import webbrowser
 from collections.abc import Mapping, Sequence
@@ -26,7 +28,7 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build and preview the pi-dashboard 3D prototype locally.",
+        description="Build and preview the pi-dashboard locally.",
     )
     parser.add_argument(
         "--mode",
@@ -118,6 +120,11 @@ def native_run_env(base_env: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
+def cargo_target_dir(repo_root: Path) -> Path:
+    override = os.environ.get("CARGO_TARGET_DIR")
+    return Path(override) if override else repo_root / "target"
+
+
 def stage_web_bundle(repo_root: Path, release: bool, preview_dir: Path) -> Path:
     profile = "release" if release else "debug"
     web_dir = repo_root / "dashboard-web" / "web"
@@ -125,8 +132,7 @@ def stage_web_bundle(repo_root: Path, release: bool, preview_dir: Path) -> Path:
         web_dir / "index.html",
         web_dir / "mq_js_bundle.js",
         web_dir / "live_fetch.js",
-        repo_root
-        / "target"
+        cargo_target_dir(repo_root)
         / "wasm32-unknown-unknown"
         / profile
         / "dashboard-web.wasm",
@@ -143,13 +149,33 @@ def stage_web_bundle(repo_root: Path, release: bool, preview_dir: Path) -> Path:
     return preview_dir
 
 
+def resolve_address_family(host: str) -> socket.AddressFamily:
+    try:
+        return (
+            socket.AF_INET6
+            if ipaddress.ip_address(host).version == 6
+            else socket.AF_INET
+        )
+    except ValueError:
+        # Not a literal address (e.g. a hostname) - IPv4 is the existing
+        # default and the common case.
+        return socket.AF_INET
+
+
 def create_preview_server(
     preview_dir: Path,
     host: str,
     port: int,
 ) -> ThreadingHTTPServer:
     handler = partial(PreviewRequestHandler, directory=str(preview_dir))
-    return ThreadingHTTPServer((host, port), handler)
+    # `ThreadingHTTPServer.address_family` defaults to `AF_INET`, so an
+    # IPv6 literal (`::1`, `::`) would otherwise fail to bind.
+    server_class = type(
+        "PreviewServer",
+        (ThreadingHTTPServer,),
+        {"address_family": resolve_address_family(host)},
+    )
+    return server_class((host, port), handler)
 
 
 def run_web_preview(

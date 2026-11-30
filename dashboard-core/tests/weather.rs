@@ -29,6 +29,32 @@ fn falls_back_to_last_hourly_entry_when_no_later_entry_exists() {
 }
 
 #[test]
+fn skips_a_null_hourly_slot_instead_of_failing_the_whole_response() {
+    let json = r#"{
+        "current": {"time": "2026-11-24T20:00", "temperature_2m": 0.5},
+        "hourly": {
+            "time": ["2026-11-24T20:00", "2026-11-24T21:00", "2026-11-24T22:00"],
+            "precipitation_probability": [10, null, 55]
+        }
+    }"#;
+    let reading = parse_open_meteo_response(json).expect("a null slot must not fail parsing");
+    assert_eq!(reading.precip_probability_pct, 55);
+}
+
+#[test]
+fn falls_back_to_the_last_non_null_hourly_value_when_every_later_slot_is_null() {
+    let json = r#"{
+        "current": {"time": "2026-11-24T20:00", "temperature_2m": 0.5},
+        "hourly": {
+            "time": ["2026-11-24T20:00", "2026-11-24T21:00", "2026-11-24T22:00"],
+            "precipitation_probability": [10, null, null]
+        }
+    }"#;
+    let reading = parse_open_meteo_response(json).expect("must fall back to the last known value");
+    assert_eq!(reading.precip_probability_pct, 10);
+}
+
+#[test]
 fn rejects_malformed_json() {
     let error = parse_open_meteo_response("{not json").unwrap_err();
     assert!(matches!(error, WeatherFetchError::InvalidJson(_)));
@@ -62,8 +88,7 @@ fn panel_is_fresh_immediately_after_a_successful_fetch() {
         precip_probability_pct: 20,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
-    let fetched_at = datetime!(2026-11-24 20:00:00 UTC);
-    store.record_success(reading, fetched_at);
+    store.record_success(reading);
 
     assert_eq!(
         store.state(reading.observed_at),
@@ -75,30 +100,19 @@ fn panel_is_fresh_immediately_after_a_successful_fetch() {
 }
 
 #[test]
-fn fresh_panel_reports_the_age_of_its_last_reading_measured_from_observed_at() {
-    // observed_at and fetched_at deliberately differ: the HTTP call happened
-    // 5 minutes after Open-Meteo's own reading timestamp. Age must be
-    // measured from observed_at, not from fetched_at.
+fn a_backward_clock_step_never_reports_a_negative_age() {
     let mut store = WeatherSnapshotStore::new();
     let reading = WeatherReading {
         temp_c: 1.0,
         precip_probability_pct: 20,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
-    let fetched_at = datetime!(2026-11-24 20:05:00 UTC);
-    store.record_success(reading, fetched_at);
+    store.record_success(reading);
 
-    let now = datetime!(2026-11-24 20:07:00 UTC);
+    let now = datetime!(2026-11-24 19:58:00 UTC);
 
     match store.state(now) {
-        WeatherPanelState::Fresh {
-            reading: observed,
-            age,
-        } => {
-            assert_eq!(observed, reading);
-            assert_eq!(age, now - reading.observed_at);
-            assert_ne!(age, now - fetched_at);
-        }
+        WeatherPanelState::Fresh { age, .. } => assert_eq!(age, time::Duration::ZERO),
         other => panic!("expected Fresh, got {other:?}"),
     }
 }
@@ -111,8 +125,7 @@ fn panel_becomes_stale_once_the_reading_exceeds_the_staleness_threshold() {
         precip_probability_pct: 20,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
-    let fetched_at = datetime!(2026-11-24 20:00:00 UTC);
-    store.record_success(reading, fetched_at);
+    store.record_success(reading);
 
     let now = reading.observed_at + WEATHER_STALE_AFTER + time::Duration::seconds(1);
 
@@ -134,7 +147,7 @@ fn clock_keeps_advancing_through_an_hour_boundary_while_the_weather_endpoint_is_
         precip_probability_pct: 5,
         observed_at: datetime!(2026-11-24 23:50:00 UTC),
     };
-    store.record_success(reading, datetime!(2026-11-24 23:50:00 UTC));
+    store.record_success(reading);
 
     // ...and the weather endpoint is now offline.
     let mut offline_source = FixtureWeatherSource::new(vec![Err(WeatherFetchError::MissingData(
@@ -217,7 +230,7 @@ fn snapshot_round_trips_through_json_preserving_fresh_and_stale_age() {
         precip_probability_pct: 40,
         observed_at,
     };
-    store.record_success(reading, observed_at + time::Duration::minutes(2));
+    store.record_success(reading);
 
     let exported = store.export_snapshot().expect("snapshot must exist");
     let json = serde_json::to_string(&exported).expect("must serialize");

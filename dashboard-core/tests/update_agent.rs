@@ -35,6 +35,28 @@ fn parses_the_github_latest_release_response_shape() {
 }
 
 #[test]
+fn pairs_the_digest_asset_by_exact_bundle_name_not_merely_by_suffix() {
+    // A decoy digest asset (e.g. left over from a differently-named build)
+    // sorts first and also ends with ".tar.gz.sha256", but its name
+    // doesn't exactly match "<bundle-name>.sha256" -- matching by suffix
+    // alone would pick it over the real digest further down the list.
+    let json = r#"{
+        "tag_name": "v1.2.3",
+        "assets": [
+            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu-OLD.tar.gz.sha256", "browser_download_url": "https://example.invalid/wrong-digest.sha256" },
+            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz", "browser_download_url": "https://example.invalid/bundle.tar.gz" },
+            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz.sha256", "browser_download_url": "https://example.invalid/bundle.tar.gz.sha256" }
+        ]
+    }"#;
+    let release = parse_github_latest_release(json).expect("must parse");
+    assert_eq!(release.bundle_url, "https://example.invalid/bundle.tar.gz");
+    assert_eq!(
+        release.digest_url,
+        "https://example.invalid/bundle.tar.gz.sha256"
+    );
+}
+
+#[test]
 fn rejects_a_release_response_missing_the_digest_asset() {
     let json = r#"{
         "tag_name": "v1.2.3",
@@ -272,6 +294,22 @@ fn a_failing_health_check_rolls_back_to_the_last_known_good_version() {
             restore_version: "v1.0.0".to_string()
         }
     );
+}
+
+#[test]
+fn evaluate_candidate_refuses_a_confirmed_downgrade() {
+    let now = datetime!(2026-11-27 10:00:00 UTC);
+    let state = UpdateAgentState::starting_at("v2.0.0");
+
+    let (next, effect) = evaluate_candidate(&state, release("v1.9.0"), now);
+    assert_eq!(effect, PollEffect::NoAction);
+    assert_eq!(next.candidate_version, None);
+
+    // A non-semver tag can't be confirmed as older, so it's still treated
+    // as a candidate (the existing, lenient behavior for a version shape
+    // this project doesn't actually produce).
+    let (_, effect) = evaluate_candidate(&state, release("nightly"), now);
+    assert_ne!(effect, PollEffect::NoAction);
 }
 
 #[test]

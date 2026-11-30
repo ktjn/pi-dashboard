@@ -151,7 +151,6 @@ pub struct RawDeparture {
 pub struct RawDeviation {
     pub deviation_case_id: i64,
     pub header: String,
-    pub importance_level: i64,
     pub publish_from: Option<OffsetDateTime>,
     pub publish_upto: Option<OffsetDateTime>,
     pub affected_modes: Vec<TransitMode>,
@@ -219,6 +218,14 @@ pub fn parse_sl_departures_response(
     Ok(departures)
 }
 
+/// `value` carries no UTC offset, so during a DST fall-back fold (the
+/// repeated local hour) this is genuinely ambiguous: `in_tz`'s default
+/// `Compatible` disambiguation silently picks the earlier of the two real
+/// instants, which could be a full hour off if SL actually meant the
+/// later one. There's no way to tell which was intended from the string
+/// alone, and no documented SL convention for this case to resolve it
+/// against -- left as a known, narrow (once-a-year, overnight) limitation
+/// rather than guessing a "fix" with no way to verify it's correct.
 fn parse_sl_local_time(
     value: &str,
     time_zone: &str,
@@ -247,8 +254,6 @@ struct SlDeviationMessage {
     #[serde(default)]
     publish: Option<SlPublish>,
     #[serde(default)]
-    priority: Option<SlPriority>,
-    #[serde(default)]
     message_variants: Vec<SlMessageVariant>,
     #[serde(default)]
     scope: Option<SlScope>,
@@ -260,12 +265,6 @@ struct SlPublish {
     from: Option<String>,
     #[serde(default)]
     upto: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SlPriority {
-    #[serde(default)]
-    importance_level: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,10 +350,6 @@ pub fn parse_sl_deviations_response(json: &str) -> Result<Vec<RawDeviation>, Dep
             Ok(RawDeviation {
                 deviation_case_id: message.deviation_case_id,
                 header,
-                importance_level: message
-                    .priority
-                    .and_then(|priority| priority.importance_level)
-                    .unwrap_or(0),
                 publish_from,
                 publish_upto,
                 affected_modes,
@@ -474,7 +469,6 @@ pub struct CachedSiteDepartures {
 pub struct CachedDeviation {
     pub deviation_case_id: i64,
     pub header: String,
-    pub importance_level: i64,
     pub publish_from_unix: Option<i64>,
     pub publish_upto_unix: Option<i64>,
     pub affected_modes: Vec<TransitMode>,
@@ -515,16 +509,6 @@ impl DeparturesBoard {
             SiteDeparturesSnapshot {
                 departures,
                 fetched_at,
-            },
-        );
-    }
-
-    pub fn record_deviations_success(&mut self, site_id: u32, deviations: Vec<RawDeviation>) {
-        self.deviations.insert(
-            site_id,
-            SiteDeviationsSnapshot {
-                deviations,
-                fetched_at: None,
             },
         );
     }
@@ -579,7 +563,6 @@ impl DeparturesBoard {
                     .map(|raw| CachedDeviation {
                         deviation_case_id: raw.deviation_case_id,
                         header: raw.header.clone(),
-                        importance_level: raw.importance_level,
                         publish_from_unix: raw.publish_from.map(OffsetDateTime::unix_timestamp),
                         publish_upto_unix: raw.publish_upto.map(OffsetDateTime::unix_timestamp),
                         affected_modes: raw.affected_modes.clone(),
@@ -656,7 +639,6 @@ impl DeparturesBoard {
                     Some(RawDeviation {
                         deviation_case_id: raw.deviation_case_id,
                         header: raw.header,
-                        importance_level: raw.importance_level,
                         publish_from,
                         publish_upto,
                         affected_modes: raw.affected_modes,
@@ -683,7 +665,7 @@ impl DeparturesBoard {
             .get(&station.site_id)
             .and_then(|deviations| active_disruption_text(deviations, station.mode, now));
 
-        let mut departures: Vec<Departure> = snapshot
+        let mut departures: Vec<(OffsetDateTime, Departure)> = snapshot
             .departures
             .iter()
             .filter(|raw| raw.transport_mode == station.mode)
@@ -695,19 +677,29 @@ impl DeparturesBoard {
                 }
                 let minutes_to_departure = (actual_departure - now).whole_minutes();
                 let countdown_min = minutes_to_departure - i64::from(station.walk_time_min);
-                Some(Departure {
-                    site_id: station.site_id,
-                    line: raw.line_designation.clone(),
-                    destination: raw.destination.clone(),
-                    countdown_min,
-                    walk_time_min: station.walk_time_min,
-                    disruption: disruption.clone(),
-                })
+                Some((
+                    actual_departure,
+                    Departure {
+                        site_id: station.site_id,
+                        line: raw.line_designation.clone(),
+                        destination: raw.destination.clone(),
+                        countdown_min,
+                        walk_time_min: station.walk_time_min,
+                        disruption: disruption.clone(),
+                    },
+                ))
             })
             .collect();
-        departures.sort_by_key(|departure| departure.countdown_min);
+        // Sorts by the exact departure instant, not the already-rounded
+        // countdown_min: two departures within the same displayed minute
+        // would otherwise tie and keep whatever order the API happened to
+        // return them in, rather than their true chronological order.
+        departures.sort_by_key(|(actual_departure, _)| *actual_departure);
+        let departures: Vec<Departure> = departures.into_iter().map(|(_, d)| d).collect();
 
-        let age = now - snapshot.fetched_at;
+        // A backward clock step (e.g. an NTP correction) must not surface
+        // as a negative age in the UI.
+        let age = (now - snapshot.fetched_at).max(Duration::ZERO);
         if age <= DEPARTURES_STALE_AFTER {
             DeparturesPanelState::Fresh(departures)
         } else {

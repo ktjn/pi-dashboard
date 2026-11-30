@@ -23,8 +23,24 @@ pub fn save_cache_atomic(path: &Path, cache: &DashboardCache) -> io::Result<()> 
 }
 
 pub fn load_cache(path: &Path) -> Option<DashboardCache> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        // A missing file is the expected first-boot state, not worth
+        // logging; any other read failure (permissions, a damaged
+        // filesystem) silently cold-booting the dashboard is not.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("cache read failed for {}: {error}", path.display());
+            return None;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            eprintln!("cache at {} is corrupt, starting cold: {error}", path.display());
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -80,14 +96,11 @@ mod tests {
         CalendarStore,
     ) {
         let mut weather = WeatherSnapshotStore::new();
-        weather.record_success(
-            WeatherReading {
-                temp_c: 4.5,
-                precip_probability_pct: 30,
-                observed_at: now,
-            },
-            now,
-        );
+        weather.record_success(WeatherReading {
+            temp_c: 4.5,
+            precip_probability_pct: 30,
+            observed_at: now,
+        });
 
         let mut departures = DeparturesBoard::new();
         departures.record_departures_success(
@@ -107,7 +120,6 @@ mod tests {
             vec![RawDeviation {
                 deviation_case_id: 42,
                 header: "Minor delay".to_string(),
-                importance_level: 3,
                 publish_from: Some(now - Duration::minutes(5)),
                 publish_upto: Some(now + Duration::hours(1)),
                 affected_modes: vec![TransitMode::Metro],

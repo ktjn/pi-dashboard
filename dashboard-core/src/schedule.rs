@@ -319,7 +319,6 @@ impl NullDisplayPowerControl {
 impl DisplayPowerControl for NullDisplayPowerControl {
     fn set_power(&mut self, on: bool) -> Result<(), DisplayPowerError> {
         self.calls.push(on);
-        eprintln!("display power (null backend): set_power({on})");
         Ok(())
     }
 }

@@ -26,7 +26,7 @@ use dashboard_core::standings::{
     parse_football_data_standings_response, parse_highlightly_current_season_response,
     parse_highlightly_standings_response,
 };
-use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_fonts};
+use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_sans_font};
 use dashboard_core::touch::{
     DisplayContext, TouchConfig, TouchEffect, TouchMode, TouchState, TouchTarget, apply_touch,
     revert_idle,
@@ -43,6 +43,7 @@ use dashboard_core::weather::{
 use dashboard_pi::cache::DashboardCache;
 use dashboard_pi::google_calendar::{CALENDAR_POLL_INTERVAL, GoogleCalendarSource};
 use dashboard_pi::power::WakeSignal;
+use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, percent_encode_path_segment, read_bounded_text};
 use dashboard_pi::{atomic_fs, cache, power, remote_control, update_agent};
 use jiff::civil::Date;
 use std::collections::{HashMap, HashSet};
@@ -60,6 +61,10 @@ const STANDINGS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(60 * 60);
 const STANDINGS_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 const STANDINGS_ROTATION_DEFAULT_INTERVAL_SECONDS: u32 = 15;
 const DISPLAY_POWER_RECONCILE_INTERVAL: StdDuration = StdDuration::from_secs(60);
+/// Floor for the blanked-screen render loop, independent of vsync: there's
+/// nothing time-critical to redraw while blanked, so this just bounds CPU
+/// use if vsync isn't actually throttling the frame rate.
+const BLANKED_LOOP_SLEEP: StdDuration = StdDuration::from_millis(50);
 const BOARD_CONFIG_PATH_ENV_VAR: &str = "BOARD_CONFIG_PATH";
 const DEFAULT_BOARD_CONFIG_PATH: &str = "board.toml";
 const OVERRIDE_FILE_PATH_ENV_VAR: &str = "OVERRIDE_FILE_PATH";
@@ -69,7 +74,8 @@ const DEFAULT_TOUCH_WAKE_FILE_PATH: &str = "touch-wake-until.txt";
 const DASHBOARD_CACHE_PATH_ENV_VAR: &str = "DASHBOARD_CACHE_PATH";
 const DEFAULT_DASHBOARD_CACHE_PATH: &str = "dashboard-cache.json";
 const REMOTE_CONTROL_TOKEN_ENV_VAR: &str = "REMOTE_CONTROL_TOKEN";
-const REMOTE_CONTROL_BIND_ADDRESS: &str = "0.0.0.0:8080";
+const REMOTE_CONTROL_BIND_ADDRESS_ENV_VAR: &str = "REMOTE_CONTROL_BIND_ADDRESS";
+const REMOTE_CONTROL_BIND_ADDRESS_DEFAULT: &str = "0.0.0.0:8080";
 const UPDATE_AGENT_POLL_INTERVAL: StdDuration = StdDuration::from_secs(30 * 60);
 const UPDATE_AGENT_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 const UPDATE_AGENT_LATEST_RELEASE_URL: &str =
@@ -123,8 +129,30 @@ impl CachePersister {
     }
 }
 
+/// Trims the same way `control.html` trims the token before sending it
+/// (`tokenInput.value.trim()`) - an env var with incidental surrounding
+/// whitespace (e.g. from a systemd `EnvironmentFile`) must not become a
+/// token the browser client can never actually match.
 fn parse_remote_control_token(raw: Option<String>) -> Option<String> {
-    raw.filter(|token| !token.trim().is_empty())
+    raw.map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn touch_wake_active(touch_state: &TouchState, now_utc: OffsetDateTime) -> bool {
+    touch_state.mode == TouchMode::Wake && touch_state.wake_until.is_some_and(|u| now_utc < u)
+}
+
+/// A touch-driven wake already requested its own departures refresh
+/// (`touch::wake()` -> `TouchEffect::RefreshDeparturesRequested`,
+/// dispatched as soon as the tap is handled); only the display-power
+/// reconciliation loop's own schedule/override-driven wake needs this
+/// second trigger, or a touch wake during standby fetches twice.
+fn should_refresh_departures_on_wake(
+    power_was_off: bool,
+    power_on: bool,
+    touch_wake_active: bool,
+) -> bool {
+    power_was_off && power_on && !touch_wake_active
 }
 
 fn effective_display_power(
@@ -132,9 +160,7 @@ fn effective_display_power(
     touch_state: &TouchState,
     now_utc: OffsetDateTime,
 ) -> bool {
-    let touch_wake_active =
-        touch_state.mode == TouchMode::Wake && touch_state.wake_until.is_some_and(|u| now_utc < u);
-    resolved_power(display_state) || touch_wake_active
+    resolved_power(display_state) || touch_wake_active(touch_state, now_utc)
 }
 
 fn sync_touch_wake_file(previous_mode: TouchMode, next: &TouchState, touch_wake_path: &Path) {
@@ -249,15 +275,15 @@ impl WeatherSource for OpenMeteoWeatherSource {
             "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m&hourly=precipitation_probability&forecast_hours=2&timezone=UTC",
             self.latitude, self.longitude
         );
-        let body = self
+        let response = self
             .client
             .get(&url)
             .send()
             .map_err(|error| WeatherFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| WeatherFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| WeatherFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(WeatherFetchError::MissingData)?;
         parse_open_meteo_response(&body)
     }
 }
@@ -274,7 +300,7 @@ fn spawn_weather_refresh_thread(
                 Ok(reading) => {
                     {
                         let mut guard = store.lock().expect("weather store mutex poisoned");
-                        guard.record_success(reading, OffsetDateTime::now_utc());
+                        guard.record_success(reading);
                     }
                     cache_persister.save();
                 }
@@ -283,6 +309,31 @@ fn spawn_weather_refresh_thread(
             wake_signal.wait_timeout(WEATHER_REFRESH_INTERVAL);
         }
     });
+}
+
+/// Activates an already-staged candidate if the schedule says awake and it
+/// hasn't already been handed off. Deliberately independent of whether a
+/// GitHub poll for a *new* release just happened or succeeded: a candidate
+/// staged on an earlier, successful poll must still be able to activate on
+/// wake even if GitHub is unreachable on this particular cycle.
+fn try_activate_staged_candidate(
+    state: &UpdateAgentState,
+    handed_off_version: &mut Option<String>,
+    schedule_awake: bool,
+    staged_version_path: &Path,
+) {
+    if decide_activation(state, schedule_awake) == ActivationDecision::ActivateNow
+        && let Some(version) = state.candidate_version.as_deref()
+        && handed_off_version.as_deref() != Some(version)
+    {
+        match atomic_fs::write_bytes_atomic(staged_version_path, version.as_bytes()) {
+            Ok(()) => {
+                *handed_off_version = Some(version.to_string());
+                eprintln!("update agent: staged {version} for activation");
+            }
+            Err(error) => eprintln!("update agent: failed to write staged-version file: {error}"),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -324,19 +375,7 @@ where
         *handed_off_version = None;
     }
 
-    if decide_activation(&next, schedule_awake) == ActivationDecision::ActivateNow
-        && let Some(version) = next.candidate_version.as_deref()
-        && handed_off_version.as_deref() != Some(version)
-    {
-        match atomic_fs::write_bytes_atomic(staged_version_path, version.as_bytes()) {
-            Ok(()) => {
-                *handed_off_version = Some(version.to_string());
-                eprintln!("update agent: staged {version} for activation");
-            }
-            Err(error) => eprintln!("update agent: failed to write staged-version file: {error}"),
-        }
-    }
-
+    try_activate_staged_candidate(&next, handed_off_version, schedule_awake, staged_version_path);
     Ok(next)
 }
 
@@ -346,15 +385,14 @@ fn poll_update_agent_once(
     handed_off_version: &mut Option<String>,
     schedule_awake: bool,
 ) -> Result<UpdateAgentState, String> {
-    let latest_release_json = client
+    let latest_release_response = client
         .get(UPDATE_AGENT_LATEST_RELEASE_URL)
         .header("User-Agent", "pi-dashboard-update-agent")
         .send()
         .map_err(|error| error.to_string())?
         .error_for_status()
-        .map_err(|error| error.to_string())?
-        .text()
         .map_err(|error| error.to_string())?;
+    let latest_release_json = read_bounded_text(latest_release_response, MAX_API_RESPONSE_BYTES)?;
     let release =
         parse_github_latest_release(&latest_release_json).map_err(|error| error.to_string())?;
 
@@ -367,15 +405,14 @@ fn poll_update_agent_once(
         Path::new(STAGING_DIR_PATH),
         Path::new(STAGED_VERSION_FILE_PATH),
         |digest_url, bundle_url| {
-            let published_digest_raw = client
+            let digest_response = client
                 .get(digest_url)
                 .header("User-Agent", "pi-dashboard-update-agent")
                 .send()
                 .map_err(|error| error.to_string())?
                 .error_for_status()
-                .map_err(|error| error.to_string())?
-                .text()
                 .map_err(|error| error.to_string())?;
+            let published_digest_raw = read_bounded_text(digest_response, MAX_API_RESPONSE_BYTES)?;
             let published_digest =
                 parse_sha256sum_digest(&published_digest_raw).map_err(|error| error.to_string())?;
 
@@ -411,7 +448,21 @@ fn spawn_update_agent_thread(
                 is_within_display_window(&display_windows, &time_zone, now_utc).unwrap_or(true);
             match poll_update_agent_once(&client, &state, &mut handed_off_version, schedule_awake) {
                 Ok(next) => state = next,
-                Err(error) => eprintln!("update agent: poll failed: {error}"),
+                Err(error) => {
+                    eprintln!("update agent: poll failed: {error}");
+                    // The poll itself (fetching the latest release from
+                    // GitHub) failed, but a candidate staged on an earlier,
+                    // successful poll must still be able to activate on
+                    // wake -- it shouldn't wait out another full poll
+                    // interval just because GitHub happened to be
+                    // unreachable this cycle.
+                    try_activate_staged_candidate(
+                        &state,
+                        &mut handed_off_version,
+                        schedule_awake,
+                        Path::new(STAGED_VERSION_FILE_PATH),
+                    );
+                }
             }
             std::thread::sleep(UPDATE_AGENT_POLL_INTERVAL);
         }
@@ -436,15 +487,15 @@ impl SlDeparturesSource {
 impl DeparturesSource for SlDeparturesSource {
     fn fetch_departures(&mut self, site_id: u32) -> Result<Vec<RawDeparture>, DepartureFetchError> {
         let url = format!("https://transport.integration.sl.se/v1/sites/{site_id}/departures");
-        let body = self
+        let response = self
             .client
             .get(&url)
             .send()
             .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(DepartureFetchError::MissingData)?;
         parse_sl_departures_response(&body, &self.time_zone)
     }
 }
@@ -466,15 +517,15 @@ impl SlDeviationsSource {
 impl DeviationsSource for SlDeviationsSource {
     fn fetch_deviations(&mut self, site_id: u32) -> Result<Vec<RawDeviation>, DepartureFetchError> {
         let url = format!("https://deviations.integration.sl.se/v1/messages?site={site_id}");
-        let body = self
+        let response = self
             .client
             .get(&url)
             .send()
             .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(DepartureFetchError::MissingData)?;
         parse_sl_deviations_response(&body)
     }
 }
@@ -547,6 +598,15 @@ fn spawn_departures_refresh_threads(
     }
 }
 
+/// A key set to a blank string (e.g. an empty `EnvironmentFile` entry) must
+/// fail the same way an unset one does, rather than being sent to the
+/// upstream API as an empty credential and surfacing as a confusing 401.
+fn required_api_key(env_var: &str, raw: Option<String>) -> Result<String, StandingsFetchError> {
+    raw.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| StandingsFetchError::MissingData(format!("{env_var} is not set")))
+}
+
 struct FootballDataStandingsSource {
     client: reqwest::blocking::Client,
     api_key: Result<String, StandingsFetchError>,
@@ -558,9 +618,8 @@ impl FootballDataStandingsSource {
             .timeout(STANDINGS_HTTP_TIMEOUT)
             .build()
             .expect("reqwest client must build");
-        let api_key = std::env::var("FOOTBALL_DATA_ORG_API_KEY").map_err(|_| {
-            StandingsFetchError::MissingData("FOOTBALL_DATA_ORG_API_KEY is not set".to_string())
-        });
+        let env_var = "FOOTBALL_DATA_ORG_API_KEY";
+        let api_key = required_api_key(env_var, std::env::var(env_var).ok());
         Self { client, api_key }
     }
 }
@@ -571,18 +630,20 @@ impl StandingsSource for FootballDataStandingsSource {
         competition_code: &str,
     ) -> Result<Vec<StandingsRow>, StandingsFetchError> {
         let api_key = self.api_key.clone()?;
-        let url =
-            format!("https://api.football-data.org/v4/competitions/{competition_code}/standings");
-        let body = self
+        let url = format!(
+            "https://api.football-data.org/v4/competitions/{}/standings",
+            percent_encode_path_segment(competition_code)
+        );
+        let response = self
             .client
             .get(&url)
             .header("X-Auth-Token", api_key)
             .send()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(StandingsFetchError::MissingData)?;
         parse_football_data_standings_response(&body)
     }
 }
@@ -598,9 +659,8 @@ impl HighlightlyStandingsSource {
             .timeout(STANDINGS_HTTP_TIMEOUT)
             .build()
             .expect("reqwest client must build");
-        let api_key = std::env::var("HIGHLIGHTLY_API_KEY").map_err(|_| {
-            StandingsFetchError::MissingData("HIGHLIGHTLY_API_KEY is not set".to_string())
-        });
+        let env_var = "HIGHLIGHTLY_API_KEY";
+        let api_key = required_api_key(env_var, std::env::var(env_var).ok());
         Self { client, api_key }
     }
 }
@@ -608,17 +668,20 @@ impl HighlightlyStandingsSource {
 impl HighlightlySeasonSource for HighlightlyStandingsSource {
     fn resolve_current_season(&mut self, league_id: &str) -> Result<String, StandingsFetchError> {
         let api_key = self.api_key.clone()?;
-        let url = format!("https://soccer.highlightly.net/leagues/{league_id}");
-        let body = self
+        let url = format!(
+            "https://soccer.highlightly.net/leagues/{}",
+            percent_encode_path_segment(league_id)
+        );
+        let response = self
             .client
             .get(&url)
             .header("x-rapidapi-key", api_key)
             .send()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(StandingsFetchError::MissingData)?;
         parse_highlightly_current_season_response(&body)
     }
 
@@ -629,18 +692,20 @@ impl HighlightlySeasonSource for HighlightlyStandingsSource {
     ) -> Result<Vec<StandingsRow>, StandingsFetchError> {
         let api_key = self.api_key.clone()?;
         let url = format!(
-            "https://soccer.highlightly.net/standings?leagueId={league_id}&season={season}"
+            "https://soccer.highlightly.net/standings?leagueId={}&season={}",
+            percent_encode_path_segment(league_id),
+            percent_encode_path_segment(season)
         );
-        let body = self
+        let response = self
             .client
             .get(&url)
             .header("x-rapidapi-key", api_key)
             .send()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(StandingsFetchError::MissingData)?;
         parse_highlightly_standings_response(&body)
     }
 }
@@ -736,7 +801,11 @@ fn spawn_display_power_reconciliation_thread(
                         if let Err(error) = power_control.set_power(power_on) {
                             eprintln!("display power control failed: {error}");
                         } else {
-                            if last_power == Some(false) && power_on {
+                            if should_refresh_departures_on_wake(
+                                last_power == Some(false),
+                                power_on,
+                                touch_wake_active(&touch_snapshot, now_utc),
+                            ) {
                                 notify_all_departures(&departures_wakes);
                             }
                             last_power = Some(power_on);
@@ -751,9 +820,22 @@ fn spawn_display_power_reconciliation_thread(
     });
 }
 
+/// Lets a deployment bind somewhere other than every interface on 8080
+/// (e.g. a loopback-only address behind a reverse proxy) without a
+/// rebuild; an unset or blank override keeps today's default.
+fn remote_control_bind_address(raw: Option<String>) -> String {
+    raw.filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| REMOTE_CONTROL_BIND_ADDRESS_DEFAULT.to_string())
+}
+
 fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
+    let bind_address =
+        remote_control_bind_address(std::env::var(REMOTE_CONTROL_BIND_ADDRESS_ENV_VAR).ok());
     std::thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
+        // This is a small, bearer-token-gated LAN control server running
+        // on its own dedicated OS thread already - a worker-thread pool
+        // buys it nothing it needs.
+        let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()
         {
@@ -765,7 +847,7 @@ fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
         };
         runtime.block_on(async move {
             let router = remote_control::remote_control_router(state);
-            match tokio::net::TcpListener::bind(REMOTE_CONTROL_BIND_ADDRESS).await {
+            match tokio::net::TcpListener::bind(&bind_address).await {
                 Ok(listener) => {
                     if let Err(error) = axum::serve(listener, router).await {
                         eprintln!("remote-control server failed: {error}");
@@ -974,10 +1056,9 @@ async fn main() {
         }
     }
 
-    let (mono_font, sans_font) = load_fonts().expect("vendored fonts must load");
+    let sans_font = load_sans_font().expect("vendored sans font must load");
     let display_font = load_display_font().expect("vendored display font must load");
     let theme = Theme {
-        mono: &mono_font,
         sans: &sans_font,
         display: &display_font,
     };
@@ -1041,6 +1122,12 @@ async fn main() {
             }
             if !power_on {
                 macroquad::window::clear_background(macroquad::color::BLACK);
+                // next_frame() alone relies on vsync to throttle the loop;
+                // without it (e.g. a software-rendered or headless backend)
+                // this would busy-spin redrawing a black screen as fast as
+                // possible. There's nothing time-critical to redraw while
+                // blanked, so an explicit sleep is a safe floor regardless.
+                std::thread::sleep(BLANKED_LOOP_SLEEP);
                 macroquad::window::next_frame().await;
                 continue;
             }
@@ -1263,6 +1350,41 @@ mod tests {
     }
 
     #[test]
+    fn parse_remote_control_token_trims_surrounding_whitespace_like_the_browser_client_does() {
+        // control.html trims the token before sending it
+        // (`tokenInput.value.trim()`); an env var with incidental
+        // surrounding whitespace must resolve to the same value or the
+        // browser client could never successfully authenticate.
+        assert_eq!(
+            parse_remote_control_token(Some("  secret-token\t\n".to_string())),
+            Some("secret-token".to_string())
+        );
+    }
+
+    #[test]
+    fn required_api_key_rejects_a_blank_value_the_same_as_an_unset_one() {
+        assert!(required_api_key("SOME_API_KEY", None).is_err());
+        assert!(required_api_key("SOME_API_KEY", Some("   ".to_string())).is_err());
+        assert_eq!(
+            required_api_key("SOME_API_KEY", Some("  real-key  ".to_string())).unwrap(),
+            "real-key"
+        );
+    }
+
+    #[test]
+    fn remote_control_bind_address_falls_back_to_the_default_when_unset_or_blank() {
+        assert_eq!(remote_control_bind_address(None), REMOTE_CONTROL_BIND_ADDRESS_DEFAULT);
+        assert_eq!(
+            remote_control_bind_address(Some("   ".to_string())),
+            REMOTE_CONTROL_BIND_ADDRESS_DEFAULT
+        );
+        assert_eq!(
+            remote_control_bind_address(Some("127.0.0.1:9000".to_string())),
+            "127.0.0.1:9000"
+        );
+    }
+
+    #[test]
     fn effective_display_power_honors_touch_wake_until_expiry() {
         let now = OffsetDateTime::from_unix_timestamp(1_795_600_800).expect("valid timestamp");
         let idle = TouchState::new();
@@ -1296,6 +1418,18 @@ mod tests {
             &awake,
             now + time::Duration::seconds(60)
         ));
+    }
+
+    #[test]
+    fn should_refresh_departures_on_wake_skips_the_duplicate_touch_triggered_refresh() {
+        // Schedule/override-driven wake: refresh, as before.
+        assert!(should_refresh_departures_on_wake(true, true, false));
+        // Touch-driven wake: skip, since touch::wake() already requested
+        // its own refresh when the tap was handled.
+        assert!(!should_refresh_departures_on_wake(true, true, true));
+        // No transition, or turning off: never refresh.
+        assert!(!should_refresh_departures_on_wake(false, true, false));
+        assert!(!should_refresh_departures_on_wake(true, false, false));
     }
 
     #[test]
@@ -1479,6 +1613,46 @@ mod tests {
 
         assert_eq!(download_calls, 1);
         assert!(!staged_version_path.exists());
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn a_staged_candidate_activates_on_wake_even_when_the_github_poll_is_failing() {
+        // Reproduces the bug: activation used to be reachable only through
+        // process_update_release, which bails out via `?` as soon as the
+        // GitHub poll itself fails -- so a candidate staged on an earlier,
+        // successful poll could never activate while GitHub happened to be
+        // unreachable at wake. try_activate_staged_candidate must not
+        // depend on that poll succeeding (or running at all).
+        let test_dir = std::env::temp_dir().join(format!(
+            "pi-dashboard-update-github-offline-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        let staged_version_path = test_dir.join("staged-version.txt");
+        std::fs::create_dir_all(&test_dir).expect("test dir must be created");
+
+        let mut staged_state = UpdateAgentState::starting_at("0.1.0");
+        staged_state.status = dashboard_core::update_agent::UpdateAgentStatus::Staged;
+        staged_state.candidate_version = Some("v2.0.0".to_string());
+        let mut handed_off_version = None;
+
+        // Standby: the poll "failing" here means try_activate_staged_candidate
+        // is simply never reached for this cycle -- it must not activate.
+        try_activate_staged_candidate(&staged_state, &mut handed_off_version, false, &staged_version_path);
+        assert!(!staged_version_path.exists());
+        assert_eq!(handed_off_version, None);
+
+        // Wake, with no successful GitHub poll in between: this is the
+        // exact call spawn_update_agent_thread now makes from its Err
+        // branch, independent of poll_update_agent_once ever succeeding.
+        try_activate_staged_candidate(&staged_state, &mut handed_off_version, true, &staged_version_path);
+        assert_eq!(
+            std::fs::read_to_string(&staged_version_path).expect("staged version file must exist"),
+            "v2.0.0"
+        );
+        assert_eq!(handed_off_version.as_deref(), Some("v2.0.0"));
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }

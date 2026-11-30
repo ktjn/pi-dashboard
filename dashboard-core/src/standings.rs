@@ -263,7 +263,7 @@ pub fn parse_highlightly_standings_response(
             position: row.position,
             team: row.team.name.clone(),
             played: row.total.games,
-            goal_difference: row.total.scored_goals - row.total.received_goals,
+            goal_difference: row.total.scored_goals.saturating_sub(row.total.received_goals),
             points: row.points,
         })
         .collect())
@@ -497,7 +497,9 @@ impl StandingsBoard {
             return StandingsPanelState::Unavailable;
         };
 
-        let age = now - snapshot.fetched_at;
+        // A backward clock step (e.g. an NTP correction) must not surface
+        // as a negative age in the UI.
+        let age = (now - snapshot.fetched_at).max(Duration::ZERO);
         if age <= STANDINGS_STALE_AFTER {
             StandingsPanelState::Fresh(snapshot.rows.clone())
         } else {
@@ -527,17 +529,19 @@ impl StandingsRotation {
         }
     }
 
-    /// Returns the competition id that should be shown at `now`. Panics
-    /// only if constructed with zero competitions, which is a programmer
-    /// error (`board_config.rs` already rejects an empty `competitions`
-    /// list at `board.toml` load time - `panel_rotation.panels` itself is
-    /// unused here) - not a possible runtime/network input.
+    /// Returns the competition id that should be shown at `now`, or `""`
+    /// if constructed with zero competitions. `board_config.rs` rejects an
+    /// empty *configured* `competitions` list, but callers can still
+    /// construct a `StandingsRotation` from a dynamically filtered subset
+    /// (e.g. every league currently off-season, with no calendar panel to
+    /// fall back to) that is empty on a given day -- a real runtime state,
+    /// not a programmer error, so this must degrade gracefully rather than
+    /// crash the whole renderer.
     pub fn active_competition(&self, now: time::OffsetDateTime) -> &str {
         let len = self.competition_ids.len();
-        assert!(
-            len > 0,
-            "StandingsRotation requires at least one competition"
-        );
+        if len == 0 {
+            return "";
+        }
         if len == 1 || self.interval_seconds == 0 {
             return &self.competition_ids[0];
         }
@@ -572,6 +576,22 @@ mod tests {
         assert_eq!(
             rotation.active_competition(time::OffsetDateTime::UNIX_EPOCH),
             "allsvenskan"
+        );
+    }
+
+    #[test]
+    fn rotation_never_panics_with_zero_competitions() {
+        // A real runtime state, not a programmer error: every configured
+        // league can be off-season on a given day, with no calendar panel
+        // configured to fall back to.
+        let rotation = StandingsRotation::new(Vec::new(), 15);
+        assert_eq!(
+            rotation.active_competition(time::OffsetDateTime::UNIX_EPOCH),
+            ""
+        );
+        assert_eq!(
+            rotation.rotation_progress(time::OffsetDateTime::UNIX_EPOCH),
+            0.0
         );
     }
 

@@ -1,7 +1,7 @@
 use crate::atomic_fs;
 use crate::power::WakeSignal;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,9 +20,11 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
 use std::time::Instant;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tower_http::timeout::TimeoutLayer;
 
 /// `override-request`'s `action` vocabulary. `spec.yaml` only specifies the
 /// field is a `string`; `pi-dashboard-spec.md`'s PI-08 section describes an
@@ -165,11 +167,28 @@ pub struct RemoteControlState {
     pub started_at: Instant,
 }
 
+/// The only valid `/control` body is `{"action":"on"|"off"|"clear"}`, a few
+/// dozen bytes; axum's 2 MiB default body limit would let an unauthenticated
+/// caller force that much buffering before `authorize` ever runs.
+const CONTROL_BODY_LIMIT_BYTES: usize = 4 * 1024;
+const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// Generic 500 body: the real cause is logged server-side via `eprintln!`
+/// instead, so a client never sees internal details like a filesystem path
+/// or an I/O error message.
+const INTERNAL_ERROR_BODY: &str = "internal error";
+
 pub fn remote_control_router(state: RemoteControlState) -> Router {
     Router::new()
         .route("/", get(index_handler))
-        .route("/control", post(control_handler))
+        .route(
+            "/control",
+            post(control_handler).layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES)),
+        )
         .route("/status", get(status_handler))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            REQUEST_TIMEOUT,
+        ))
         .with_state(state)
 }
 
@@ -184,15 +203,15 @@ async fn index_handler() -> Html<&'static str> {
     Html(include_str!("../web/control.html"))
 }
 
+/// Delegates to `subtle` rather than a hand-rolled accumulator: a
+/// branchless XOR-and-OR loop is the right shape for constant-time
+/// comparison, but nothing stops LLVM from "optimizing" it back into a
+/// short-circuiting comparison since the compiler has no way to know the
+/// timing side-channel matters. `subtle::ConstantTimeEq` uses
+/// `black_box`-style barriers specifically to prevent that.
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = left.len() ^ right.len();
-    let max_len = left.len().max(right.len());
-    for index in 0..max_len {
-        let a = left.get(index).copied().unwrap_or(0);
-        let b = right.get(index).copied().unwrap_or(0);
-        diff |= usize::from(a ^ b);
-    }
-    diff == 0
+    use subtle::ConstantTimeEq;
+    left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
 fn authorize(headers: &HeaderMap, expected_token: &str) -> bool {
@@ -253,11 +272,11 @@ async fn control_handler(
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => {
                     eprintln!("override file clear failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
                 }
                 Err(error) => {
                     eprintln!("override file clear task failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
                 }
             }
         }
@@ -271,7 +290,8 @@ async fn control_handler(
                 match next_window_boundary(&state.display_windows, &state.time_zone, now_utc) {
                     Ok(expires_at) => expires_at,
                     Err(error) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                        eprintln!("next window boundary computation failed: {error}");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
                             .into_response();
                     }
                 };
@@ -291,11 +311,11 @@ async fn control_handler(
                 Ok(Ok(updated)) => Some(updated),
                 Ok(Err(error)) => {
                     eprintln!("override file write failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
                 }
                 Err(error) => {
                     eprintln!("override file write task failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
                 }
             }
         }
@@ -324,7 +344,7 @@ async fn status_handler(State(state): State<RemoteControlState>, headers: Header
             Ok(override_state) => override_state,
             Err(error) => {
                 eprintln!("override file read task failed: {error}");
-                return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
             }
         };
     *state
@@ -343,6 +363,25 @@ fn panel_freshness_label(label: &str, fresh: bool, stale: bool) -> String {
         "stale"
     } else {
         "unavailable"
+    };
+    format!("{label}={status}")
+}
+
+/// Worst-case aggregation across a multi-item panel (every configured
+/// station, every configured competition): any single unavailable item
+/// makes the whole label `unavailable`, and any stale item (with nothing
+/// unavailable) makes it `stale`. The previous "fresh if *any* item is
+/// fresh" rule hid a real partial outage -- e.g. one station down while
+/// another was fresh reported the whole panel as `fresh`.
+fn group_freshness_label(label: &str, items: &[(bool, bool)]) -> String {
+    let any_unavailable = items.iter().any(|&(fresh, stale)| !fresh && !stale);
+    let any_stale = items.iter().any(|&(_, stale)| stale);
+    let status = if items.is_empty() || any_unavailable {
+        "unavailable"
+    } else if any_stale {
+        "stale"
+    } else {
+        "fresh"
     };
     format!("{label}={status}")
 }
@@ -391,16 +430,16 @@ fn build_status_report(
             .departures_board
             .lock()
             .expect("departures board mutex poisoned");
-        let mut any_fresh = false;
-        let mut any_stale = false;
-        for station in state.stations.iter() {
-            match board.station_state(station, now_utc) {
-                DeparturesPanelState::Fresh(_) => any_fresh = true,
-                DeparturesPanelState::Stale { .. } => any_stale = true,
-                DeparturesPanelState::Unavailable => {}
-            }
-        }
-        panel_freshness_label("departures", any_fresh, any_stale)
+        let items: Vec<(bool, bool)> = state
+            .stations
+            .iter()
+            .map(|station| match board.station_state(station, now_utc) {
+                DeparturesPanelState::Fresh(_) => (true, false),
+                DeparturesPanelState::Stale { .. } => (false, true),
+                DeparturesPanelState::Unavailable => (false, false),
+            })
+            .collect();
+        group_freshness_label("departures", &items)
     };
 
     let standings_label = {
@@ -408,16 +447,18 @@ fn build_status_report(
             .standings_board
             .lock()
             .expect("standings board mutex poisoned");
-        let mut any_fresh = false;
-        let mut any_stale = false;
-        for competition_id in state.competition_ids.iter() {
-            match board.competition_state(competition_id, now_utc) {
-                StandingsPanelState::Fresh(_) => any_fresh = true,
-                StandingsPanelState::Stale { .. } => any_stale = true,
-                StandingsPanelState::Unavailable => {}
-            }
-        }
-        panel_freshness_label("standings", any_fresh, any_stale)
+        let items: Vec<(bool, bool)> = state
+            .competition_ids
+            .iter()
+            .map(
+                |competition_id| match board.competition_state(competition_id, now_utc) {
+                    StandingsPanelState::Fresh(_) => (true, false),
+                    StandingsPanelState::Stale { .. } => (false, true),
+                    StandingsPanelState::Unavailable => (false, false),
+                },
+            )
+            .collect();
+        group_freshness_label("standings", &items)
     };
 
     let mut labels = vec![weather_label, departures_label, standings_label];
@@ -734,6 +775,49 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[tokio::test]
+    async fn control_rejects_an_oversized_body_before_it_is_fully_buffered() {
+        let override_path = unique_override_path("oversized-body");
+        let router = remote_control_router(test_state(override_path, "secret-token"));
+        let oversized = format!(
+            "{{\"action\":\"off\",\"padding\":\"{}\"}}",
+            "x".repeat(CONTROL_BODY_LIMIT_BYTES)
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri("/control")
+            .header("authorization", "Bearer secret-token")
+            .header("content-type", "application/json")
+            .body(Body::from(oversized))
+            .expect("request must build");
+        let response = router.oneshot(request).await.expect("router must respond");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn control_returns_a_generic_500_body_not_the_underlying_io_error() {
+        // A directory, not a file: write_override_atomic's rename onto it
+        // fails, giving a real OverrideFileError to render into the
+        // response -- which must not leak its message (e.g. a filesystem
+        // path) to the client.
+        let override_dir = unique_override_path("generic-500-body");
+        std::fs::create_dir_all(&override_dir).expect("setup dir must be created");
+        let router = remote_control_router(test_state(override_dir.clone(), "secret-token"));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/control")
+            .header("authorization", "Bearer secret-token")
+            .header("content-type", "application/json")
+            .body(Body::from("{\"action\":\"off\"}"))
+            .expect("request must build");
+        let response = router.oneshot(request).await.expect("router must respond");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = body_bytes(response).await;
+        assert_eq!(bytes, INTERNAL_ERROR_BODY.as_bytes());
+
+        std::fs::remove_dir_all(&override_dir).ok();
+    }
+
     /// Any file in `path`'s parent directory whose name starts with `path`'s
     /// own file name and ends in `.tmp` - i.e. a leftover `tmp_path_for`
     /// staging file that was never cleaned up by a successful rename.
@@ -765,8 +849,8 @@ mod tests {
         // `<path>.tmp` name never collides, and a leftover temp file is
         // vacuously absent in a sequential test too. Spawning several
         // concurrent writer threads against the same path is what actually
-        // exercises `tmp_path_for`'s per-call uniqueness (fix 2) and
-        // confirms no staging file is ever left behind once every write has
+        // exercises `tmp_path_for`'s per-call uniqueness and confirms no
+        // staging file is ever left behind once every write has
         // completed - not just that a single write happens to clean up.
         let override_path = unique_override_path("atomic-write-concurrent");
         let writer_count = 8;
@@ -807,11 +891,11 @@ mod tests {
         // `req-override-concurrency`'s companion failure mode to the
         // torn-read test below: this one is about writer-vs-writer
         // collision on the shared staging file, not writer-vs-reader
-        // visibility. Before fix 2, a fixed `<path>.tmp` name let two
-        // concurrent writers interleave as
+        // visibility. A fixed `<path>.tmp` name would let two concurrent
+        // writers interleave as
         // `A:write(tmp) -> B:write(tmp) -> A:rename(tmp->path) ->
-        // B:rename(tmp->path)`, so B's rename failed with ENOENT because
-        // A's rename had already consumed the shared tmp file. Every write
+        // B:rename(tmp->path)`, so B's rename fails with ENOENT because
+        // A's rename already consumed the shared tmp file. Every write
         // across every thread must succeed once each writer's temp file is
         // unique.
         let override_path = unique_override_path("writer-collision");
@@ -954,6 +1038,36 @@ mod tests {
         assert!(!constant_time_eq(b"a", b""));
         assert!(!constant_time_eq(b"abc", b"abc\0"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn group_freshness_label_reports_the_worst_item_not_the_best() {
+        const FRESH: (bool, bool) = (true, false);
+        const STALE: (bool, bool) = (false, true);
+        const UNAVAILABLE: (bool, bool) = (false, false);
+
+        // Worst-case, not best-case: one fresh station alongside one down
+        // station must still surface the outage, not report "fresh".
+        assert_eq!(
+            group_freshness_label("departures", &[FRESH, UNAVAILABLE]),
+            "departures=unavailable"
+        );
+        assert_eq!(
+            group_freshness_label("departures", &[FRESH, STALE]),
+            "departures=stale"
+        );
+        assert_eq!(
+            group_freshness_label("departures", &[FRESH, FRESH]),
+            "departures=fresh"
+        );
+        assert_eq!(
+            group_freshness_label("departures", &[STALE, UNAVAILABLE]),
+            "departures=unavailable"
+        );
+        assert_eq!(
+            group_freshness_label("departures", &[]),
+            "departures=unavailable"
+        );
     }
 
     #[tokio::test]
@@ -1222,6 +1336,15 @@ mod tests {
         assert!(html.contains("isRefreshing"));
         assert!(html.contains("lastFreshnessKey"));
         assert!(html.contains("renderStatusReport"));
+        // The calendar card is optional: the server only ever emits
+        // "calendar=..." when one is configured, so a board without one
+        // must hide the card rather than show a permanent false outage.
+        assert!(html.contains("optional: true"));
+        assert!(html.contains("!optional || parsed.has(key)"));
+        // A slow refreshStatus() poll resolving after a faster sendAction()
+        // must not overwrite the UI with a stale status report.
+        assert!(html.contains("requestSeq"));
+        assert!(html.contains("latestAppliedSeq"));
     }
 
     #[tokio::test]

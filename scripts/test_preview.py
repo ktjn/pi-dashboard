@@ -1,6 +1,7 @@
 import contextlib
 import http.client
 import io
+import socket
 import subprocess
 import sys
 import tempfile
@@ -176,6 +177,36 @@ class TestNativeRunEnv(unittest.TestCase):
         self.assertEqual(result["DISPLAY_POWER_BACKEND"], "sysfs")
 
 
+class TestResolveAddressFamily(unittest.TestCase):
+    def test_ipv4_literals_use_af_inet(self) -> None:
+        self.assertEqual(preview.resolve_address_family("127.0.0.1"), socket.AF_INET)
+        self.assertEqual(preview.resolve_address_family("0.0.0.0"), socket.AF_INET)
+
+    def test_ipv6_literals_use_af_inet6(self) -> None:
+        self.assertEqual(preview.resolve_address_family("::1"), socket.AF_INET6)
+        self.assertEqual(preview.resolve_address_family("::"), socket.AF_INET6)
+
+    def test_non_literal_hosts_default_to_af_inet(self) -> None:
+        self.assertEqual(preview.resolve_address_family("localhost"), socket.AF_INET)
+        self.assertEqual(preview.resolve_address_family(""), socket.AF_INET)
+
+
+class TestCargoTargetDir(unittest.TestCase):
+    def test_defaults_to_repo_root_target(self) -> None:
+        with patch.dict(preview.os.environ, {}, clear=True):
+            self.assertEqual(
+                preview.cargo_target_dir(Path("/repo")), Path("/repo/target")
+            )
+
+    def test_respects_cargo_target_dir_override(self) -> None:
+        with patch.dict(
+            preview.os.environ, {"CARGO_TARGET_DIR": "/custom/target"}, clear=True
+        ):
+            self.assertEqual(
+                preview.cargo_target_dir(Path("/repo")), Path("/custom/target")
+            )
+
+
 class TestStageWebBundle(unittest.TestCase):
     def _populate_repo(
         self, repo_root: Path, profile: str, include_wasm: bool = True
@@ -224,6 +255,34 @@ class TestStageWebBundle(unittest.TestCase):
             self._populate_repo(repo_root, "release")
 
             staged = preview.stage_web_bundle(repo_root, True, preview_dir)
+
+            self.assertEqual(staged, preview_dir)
+            self.assertEqual(
+                (preview_dir / "dashboard-web.wasm").read_bytes(),
+                b"\x00asm\x01\x00\x00\x00",
+            )
+
+    def test_respects_cargo_target_dir_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp) / "repo"
+            preview_dir = Path(tmp) / "preview"
+            custom_target = Path(tmp) / "custom-target"
+
+            web_dir = repo_root / "dashboard-web" / "web"
+            web_dir.mkdir(parents=True, exist_ok=True)
+            (web_dir / "index.html").write_bytes(b"<html>preview</html>")
+            (web_dir / "mq_js_bundle.js").write_bytes(b"console.log('mq');")
+            (web_dir / "live_fetch.js").write_bytes(b"console.log('live');")
+            wasm_dir = custom_target / "wasm32-unknown-unknown" / "debug"
+            wasm_dir.mkdir(parents=True, exist_ok=True)
+            (wasm_dir / "dashboard-web.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+
+            with patch.dict(
+                preview.os.environ,
+                {"CARGO_TARGET_DIR": str(custom_target)},
+                clear=True,
+            ):
+                staged = preview.stage_web_bundle(repo_root, False, preview_dir)
 
             self.assertEqual(staged, preview_dir)
             self.assertEqual(

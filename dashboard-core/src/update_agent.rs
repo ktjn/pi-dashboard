@@ -87,26 +87,30 @@ struct RawRelease {
 /// Parses GitHub's `GET /repos/.../releases/latest` response shape.
 /// `ci.yml` publishes exactly two bundle-related assets per release - the
 /// `.tar.gz` bundle and its `.tar.gz.sha256` digest (`req-ci-validates-release`:
-/// "a published release includes a verifiable digest for its bundle") - so
-/// this looks them up by suffix rather than a fixed index.
+/// "a published release includes a verifiable digest for its bundle"). The
+/// digest asset is matched by its exact expected name (`<bundle-name>.sha256`),
+/// not merely by suffix: a release with more than one `.tar.gz` asset (e.g.
+/// a future second architecture) could otherwise pair one bundle's name
+/// with another's digest, silently defeating the verification.
 pub fn parse_github_latest_release(json: &str) -> Result<ReleaseAssets, ReleaseCheckError> {
     let release: RawRelease = serde_json::from_str(json)
         .map_err(|error| ReleaseCheckError::InvalidJson(error.to_string()))?;
 
-    let bundle_url = release
+    let bundle = release
         .assets
         .iter()
         .find(|asset| asset.name.ends_with(".tar.gz"))
-        .map(|asset| asset.browser_download_url.clone())
         .ok_or_else(|| ReleaseCheckError::MissingAsset("no .tar.gz bundle asset".to_string()))?;
+    let expected_digest_name = format!("{}.sha256", bundle.name);
     let digest_url = release
         .assets
         .iter()
-        .find(|asset| asset.name.ends_with(".tar.gz.sha256"))
+        .find(|asset| asset.name == expected_digest_name)
         .map(|asset| asset.browser_download_url.clone())
         .ok_or_else(|| {
-            ReleaseCheckError::MissingAsset("no .tar.gz.sha256 digest asset".to_string())
+            ReleaseCheckError::MissingAsset(format!("no {expected_digest_name} digest asset"))
         })?;
+    let bundle_url = bundle.browser_download_url.clone();
 
     Ok(ReleaseAssets {
         version: release.tag_name,
@@ -159,6 +163,30 @@ fn same_version(left: &str, right: &str) -> bool {
     normalize_version(left) == normalize_version(right)
 }
 
+/// `None` if `version` isn't a plain `MAJOR.MINOR.PATCH` (optionally
+/// `v`-prefixed) string -- the only shape `ci.yml`'s tags actually use.
+fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = normalize_version(version).split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// True only when both parse as semver and `candidate` is strictly greater.
+/// If either fails to parse, this can't rule a downgrade out, so it
+/// returns `false` (not a confirmed downgrade) rather than erring on a
+/// version format this project doesn't actually use.
+fn is_confirmed_downgrade(candidate: &str, current: &str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (Some(candidate), Some(current)) => candidate < current,
+        _ => false,
+    }
+}
+
 pub fn evaluate_candidate(
     state: &UpdateAgentState,
     release: ReleaseAssets,
@@ -168,6 +196,13 @@ pub fn evaluate_candidate(
     next.last_checked_at = Some(now);
 
     if same_version(&release.version, &state.current_version) {
+        return (next, PollEffect::NoAction);
+    }
+    // GitHub's "latest release" can regress (a release deleted/yanked, or
+    // "latest" retargeted) to something older than what's already
+    // running. Without this, that would be staged and activated as if it
+    // were a legitimate update.
+    if is_confirmed_downgrade(&release.version, &state.current_version) {
         return (next, PollEffect::NoAction);
     }
     let same_as_candidate = state

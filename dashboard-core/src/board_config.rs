@@ -6,6 +6,7 @@ use time::Time;
 use time::macros::format_description;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawBoardConfig {
     location: RawLocation,
     #[serde(default)]
@@ -20,6 +21,7 @@ struct RawBoardConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawLocation {
     time_zone: String,
     latitude: f64,
@@ -27,6 +29,7 @@ struct RawLocation {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawStation {
     site_id: u32,
     name: String,
@@ -36,6 +39,7 @@ struct RawStation {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCompetition {
     id: String,
     provider: String,
@@ -51,6 +55,7 @@ struct RawCompetition {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawDisplayWindow {
     day_type: String,
     start: String,
@@ -58,12 +63,14 @@ struct RawDisplayWindow {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCalendar {
     calendar_id: String,
     credential_ref: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawPanelRotation {
     interval_seconds: u32,
     #[serde(default)]
@@ -71,6 +78,7 @@ struct RawPanelRotation {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawTouch {
     enabled: bool,
     #[serde(default)]
@@ -179,13 +187,31 @@ pub struct SeasonWindow {
     pub end: (i8, i8),
 }
 
+/// `jiff::civil::Date::new(year, 2, 29)` in a non-leap year.
+/// `jiff::civil::Date::new(year, month, day)` otherwise -- clamping Feb 29
+/// to Feb 28 so a season boundary configured on Feb 29 doesn't vanish for
+/// three years out of four.
+fn date_in_year(year: i16, month: i8, day: i8) -> Result<jiff::civil::Date, jiff::Error> {
+    if (month, day) == (2, 29) && !jiff::civil::Date::new(year, 1, 1)?.in_leap_year() {
+        jiff::civil::Date::new(year, 2, 28)
+    } else {
+        jiff::civil::Date::new(year, month, day)
+    }
+}
+
 impl SeasonWindow {
     /// True from `SEASON_GRACE_DAYS` before the season start until
     /// `SEASON_GRACE_DAYS` after its end, in any year.
     pub fn is_active_on(&self, date: jiff::civil::Date) -> bool {
         let grace = jiff::Span::new().days(SEASON_GRACE_DAYS);
-        (date.year() - 1..=date.year()).any(|year| {
-            let Ok(start) = jiff::civil::Date::new(year, self.start.0, self.start.1) else {
+        // `date.year()+1` matters too: a season starting in January needs
+        // its pre-season grace window (days before the start, reaching
+        // back into the *previous* December) to be found when `date` is
+        // in December and the season in question starts the *following*
+        // January -- a window of only [date.year()-1, date.year()] misses
+        // that candidate start year entirely.
+        (date.year() - 1..=date.year() + 1).any(|year| {
+            let Ok(start) = date_in_year(year, self.start.0, self.start.1) else {
                 return false;
             };
             let end_year = if self.end >= self.start {
@@ -193,7 +219,7 @@ impl SeasonWindow {
             } else {
                 year + 1
             };
-            let Ok(end) = jiff::civil::Date::new(end_year, self.end.0, self.end.1) else {
+            let Ok(end) = date_in_year(end_year, self.end.0, self.end.1) else {
                 return false;
             };
             match (start.checked_sub(grace), end.checked_add(grace)) {
@@ -354,6 +380,25 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
     }
     let mut competitions = Vec::with_capacity(raw.competitions.len());
     for (index, competition) in raw.competitions.into_iter().enumerate() {
+        if competition.id.trim().is_empty() {
+            return Err(BoardConfigError::Invalid(format!(
+                "competitions[{index}].id: must not be blank"
+            )));
+        }
+        if competition.competition_code.trim().is_empty() {
+            return Err(BoardConfigError::Invalid(format!(
+                "competitions[{index}].competition_code: must not be blank"
+            )));
+        }
+        if let Some(earlier) = competitions
+            .iter()
+            .position(|other: &Competition| other.id == competition.id)
+        {
+            return Err(BoardConfigError::Invalid(format!(
+                "competitions[{index}].id: '{}' duplicates competitions[{earlier}].id",
+                competition.id
+            )));
+        }
         let provider = FootballProvider::parse(&competition.provider).ok_or_else(|| {
             BoardConfigError::Invalid(format!(
                 "competitions[{index}].provider: '{}' is not a recognized provider (expected football-data-org or highlightly)",
@@ -441,10 +486,28 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
                     "calendar.calendar_id: must not be blank".to_string(),
                 ));
             }
-            if calendar.credential_ref.trim().is_empty() {
+            let credential_ref = calendar.credential_ref.trim();
+            if credential_ref.is_empty() {
                 return Err(BoardConfigError::Invalid(
                     "calendar.credential_ref: must not be blank".to_string(),
                 ));
+            }
+            // Must be settable as a POSIX environment variable name (it's
+            // read via std::env::var): a value like "google-service-account"
+            // looks plausible but can't actually be exported via a shell or
+            // a systemd EnvironmentFile, so std::env::var would always fail
+            // with a confusing "not set" error at runtime.
+            let is_valid_env_var_name = credential_ref
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && credential_ref
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !is_valid_env_var_name {
+                return Err(BoardConfigError::Invalid(format!(
+                    "calendar.credential_ref: '{credential_ref}' is not a valid environment variable name"
+                )));
             }
             Some(CalendarConfig {
                 calendar_id: calendar.calendar_id.trim().to_string(),

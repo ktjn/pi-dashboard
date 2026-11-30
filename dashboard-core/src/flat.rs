@@ -100,15 +100,19 @@ fn fraction_between(
 }
 
 pub fn daylight_bar(window: &DaylightWindow, now: jiff::civil::DateTime) -> Option<DaylightBar> {
-    let sunrise = fraction_between(window.civil_dawn, window.civil_dusk, window.sunrise)?;
-    let sunset = fraction_between(window.civil_dawn, window.civil_dusk, window.sunset)?;
+    let sunrise = fraction_between(window.civil_dawn, window.civil_dusk, window.sunrise)?.clamp(0.0, 1.0);
+    let sunset = fraction_between(window.civil_dawn, window.civil_dusk, window.sunset)?.clamp(0.0, 1.0);
+    // An out-of-order solar event pairing shouldn't be possible, but
+    // `draw_daylight` clamps `now` into `sunrise..=sunset`, which panics if
+    // `sunrise > sunset`. Rather than silently swap the two (which would
+    // draw a bar lit in the wrong place), treat it the same as any other
+    // unusable window: no bar at all.
+    if sunrise > sunset {
+        return None;
+    }
     let now = fraction_between(window.civil_dawn, window.civil_dusk, now)
         .filter(|fraction| (0.0..=1.0).contains(fraction));
-    Some(DaylightBar {
-        sunrise: sunrise.clamp(0.0, 1.0),
-        sunset: sunset.clamp(0.0, 1.0),
-        now,
-    })
+    Some(DaylightBar { sunrise, sunset, now })
 }
 
 pub fn local_civil_now(clock: &LocalClock) -> Option<jiff::civil::DateTime> {
@@ -306,12 +310,20 @@ fn fit_text(text: &str, max_width: f32, font: &Font, size: u16) -> String {
     if text_width(text, font, size) <= max_width {
         return text.to_string();
     }
+    // Measures each character once and tracks a running total, rather than
+    // re-measuring the whole (growing) prefix on every character - this is
+    // called several times per frame, so an O(n) walk over O(1)-sized
+    // allocations matters more than it would one-off.
+    let ellipsis_width = text_width("…", font, size);
+    let budget = max_width - ellipsis_width;
+    let mut width = 0.0;
     let mut clipped = String::new();
     for ch in text.chars() {
-        let candidate = format!("{clipped}{ch}…");
-        if text_width(&candidate, font, size) > max_width {
+        let ch_width = text_width(&ch.to_string(), font, size);
+        if width + ch_width > budget {
             break;
         }
+        width += ch_width;
         clipped.push(ch);
     }
     format!("{}…", clipped.trim_end())
@@ -476,17 +488,25 @@ fn draw_station_card(
         mode_color,
         theme.display,
     );
+    // The stale pill's position is needed up front so the name/walk text
+    // can be fit into whatever room is left before it, rather than drawn
+    // blind and overlapping once the pill is added after.
+    let stale_pill = card.stale_note.as_ref().map(|note| {
+        let size = 28;
+        let pill_w = text_width(note, theme.sans, size) + 36.0;
+        (note, inner_right - pill_w, pill_w, size)
+    });
+    let header_right_limit = stale_pill
+        .as_ref()
+        .map(|&(_, pill_x, _, _)| pill_x - 16.0)
+        .unwrap_or(inner_right);
+
     let name_x = inner_x + badge_w + 20.0;
-    draw_text(
-        meta.name,
-        name_x,
-        header_mid + 16.0,
-        theme.display,
-        46,
-        colors.text,
-    );
+    let name = fit_text(meta.name, header_right_limit - name_x, theme.display, 46);
+    draw_text(&name, name_x, header_mid + 16.0, theme.display, 46, colors.text);
     let walk = format!("{} min walk", meta.walk_time_min);
-    let walk_x = name_x + text_width(meta.name, theme.display, 46) + 20.0;
+    let walk_x = name_x + text_width(&name, theme.display, 46) + 20.0;
+    let walk = fit_text(&walk, header_right_limit - walk_x, theme.sans, 32);
     draw_text(
         &walk,
         walk_x,
@@ -496,10 +516,7 @@ fn draw_station_card(
         colors.muted,
     );
 
-    if let Some(note) = &card.stale_note {
-        let size = 28;
-        let pill_w = text_width(note, theme.sans, size) + 36.0;
-        let pill_x = inner_right - pill_w;
+    if let Some((note, pill_x, pill_w, size)) = stale_pill {
         stroke_rounded_rect(
             pill_x,
             header_mid - 22.0,
@@ -539,14 +556,17 @@ fn draw_station_card(
             draw_secondary_row(row, mode_color, inner_x, inner_right, colors, theme);
         }
         if let Some(detail) = &row.expanded {
+            let detail_max_width = inner_right - inner_x;
             let mut baseline = detail.y + 34.0;
             for line in &detail.disruption_lines {
-                draw_text(line, inner_x, baseline, theme.sans, 30, colors.warn);
+                let fitted = fit_text(line, detail_max_width, theme.sans, 30);
+                draw_text(&fitted, inner_x, baseline, theme.sans, 30, colors.warn);
                 baseline += 40.0;
             }
             if !detail.upcoming.is_empty() {
                 let upcoming = format!("Nästa: {}", detail.upcoming.join(" · "));
-                draw_text(&upcoming, inner_x, baseline, theme.sans, 30, colors.text);
+                let fitted = fit_text(&upcoming, detail_max_width, theme.sans, 30);
+                draw_text(&fitted, inner_x, baseline, theme.sans, 30, colors.text);
             }
         }
     }
@@ -627,6 +647,12 @@ fn draw_hero_row(
     let block_h = row.height - 8.0;
     let block_mid = block_y + block_h / 2.0;
 
+    // A countdown wide enough to not fit the nominal block (e.g. a 3-digit
+    // minute count) must push the line/destination block to its right
+    // rather than overlap it - `block_width` is only ever widened, never
+    // narrowed, so the usual case keeps today's fixed layout.
+    let mut block_width = HERO_BLOCK_WIDTH;
+
     let foreground = if tone == CountdownTone::Now {
         fill_rounded_rect(
             inner_x,
@@ -644,6 +670,7 @@ fn draw_hero_row(
     if hero.lead.is_empty() {
         let size = 96;
         let width = text_width(&hero.value, theme.display, size);
+        block_width = block_width.max(width);
         let x = inner_x + (HERO_BLOCK_WIDTH - width) / 2.0;
         draw_text(
             &hero.value,
@@ -659,6 +686,7 @@ fn draw_hero_row(
         let value_w = text_width(&hero.value, theme.display, value_size);
         let unit_w = text_width(hero.unit, theme.sans, unit_size);
         let total = lead_w + 14.0 + value_w + 12.0 + unit_w;
+        block_width = block_width.max(total);
         let mut x = inner_x + ((HERO_BLOCK_WIDTH - total) / 2.0).max(0.0);
         let baseline = block_mid + 47.0;
         draw_text(hero.lead, x, baseline, theme.sans, lead_size, foreground);
@@ -675,7 +703,7 @@ fn draw_hero_row(
         draw_text(hero.unit, x, baseline, theme.sans, unit_size, foreground);
     }
 
-    let text_x = inner_x + HERO_BLOCK_WIDTH + 36.0;
+    let text_x = inner_x + block_width + 36.0;
     let badge_w = draw_line_badge(
         &row.group.line,
         (text_x, block_mid - 50.0),
@@ -753,8 +781,12 @@ fn draw_secondary_row(
         .as_deref()
         .map(|text| text_width(text, theme.sans, 30) + 24.0)
         .unwrap_or(0.0);
-    let dest_max = inner_right - countdown_w - 32.0 - dest_x - following_w;
-    let destination = fit_text(&row.group.destination, dest_max.max(80.0), theme.sans, 38);
+    // No floor on the available width: a wide countdown plus a long
+    // "following" list can legitimately leave less than 80px for the
+    // destination, and `fit_text` degrades to "…" rather than overlapping
+    // the countdown that's already drawn to its right.
+    let dest_max = (inner_right - countdown_w - 32.0 - dest_x - following_w).max(0.0);
+    let destination = fit_text(&row.group.destination, dest_max, theme.sans, 38);
     draw_text(
         &destination,
         dest_x,
@@ -969,13 +1001,16 @@ fn draw_calendar(
     );
 
     if matches!(view.state, CalendarPanelState::Unavailable) {
+        // Matches draw_station_card: an actual fetch failure is drawn in
+        // colors.down, distinct from the merely-empty "nothing scheduled"
+        // case below.
         draw_text(
             "calendar unavailable",
             left,
             top + STANDINGS_HEADER_HEIGHT + 48.0,
             theme.sans,
             34,
-            colors.muted,
+            colors.down,
         );
         return;
     }
@@ -1006,13 +1041,18 @@ fn draw_calendar(
         let row_top = top + STANDINGS_HEADER_HEIGHT + slot as f32 * CALENDAR_ROW_HEIGHT;
         let baseline = row_top + 54.0;
         if row.happening_now {
+            // Unlike draw_station_card, this panel draws no background of
+            // its own - it sits directly on colors.background, where
+            // colors.surface (normally a card background) is too close in
+            // lightness to read as a highlight. colors.rule is the
+            // lighter of the two existing non-text tokens.
             fill_rounded_rect(
                 left - 12.0,
                 row_top + 4.0,
                 right - left + 24.0,
                 CALENDAR_ROW_HEIGHT - 8.0,
                 10.0,
-                colors.surface,
+                colors.rule,
             );
         }
         draw_text(&row.day, left, baseline, theme.sans, 32, colors.muted);
@@ -1059,18 +1099,22 @@ fn draw_standings(
     );
 
     if rows.is_empty() {
-        let status = if matches!(state, StandingsPanelState::Unavailable) {
+        let unavailable = matches!(state, StandingsPanelState::Unavailable);
+        let status = if unavailable {
             "standings unavailable"
         } else {
             "no standings"
         };
+        // Matches draw_station_card: an actual fetch failure is drawn in
+        // colors.down, distinct from the merely-empty case.
+        let color = if unavailable { colors.down } else { colors.muted };
         draw_text(
             status,
             left,
             top + STANDINGS_HEADER_HEIGHT + 48.0,
             theme.sans,
             34,
-            colors.muted,
+            color,
         );
         return;
     }
@@ -1108,13 +1152,18 @@ fn draw_standings(
         };
         let row = &rows[index];
         if followed {
+            // Unlike draw_station_card, this panel draws no background of
+            // its own - it sits directly on colors.background, where
+            // colors.surface (normally a card background) is too close in
+            // lightness to read as a highlight. colors.rule is the
+            // lighter of the two existing non-text tokens.
             fill_rounded_rect(
                 left - 12.0,
                 row_y + 2.0,
                 right - left + 24.0,
                 STANDINGS_ROW_HEIGHT - 4.0,
                 10.0,
-                colors.surface,
+                colors.rule,
             );
             fill_rounded_rect(
                 left - 12.0,
@@ -1247,6 +1296,16 @@ mod tests {
 
         let night = daylight_bar(&window(), date.at(23, 30, 0, 0)).unwrap();
         assert_eq!(night.now, None);
+    }
+
+    #[test]
+    fn daylight_bar_is_none_for_an_inverted_sunrise_sunset_pairing_instead_of_lying_about_it() {
+        let date = jiff::civil::date(2026, 6, 21);
+        let mut inverted = window();
+        inverted.sunrise = date.at(20, 0, 0, 0);
+        inverted.sunset = date.at(4, 0, 0, 0);
+
+        assert_eq!(daylight_bar(&inverted, date.at(12, 0, 0, 0)), None);
     }
 
     #[test]

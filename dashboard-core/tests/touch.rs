@@ -179,6 +179,46 @@ fn football_rotation_resumes_once_the_idle_timeout_elapses_with_no_further_input
 
     let resumed = revert_idle(&paused, now + Duration::seconds(45), &ENABLED);
     assert_eq!(resumed.football_index, None);
+    assert_eq!(
+        resumed.last_input_at, None,
+        "a timestamp with nothing left to describe shouldn't linger"
+    );
+}
+
+#[test]
+fn a_wake_tap_discards_whatever_panel_state_was_showing_before_the_screen_blanked() {
+    let now = datetime!(2026-11-26 20:00:00 UTC);
+    let (mid_interaction, _) = apply_touch(
+        &TouchState::new(),
+        DisplayContext::Dashboard,
+        TouchTarget::FootballPanel {
+            panel_count: 3,
+            current_index: 0,
+        },
+        now,
+        &ENABLED,
+    );
+    let (mid_interaction, _) = apply_touch(
+        &mid_interaction,
+        DisplayContext::Dashboard,
+        TouchTarget::DepartureRow {
+            departure_id: "9324-stockholm-metro".to_string(),
+        },
+        now,
+        &ENABLED,
+    );
+    assert!(mid_interaction.football_index.is_some());
+    assert!(mid_interaction.expanded_departure.is_some());
+
+    let (woken, _) = apply_touch(
+        &mid_interaction,
+        DisplayContext::Blanked,
+        TouchTarget::Header,
+        now + Duration::seconds(5),
+        &ENABLED,
+    );
+    assert_eq!(woken.football_index, None);
+    assert_eq!(woken.expanded_departure, None);
 }
 
 #[test]

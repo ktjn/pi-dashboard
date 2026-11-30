@@ -24,9 +24,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@master
+      # dtolnay/rust-toolchain has no way to read rust-toolchain.toml
+      # itself (its `toolchain:` input must be set explicitly), so the
+      # version is read here instead of duplicating it as a literal.
+      - name: Read Rust toolchain version from rust-toolchain.toml
+        id: toolchain-version
+        run: |
+          version="$(grep -m1 '^channel' rust-toolchain.toml | sed -E 's/channel = "([^"]+)"/\1/')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Pinned to a commit, not @master: the action has no version tags, so
+      # a floating ref would let an upstream change run unreviewed in CI.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 2026-11-15
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ steps.toolchain-version.outputs.version }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -45,30 +56,56 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@master
+      # dtolnay/rust-toolchain has no way to read rust-toolchain.toml
+      # itself (its `toolchain:` input must be set explicitly), so the
+      # version is read here instead of duplicating it as a literal.
+      - name: Read Rust toolchain version from rust-toolchain.toml
+        id: toolchain-version
+        run: |
+          version="$(grep -m1 '^channel' rust-toolchain.toml | sed -E 's/channel = "([^"]+)"/\1/')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Pinned to a commit, not @master: the action has no version tags, so
+      # a floating ref would let an upstream change run unreviewed in CI.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 2026-11-15
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ steps.toolchain-version.outputs.version }}
 
       - uses: Swatinem/rust-cache@v2
 
       - run: cargo run -p dashboard-core --bin validate_board_config -- board.toml
 
-      - run: cargo install cross --locked
+      - name: Verify Cargo.toml version matches the release tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tag_version="${REF_NAME#v}"
+          cargo_version="$(grep -m1 '^version' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+          if [ "$tag_version" != "$cargo_version" ]; then
+            echo "tag v$tag_version does not match Cargo.toml version $cargo_version" >&2
+            exit 1
+          fi
+
+      - run: cargo install cross --version 0.2.5 --locked
 
       - run: cross build --release --target aarch64-unknown-linux-gnu -p dashboard-pi
 
-      - run: |
+      - name: Build release bundle
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
           mkdir -p bundle
           cp target/aarch64-unknown-linux-gnu/release/dashboard-pi bundle/
           cp target/aarch64-unknown-linux-gnu/release/reconcile_power bundle/
           cp board.toml bundle/
           cp -r deploy/systemd bundle/systemd
-          tar -czf pi-dashboard-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz -C bundle .
-
-      - run: sha256sum pi-dashboard-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz > pi-dashboard-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz.sha256
+          archive="pi-dashboard-${REF_NAME}-aarch64-unknown-linux-gnu.tar.gz"
+          tar -czf "$archive" -C bundle .
+          sha256sum "$archive" > "$archive.sha256"
+          echo "ARCHIVE_PATH=$archive" >> "$GITHUB_ENV"
 
       - uses: softprops/action-gh-release@v3
         with:
           files: |
-            pi-dashboard-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz
-            pi-dashboard-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz.sha256
+            ${{ env.ARCHIVE_PATH }}
+            ${{ env.ARCHIVE_PATH }}.sha256

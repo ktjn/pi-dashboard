@@ -68,7 +68,7 @@ end = "23:00"
 # that holds the service-account key file path. Uncomment to enable.
 # [calendar]
 # calendar_id = "<id>@group.calendar.google.com"
-# credential_ref = "google-service-account"
+# credential_ref = "GOOGLE_SERVICE_ACCOUNT"
 
 [panel_rotation]
 interval_seconds = 15
