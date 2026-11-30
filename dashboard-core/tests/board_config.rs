@@ -1,5 +1,5 @@
 use dashboard_core::board_config::{
-    BoardConfigError, TransitMode, load_board_config, parse_board_config,
+    BoardConfigError, SeasonWindow, TransitMode, load_board_config, parse_board_config,
 };
 use dashboard_core::touch::TouchConfig;
 use std::path::Path;
@@ -286,6 +286,76 @@ fn calendar_is_optional_and_validated() {
         parse_board_config(&blank),
         Err(BoardConfigError::Invalid(message)) if message.contains("calendar.calendar_id")
     ));
+}
+
+#[test]
+fn board_toml_rejects_an_unknown_field_instead_of_silently_ignoring_it() {
+    let typo = fixture("valid.toml").replace(
+        "time_zone = \"Europe/Stockholm\"",
+        "time_zone = \"Europe/Stockholm\"\ntiem_zone = \"Europe/Stockholm\"",
+    );
+    assert!(matches!(
+        parse_board_config(&typo),
+        Err(BoardConfigError::Schema(message)) if message.contains("tiem_zone")
+    ));
+}
+
+#[test]
+fn rejects_a_blank_competition_id_or_code() {
+    let blank_id = fixture("valid.toml").replace("id = \"allsvenskan\"", "id = \"  \"");
+    assert!(matches!(
+        parse_board_config(&blank_id),
+        Err(BoardConfigError::Invalid(message)) if message.contains("competitions[0].id")
+    ));
+
+    let blank_code = fixture("valid.toml").replace(
+        "competition_code = \"ALLSV\"",
+        "competition_code = \"  \"",
+    );
+    assert!(matches!(
+        parse_board_config(&blank_code),
+        Err(BoardConfigError::Invalid(message)) if message.contains("competitions[0].competition_code")
+    ));
+}
+
+#[test]
+fn rejects_a_duplicate_competition_id() {
+    let duplicate = fixture("valid.toml").replace("id = \"serie-a\"", "id = \"allsvenskan\"");
+    assert!(matches!(
+        parse_board_config(&duplicate),
+        Err(BoardConfigError::Invalid(message))
+            if message.contains("competitions[1].id") && message.contains("duplicates")
+    ));
+}
+
+#[test]
+fn season_window_finds_the_pre_season_grace_window_across_a_december_to_january_boundary() {
+    // A season starting January 5th needs its 7-day pre-season grace
+    // window to reach back into the *previous* December. A loop over
+    // only [date.year()-1, date.year()] as the candidate start year
+    // misses this: the candidate that covers late December must use
+    // date.year()+1 as the season's start year.
+    let season = SeasonWindow {
+        start: (1, 5),
+        end: (5, 24),
+    };
+    assert!(season.is_active_on(jiff::civil::date(2026, 12, 29)));
+    assert!(season.is_active_on(jiff::civil::date(2026, 12, 31)));
+    assert!(!season.is_active_on(jiff::civil::date(2026, 12, 28)));
+}
+
+#[test]
+fn season_window_treats_a_february_29_boundary_as_february_28_in_a_non_leap_year() {
+    // 2025 is not a leap year, so a literal Date::new(2025, 2, 29) errors
+    // and that candidate year used to be skipped outright, making the
+    // whole season window vanish around its own start in any non-leap
+    // year.
+    let season = SeasonWindow {
+        start: (2, 29),
+        end: (5, 24),
+    };
+    assert!(season.is_active_on(jiff::civil::date(2025, 2, 28)));
+    assert!(season.is_active_on(jiff::civil::date(2025, 3, 1)));
 }
 
 #[test]
