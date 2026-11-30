@@ -1,5 +1,6 @@
 //! Google Calendar client: service-account JWT bearer flow, then
 //! `events.list` for the configured shared calendar.
+use crate::http::{MAX_API_RESPONSE_BYTES, percent_encode_path_segment, read_bounded_text};
 use dashboard_core::calendar::{
     CALENDAR_LOOKAHEAD_DAYS, CalendarEvent, CalendarFetchError, CalendarSource,
     parse_google_calendar_events_response,
@@ -60,22 +61,6 @@ fn load_service_account_key(credential_ref: &str) -> Result<ServiceAccountKey, C
         .map_err(|error| CalendarFetchError::MissingData(format!("{path}: {error}")))?;
     serde_json::from_str(&contents)
         .map_err(|error| CalendarFetchError::InvalidJson(error.to_string()))
-}
-
-pub fn percent_encode_path_segment(segment: &str) -> String {
-    let mut encoded = String::with_capacity(segment.len());
-    for byte in segment.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(*byte as char);
-            }
-            other => {
-                use std::fmt::Write;
-                let _ = write!(&mut encoded, "%{other:02X}");
-            }
-        }
-    }
-    encoded
 }
 
 fn missing(error: impl std::fmt::Display) -> CalendarFetchError {
@@ -152,7 +137,7 @@ impl GoogleCalendarSource {
         let assertion = encode(&Header::new(Algorithm::RS256), &claims, &encoding_key)
             .map_err(|error| missing(format!("JWT signing failed: {error}")))?;
 
-        let body = self
+        let response = self
             .client
             .post(&key.token_uri)
             .form(&[
@@ -162,9 +147,8 @@ impl GoogleCalendarSource {
             .send()
             .map_err(missing)?
             .error_for_status()
-            .map_err(missing)?
-            .text()
             .map_err(missing)?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES).map_err(missing)?;
         let token_response: TokenResponse = serde_json::from_str(&body)
             .map_err(|error| CalendarFetchError::InvalidJson(error.to_string()))?;
 
@@ -213,7 +197,8 @@ impl CalendarSource for GoogleCalendarSource {
             // cached expiry (up to an hour) arrives.
             self.cached_token = None;
         }
-        let body = response.error_for_status().map_err(missing)?.text().map_err(missing)?;
+        let response = response.error_for_status().map_err(missing)?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES).map_err(missing)?;
         parse_google_calendar_events_response(&body)
     }
 }

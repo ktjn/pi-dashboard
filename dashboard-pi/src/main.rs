@@ -43,6 +43,7 @@ use dashboard_core::weather::{
 use dashboard_pi::cache::DashboardCache;
 use dashboard_pi::google_calendar::{CALENDAR_POLL_INTERVAL, GoogleCalendarSource};
 use dashboard_pi::power::WakeSignal;
+use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, percent_encode_path_segment, read_bounded_text};
 use dashboard_pi::{atomic_fs, cache, power, remote_control, update_agent};
 use jiff::civil::Date;
 use std::collections::{HashMap, HashSet};
@@ -253,15 +254,15 @@ impl WeatherSource for OpenMeteoWeatherSource {
             "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m&hourly=precipitation_probability&forecast_hours=2&timezone=UTC",
             self.latitude, self.longitude
         );
-        let body = self
+        let response = self
             .client
             .get(&url)
             .send()
             .map_err(|error| WeatherFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| WeatherFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| WeatherFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(WeatherFetchError::MissingData)?;
         parse_open_meteo_response(&body)
     }
 }
@@ -287,6 +288,31 @@ fn spawn_weather_refresh_thread(
             wake_signal.wait_timeout(WEATHER_REFRESH_INTERVAL);
         }
     });
+}
+
+/// Activates an already-staged candidate if the schedule says awake and it
+/// hasn't already been handed off. Deliberately independent of whether a
+/// GitHub poll for a *new* release just happened or succeeded: a candidate
+/// staged on an earlier, successful poll must still be able to activate on
+/// wake even if GitHub is unreachable on this particular cycle.
+fn try_activate_staged_candidate(
+    state: &UpdateAgentState,
+    handed_off_version: &mut Option<String>,
+    schedule_awake: bool,
+    staged_version_path: &Path,
+) {
+    if decide_activation(state, schedule_awake) == ActivationDecision::ActivateNow
+        && let Some(version) = state.candidate_version.as_deref()
+        && handed_off_version.as_deref() != Some(version)
+    {
+        match atomic_fs::write_bytes_atomic(staged_version_path, version.as_bytes()) {
+            Ok(()) => {
+                *handed_off_version = Some(version.to_string());
+                eprintln!("update agent: staged {version} for activation");
+            }
+            Err(error) => eprintln!("update agent: failed to write staged-version file: {error}"),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,19 +354,7 @@ where
         *handed_off_version = None;
     }
 
-    if decide_activation(&next, schedule_awake) == ActivationDecision::ActivateNow
-        && let Some(version) = next.candidate_version.as_deref()
-        && handed_off_version.as_deref() != Some(version)
-    {
-        match atomic_fs::write_bytes_atomic(staged_version_path, version.as_bytes()) {
-            Ok(()) => {
-                *handed_off_version = Some(version.to_string());
-                eprintln!("update agent: staged {version} for activation");
-            }
-            Err(error) => eprintln!("update agent: failed to write staged-version file: {error}"),
-        }
-    }
-
+    try_activate_staged_candidate(&next, handed_off_version, schedule_awake, staged_version_path);
     Ok(next)
 }
 
@@ -350,15 +364,14 @@ fn poll_update_agent_once(
     handed_off_version: &mut Option<String>,
     schedule_awake: bool,
 ) -> Result<UpdateAgentState, String> {
-    let latest_release_json = client
+    let latest_release_response = client
         .get(UPDATE_AGENT_LATEST_RELEASE_URL)
         .header("User-Agent", "pi-dashboard-update-agent")
         .send()
         .map_err(|error| error.to_string())?
         .error_for_status()
-        .map_err(|error| error.to_string())?
-        .text()
         .map_err(|error| error.to_string())?;
+    let latest_release_json = read_bounded_text(latest_release_response, MAX_API_RESPONSE_BYTES)?;
     let release =
         parse_github_latest_release(&latest_release_json).map_err(|error| error.to_string())?;
 
@@ -371,15 +384,14 @@ fn poll_update_agent_once(
         Path::new(STAGING_DIR_PATH),
         Path::new(STAGED_VERSION_FILE_PATH),
         |digest_url, bundle_url| {
-            let published_digest_raw = client
+            let digest_response = client
                 .get(digest_url)
                 .header("User-Agent", "pi-dashboard-update-agent")
                 .send()
                 .map_err(|error| error.to_string())?
                 .error_for_status()
-                .map_err(|error| error.to_string())?
-                .text()
                 .map_err(|error| error.to_string())?;
+            let published_digest_raw = read_bounded_text(digest_response, MAX_API_RESPONSE_BYTES)?;
             let published_digest =
                 parse_sha256sum_digest(&published_digest_raw).map_err(|error| error.to_string())?;
 
@@ -415,7 +427,21 @@ fn spawn_update_agent_thread(
                 is_within_display_window(&display_windows, &time_zone, now_utc).unwrap_or(true);
             match poll_update_agent_once(&client, &state, &mut handed_off_version, schedule_awake) {
                 Ok(next) => state = next,
-                Err(error) => eprintln!("update agent: poll failed: {error}"),
+                Err(error) => {
+                    eprintln!("update agent: poll failed: {error}");
+                    // The poll itself (fetching the latest release from
+                    // GitHub) failed, but a candidate staged on an earlier,
+                    // successful poll must still be able to activate on
+                    // wake -- it shouldn't wait out another full poll
+                    // interval just because GitHub happened to be
+                    // unreachable this cycle.
+                    try_activate_staged_candidate(
+                        &state,
+                        &mut handed_off_version,
+                        schedule_awake,
+                        Path::new(STAGED_VERSION_FILE_PATH),
+                    );
+                }
             }
             std::thread::sleep(UPDATE_AGENT_POLL_INTERVAL);
         }
@@ -440,15 +466,15 @@ impl SlDeparturesSource {
 impl DeparturesSource for SlDeparturesSource {
     fn fetch_departures(&mut self, site_id: u32) -> Result<Vec<RawDeparture>, DepartureFetchError> {
         let url = format!("https://transport.integration.sl.se/v1/sites/{site_id}/departures");
-        let body = self
+        let response = self
             .client
             .get(&url)
             .send()
             .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(DepartureFetchError::MissingData)?;
         parse_sl_departures_response(&body, &self.time_zone)
     }
 }
@@ -470,15 +496,15 @@ impl SlDeviationsSource {
 impl DeviationsSource for SlDeviationsSource {
     fn fetch_deviations(&mut self, site_id: u32) -> Result<Vec<RawDeviation>, DepartureFetchError> {
         let url = format!("https://deviations.integration.sl.se/v1/messages?site={site_id}");
-        let body = self
+        let response = self
             .client
             .get(&url)
             .send()
             .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| DepartureFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(DepartureFetchError::MissingData)?;
         parse_sl_deviations_response(&body)
     }
 }
@@ -575,18 +601,20 @@ impl StandingsSource for FootballDataStandingsSource {
         competition_code: &str,
     ) -> Result<Vec<StandingsRow>, StandingsFetchError> {
         let api_key = self.api_key.clone()?;
-        let url =
-            format!("https://api.football-data.org/v4/competitions/{competition_code}/standings");
-        let body = self
+        let url = format!(
+            "https://api.football-data.org/v4/competitions/{}/standings",
+            percent_encode_path_segment(competition_code)
+        );
+        let response = self
             .client
             .get(&url)
             .header("X-Auth-Token", api_key)
             .send()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(StandingsFetchError::MissingData)?;
         parse_football_data_standings_response(&body)
     }
 }
@@ -612,17 +640,20 @@ impl HighlightlyStandingsSource {
 impl HighlightlySeasonSource for HighlightlyStandingsSource {
     fn resolve_current_season(&mut self, league_id: &str) -> Result<String, StandingsFetchError> {
         let api_key = self.api_key.clone()?;
-        let url = format!("https://soccer.highlightly.net/leagues/{league_id}");
-        let body = self
+        let url = format!(
+            "https://soccer.highlightly.net/leagues/{}",
+            percent_encode_path_segment(league_id)
+        );
+        let response = self
             .client
             .get(&url)
             .header("x-rapidapi-key", api_key)
             .send()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(StandingsFetchError::MissingData)?;
         parse_highlightly_current_season_response(&body)
     }
 
@@ -633,18 +664,20 @@ impl HighlightlySeasonSource for HighlightlyStandingsSource {
     ) -> Result<Vec<StandingsRow>, StandingsFetchError> {
         let api_key = self.api_key.clone()?;
         let url = format!(
-            "https://soccer.highlightly.net/standings?leagueId={league_id}&season={season}"
+            "https://soccer.highlightly.net/standings?leagueId={}&season={}",
+            percent_encode_path_segment(league_id),
+            percent_encode_path_segment(season)
         );
-        let body = self
+        let response = self
             .client
             .get(&url)
             .header("x-rapidapi-key", api_key)
             .send()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
             .error_for_status()
-            .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?
-            .text()
             .map_err(|error| StandingsFetchError::MissingData(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_API_RESPONSE_BYTES)
+            .map_err(StandingsFetchError::MissingData)?;
         parse_highlightly_standings_response(&body)
     }
 }
@@ -1489,6 +1522,46 @@ mod tests {
 
         assert_eq!(download_calls, 1);
         assert!(!staged_version_path.exists());
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn a_staged_candidate_activates_on_wake_even_when_the_github_poll_is_failing() {
+        // Reproduces the bug: activation used to be reachable only through
+        // process_update_release, which bails out via `?` as soon as the
+        // GitHub poll itself fails -- so a candidate staged on an earlier,
+        // successful poll could never activate while GitHub happened to be
+        // unreachable at wake. try_activate_staged_candidate must not
+        // depend on that poll succeeding (or running at all).
+        let test_dir = std::env::temp_dir().join(format!(
+            "pi-dashboard-update-github-offline-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        let staged_version_path = test_dir.join("staged-version.txt");
+        std::fs::create_dir_all(&test_dir).expect("test dir must be created");
+
+        let mut staged_state = UpdateAgentState::starting_at("0.1.0");
+        staged_state.status = dashboard_core::update_agent::UpdateAgentStatus::Staged;
+        staged_state.candidate_version = Some("v2.0.0".to_string());
+        let mut handed_off_version = None;
+
+        // Standby: the poll "failing" here means try_activate_staged_candidate
+        // is simply never reached for this cycle -- it must not activate.
+        try_activate_staged_candidate(&staged_state, &mut handed_off_version, false, &staged_version_path);
+        assert!(!staged_version_path.exists());
+        assert_eq!(handed_off_version, None);
+
+        // Wake, with no successful GitHub poll in between: this is the
+        // exact call spawn_update_agent_thread now makes from its Err
+        // branch, independent of poll_update_agent_once ever succeeding.
+        try_activate_staged_candidate(&staged_state, &mut handed_off_version, true, &staged_version_path);
+        assert_eq!(
+            std::fs::read_to_string(&staged_version_path).expect("staged version file must exist"),
+            "v2.0.0"
+        );
+        assert_eq!(handed_off_version.as_deref(), Some("v2.0.0"));
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }
