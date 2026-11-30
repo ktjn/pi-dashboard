@@ -273,17 +273,38 @@ fn calendar_is_optional_and_validated() {
     assert!(config.calendar.is_none());
 
     let with_calendar = format!(
-        "{}\n[calendar]\ncalendar_id = \" family@group.calendar.google.com \"\ncredential_ref = \"google-service-account\"\n",
+        "{}\n[calendar]\ncalendar_id = \" family@group.calendar.google.com \"\ncredential_ref = \"GOOGLE_SERVICE_ACCOUNT\"\n",
         fixture("valid.toml")
     );
     let config = parse_board_config(&with_calendar).expect("calendar config must parse");
     let calendar = config.calendar.expect("calendar must be present");
     assert_eq!(calendar.calendar_id, "family@group.calendar.google.com");
-    assert_eq!(calendar.credential_ref, "google-service-account");
+    assert_eq!(calendar.credential_ref, "GOOGLE_SERVICE_ACCOUNT");
 
     let blank = with_calendar.replace("family@group.calendar.google.com", "  ");
     assert!(matches!(
         parse_board_config(&blank),
         Err(BoardConfigError::Invalid(message)) if message.contains("calendar.calendar_id")
     ));
+}
+
+#[test]
+fn calendar_credential_ref_must_be_a_valid_environment_variable_name() {
+    let with_hyphen = format!(
+        "{}\n[calendar]\ncalendar_id = \"family@group.calendar.google.com\"\ncredential_ref = \"google-service-account\"\n",
+        fixture("valid.toml")
+    );
+    assert!(matches!(
+        parse_board_config(&with_hyphen),
+        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.credential_ref")
+    ));
+
+    let starts_with_digit = with_hyphen.replace("google-service-account", "1_service_account");
+    assert!(matches!(
+        parse_board_config(&starts_with_digit),
+        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.credential_ref")
+    ));
+
+    let valid = with_hyphen.replace("google-service-account", "GOOGLE_SERVICE_ACCOUNT");
+    assert!(parse_board_config(&valid).is_ok());
 }

@@ -441,10 +441,28 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
                     "calendar.calendar_id: must not be blank".to_string(),
                 ));
             }
-            if calendar.credential_ref.trim().is_empty() {
+            let credential_ref = calendar.credential_ref.trim();
+            if credential_ref.is_empty() {
                 return Err(BoardConfigError::Invalid(
                     "calendar.credential_ref: must not be blank".to_string(),
                 ));
+            }
+            // Must be settable as a POSIX environment variable name (it's
+            // read via std::env::var): a value like "google-service-account"
+            // looks plausible but can't actually be exported via a shell or
+            // a systemd EnvironmentFile, so std::env::var would always fail
+            // with a confusing "not set" error at runtime.
+            let is_valid_env_var_name = credential_ref
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && credential_ref
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !is_valid_env_var_name {
+                return Err(BoardConfigError::Invalid(format!(
+                    "calendar.credential_ref: '{credential_ref}' is not a valid environment variable name"
+                )));
             }
             Some(CalendarConfig {
                 calendar_id: calendar.calendar_id.trim().to_string(),
