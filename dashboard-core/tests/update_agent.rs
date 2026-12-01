@@ -145,11 +145,8 @@ fn a_bundle_whose_digest_matches_the_published_digest_is_staged() {
         candidate_version: Some("v1.1.0".to_string()),
         ..UpdateAgentState::starting_at("v1.0.0")
     };
-    let (next, outcome) = dashboard_core::update_agent::stage_if_digest_matches(
-        &state,
-        SOME_DIGEST,
-        SOME_DIGEST,
-    );
+    let (next, outcome) =
+        dashboard_core::update_agent::stage_if_digest_matches(&state, SOME_DIGEST, SOME_DIGEST);
     assert_eq!(outcome, DigestOutcome::Verified);
     assert_eq!(next.status, UpdateAgentStatus::Staged);
     assert_eq!(next.candidate_digest, Some(SOME_DIGEST.to_string()));
@@ -176,11 +173,8 @@ fn a_bundle_whose_digest_does_not_match_is_never_staged() {
         candidate_version: Some("v1.1.0".to_string()),
         ..UpdateAgentState::starting_at("v1.0.0")
     };
-    let (next, outcome) = dashboard_core::update_agent::stage_if_digest_matches(
-        &state,
-        SOME_DIGEST,
-        OTHER_DIGEST,
-    );
+    let (next, outcome) =
+        dashboard_core::update_agent::stage_if_digest_matches(&state, SOME_DIGEST, OTHER_DIGEST);
     assert_eq!(outcome, DigestOutcome::Mismatch);
     assert_eq!(next.status, UpdateAgentStatus::Idle);
     assert_eq!(next.candidate_version, None);
@@ -193,8 +187,7 @@ fn malformed_or_empty_digests_never_match_each_other() {
         candidate_version: Some("v1.1.0".to_string()),
         ..UpdateAgentState::starting_at("v1.0.0")
     };
-    let (_, outcome) =
-        dashboard_core::update_agent::stage_if_digest_matches(&state, "", "");
+    let (_, outcome) = dashboard_core::update_agent::stage_if_digest_matches(&state, "", "");
     assert_eq!(outcome, DigestOutcome::Mismatch);
 
     let (_, outcome) = dashboard_core::update_agent::stage_if_digest_matches(
@@ -210,11 +203,8 @@ fn a_matching_digest_with_no_candidate_version_is_never_staged() {
     let state = UpdateAgentState::starting_at("v1.0.0");
     assert_eq!(state.candidate_version, None);
 
-    let (next, outcome) = dashboard_core::update_agent::stage_if_digest_matches(
-        &state,
-        SOME_DIGEST,
-        SOME_DIGEST,
-    );
+    let (next, outcome) =
+        dashboard_core::update_agent::stage_if_digest_matches(&state, SOME_DIGEST, SOME_DIGEST);
     assert_eq!(outcome, DigestOutcome::Mismatch);
     assert_eq!(next.status, UpdateAgentStatus::Idle);
 }

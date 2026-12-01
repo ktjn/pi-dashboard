@@ -42,8 +42,8 @@ use dashboard_core::weather::{
 };
 use dashboard_pi::cache::DashboardCache;
 use dashboard_pi::google_calendar::{CALENDAR_POLL_INTERVAL, GoogleCalendarSource};
-use dashboard_pi::power::WakeSignal;
 use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, percent_encode_path_segment, read_bounded_text};
+use dashboard_pi::power::WakeSignal;
 use dashboard_pi::{atomic_fs, cache, power, remote_control, update_agent};
 use jiff::civil::Date;
 use std::collections::{HashMap, HashSet};
@@ -375,7 +375,12 @@ where
         *handed_off_version = None;
     }
 
-    try_activate_staged_candidate(&next, handed_off_version, schedule_awake, staged_version_path);
+    try_activate_staged_candidate(
+        &next,
+        handed_off_version,
+        schedule_awake,
+        staged_version_path,
+    );
     Ok(next)
 }
 
@@ -1373,7 +1378,10 @@ mod tests {
 
     #[test]
     fn remote_control_bind_address_falls_back_to_the_default_when_unset_or_blank() {
-        assert_eq!(remote_control_bind_address(None), REMOTE_CONTROL_BIND_ADDRESS_DEFAULT);
+        assert_eq!(
+            remote_control_bind_address(None),
+            REMOTE_CONTROL_BIND_ADDRESS_DEFAULT
+        );
         assert_eq!(
             remote_control_bind_address(Some("   ".to_string())),
             REMOTE_CONTROL_BIND_ADDRESS_DEFAULT
@@ -1640,14 +1648,24 @@ mod tests {
 
         // Standby: the poll "failing" here means try_activate_staged_candidate
         // is simply never reached for this cycle -- it must not activate.
-        try_activate_staged_candidate(&staged_state, &mut handed_off_version, false, &staged_version_path);
+        try_activate_staged_candidate(
+            &staged_state,
+            &mut handed_off_version,
+            false,
+            &staged_version_path,
+        );
         assert!(!staged_version_path.exists());
         assert_eq!(handed_off_version, None);
 
         // Wake, with no successful GitHub poll in between: this is the
         // exact call spawn_update_agent_thread now makes from its Err
         // branch, independent of poll_update_agent_once ever succeeding.
-        try_activate_staged_candidate(&staged_state, &mut handed_off_version, true, &staged_version_path);
+        try_activate_staged_candidate(
+            &staged_state,
+            &mut handed_off_version,
+            true,
+            &staged_version_path,
+        );
         assert_eq!(
             std::fs::read_to_string(&staged_version_path).expect("staged version file must exist"),
             "v2.0.0"

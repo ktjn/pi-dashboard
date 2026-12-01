@@ -470,9 +470,7 @@ fn clear_wake_ends_an_active_wake_window_but_leaves_other_state_untouched() {
     let mut woken = woken;
     woken.football_index = Some(2);
     woken.expanded_departure = Some("9324:10:Kungsträdgården".to_string());
-    woken
-        .last_refetch_at
-        .insert("weather".to_string(), now);
+    woken.last_refetch_at.insert("weather".to_string(), now);
     assert_eq!(woken.mode, TouchMode::Wake);
     assert!(woken.wake_until.is_some());
 
@@ -494,8 +492,9 @@ fn clear_wake_is_a_no_op_outside_an_active_wake_window() {
     default_state.football_index = Some(1);
     default_state.expanded_departure = Some("9325:40:Stockholm Central".to_string());
     default_state.last_input_at = Some(datetime!(2026-11-26 20:00:00 UTC));
-    default_state
-        .last_refetch_at
-        .insert("standings:serie-a".to_string(), datetime!(2026-11-26 20:00:00 UTC));
+    default_state.last_refetch_at.insert(
+        "standings:serie-a".to_string(),
+        datetime!(2026-11-26 20:00:00 UTC),
+    );
     assert_eq!(clear_wake(&default_state), default_state);
 }

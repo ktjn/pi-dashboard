@@ -50,7 +50,10 @@ pub fn start(_url: &str) -> Fetch {
 /// Panics if called again after a prior call already returned `Some`.
 #[cfg(target_arch = "wasm32")]
 pub fn poll(fetch: &Fetch) -> Option<Result<String, ()>> {
-    assert!(!fetch.done.get(), "polled a Fetch after it already completed");
+    assert!(
+        !fetch.done.get(),
+        "polled a Fetch after it already completed"
+    );
     match unsafe { sys::pd_fetch_status(fetch.id) } {
         0 => None,
         1 => {
@@ -182,8 +185,9 @@ impl Poller {
                     }
                     Err(()) => {
                         entry.scheduled = Some((now, entry.backoff));
-                        entry.backoff =
-                            (entry.backoff * 2i32).min(entry.interval).min(MAX_RETRY_BACKOFF);
+                        entry.backoff = (entry.backoff * 2i32)
+                            .min(entry.interval)
+                            .min(MAX_RETRY_BACKOFF);
                     }
                 }
                 done.push((entry.kind.clone(), result));
@@ -232,7 +236,10 @@ mod tests {
     fn poller_without_wasm_bridge_reports_failure_then_retries_with_backoff() {
         let t0 = time::OffsetDateTime::UNIX_EPOCH;
         let mut poller = Poller::new(vec![(Kind::Weather, time::Duration::seconds(60))]);
-        assert!(poller.tick(t0, 0.0, 0.0).is_empty(), "first request just started");
+        assert!(
+            poller.tick(t0, 0.0, 0.0).is_empty(),
+            "first request just started"
+        );
 
         let t1 = t0 + time::Duration::seconds(1);
         let done = poller.tick(t1, 0.0, 0.0);
@@ -253,7 +260,10 @@ mod tests {
         );
 
         let retry_at = t1 + INITIAL_RETRY_BACKOFF;
-        assert!(poller.tick(retry_at, 0.0, 0.0).is_empty(), "retry just started");
+        assert!(
+            poller.tick(retry_at, 0.0, 0.0).is_empty(),
+            "retry just started"
+        );
         let retried = poller.tick(retry_at, 0.0, 0.0);
         assert_eq!(retried.len(), 1, "the retry should complete");
         assert!(retried[0].1.is_err());
@@ -286,9 +296,16 @@ mod tests {
         );
 
         let capped_retry_at = second_fail_at + interval;
-        assert!(poller.tick(capped_retry_at, 0.0, 0.0).is_empty(), "retry just started");
+        assert!(
+            poller.tick(capped_retry_at, 0.0, 0.0).is_empty(),
+            "retry just started"
+        );
         let retried = poller.tick(capped_retry_at, 0.0, 0.0);
-        assert_eq!(retried.len(), 1, "the interval-capped retry should complete");
+        assert_eq!(
+            retried.len(),
+            1,
+            "the interval-capped retry should complete"
+        );
     }
 
     #[test]
@@ -307,7 +324,11 @@ mod tests {
             "retry just started despite the backward jump"
         );
         let retried = poller.tick(jumped_back, 0.0, 0.0);
-        assert_eq!(retried.len(), 1, "poller must retry after a backward clock jump");
+        assert_eq!(
+            retried.len(),
+            1,
+            "poller must retry after a backward clock jump"
+        );
     }
 
     #[test]
@@ -349,7 +370,11 @@ mod tests {
         // `in_flight` before the due check runs later in the same iteration.
         let completed_at = t0 + time::Duration::seconds(1);
         let first_done = poller.tick(completed_at, 0.0, 0.0);
-        assert_eq!(first_done.len(), 1, "the in-flight request completes as normal");
+        assert_eq!(
+            first_done.len(),
+            1,
+            "the in-flight request completes as normal"
+        );
 
         let refetched = poller.tick(completed_at, 0.0, 0.0);
         assert_eq!(

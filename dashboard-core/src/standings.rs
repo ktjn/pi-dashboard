@@ -263,7 +263,10 @@ pub fn parse_highlightly_standings_response(
             position: row.position,
             team: row.team.name.clone(),
             played: row.total.games,
-            goal_difference: row.total.scored_goals.saturating_sub(row.total.received_goals),
+            goal_difference: row
+                .total
+                .scored_goals
+                .saturating_sub(row.total.received_goals),
             points: row.points,
         })
         .collect())
