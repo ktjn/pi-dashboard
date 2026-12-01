@@ -308,10 +308,8 @@ fn rejects_a_blank_competition_id_or_code() {
         Err(BoardConfigError::Invalid(message)) if message.contains("competitions[0].id")
     ));
 
-    let blank_code = fixture("valid.toml").replace(
-        "competition_code = \"ALLSV\"",
-        "competition_code = \"  \"",
-    );
+    let blank_code =
+        fixture("valid.toml").replace("competition_code = \"ALLSV\"", "competition_code = \"  \"");
     assert!(matches!(
         parse_board_config(&blank_code),
         Err(BoardConfigError::Invalid(message)) if message.contains("competitions[0].competition_code")

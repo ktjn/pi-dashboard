@@ -252,7 +252,10 @@ fn bracketing_uses_true_solar_noon_not_civil_noon_near_the_winter_solstice() {
     let duration = window.daylight_duration().expect("must compute");
 
     assert!(window.sunset > window.sunrise);
-    assert!(duration.get_hours() < 24, "daylight span must not exceed a single day");
+    assert!(
+        duration.get_hours() < 24,
+        "daylight span must not exceed a single day"
+    );
     assert_eq!(window.sunrise.date(), window.date);
     assert_eq!(window.sunset.date(), window.date);
 }

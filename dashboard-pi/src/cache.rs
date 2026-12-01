@@ -37,7 +37,10 @@ pub fn load_cache(path: &Path) -> Option<DashboardCache> {
     match serde_json::from_slice(&bytes) {
         Ok(cache) => Some(cache),
         Err(error) => {
-            eprintln!("cache at {} is corrupt, starting cold: {error}", path.display());
+            eprintln!(
+                "cache at {} is corrupt, starting cold: {error}",
+                path.display()
+            );
             None
         }
     }

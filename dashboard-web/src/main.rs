@@ -412,7 +412,18 @@ fn collect_frame_taps() -> Vec<(f32, f32)> {
     taps
 }
 
-#[macroquad::main("pi-dashboard (playground)")]
+/// `high_dpi` renders at the device pixel ratio. Without it a phone draws the
+/// whole dashboard into a CSS-pixel-sized canvas and the browser upscales it
+/// 2-3x, which looks blurry.
+fn window_conf() -> macroquad::window::Conf {
+    macroquad::window::Conf {
+        window_title: "pi-dashboard (playground)".to_string(),
+        high_dpi: true,
+        ..Default::default()
+    }
+}
+
+#[macroquad::main(window_conf)]
 async fn main() {
     let sans_font = load_sans_font().expect("vendored sans font must load");
     let display_font = load_display_font().expect("vendored display font must load");
@@ -1023,7 +1034,10 @@ mod tests {
         let mut calendar_store = CalendarStore::new();
         let mut live_poller = live::Poller::new(Vec::new());
 
-        refresh_fixture_weather(&mut weather_store, now - WEATHER_STALE_AFTER - Duration::minutes(5));
+        refresh_fixture_weather(
+            &mut weather_store,
+            now - WEATHER_STALE_AFTER - Duration::minutes(5),
+        );
         refresh_fixture_departures(
             &mut departures_board,
             now,

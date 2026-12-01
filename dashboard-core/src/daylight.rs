@@ -207,7 +207,11 @@ pub fn daylight_window(
         .transits
         .iter()
         .copied()
-        .min_by(|a, b| (a - approx_noon_jd).abs().total_cmp(&(b - approx_noon_jd).abs()))
+        .min_by(|a, b| {
+            (a - approx_noon_jd)
+                .abs()
+                .total_cmp(&(b - approx_noon_jd).abs())
+        })
         .unwrap_or(approx_noon_jd);
 
     let (sunrise_jd, sunset_jd) = pick_bracketing_pair(

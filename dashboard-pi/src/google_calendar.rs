@@ -87,12 +87,10 @@ fn require_https_token_uri(token_uri: &str) -> Result<(), CalendarFetchError> {
 /// `expires_at` from landing at or before the current time on a
 /// buggy/hostile near-zero value.
 fn clamp_expires_in(expires_in: Option<i64>) -> i64 {
-    expires_in
-        .unwrap_or(CALENDAR_TOKEN_LIFETIME_SECONDS)
-        .clamp(
-            CALENDAR_TOKEN_REFRESH_SKEW_SECONDS + 1,
-            CALENDAR_TOKEN_LIFETIME_SECONDS,
-        )
+    expires_in.unwrap_or(CALENDAR_TOKEN_LIFETIME_SECONDS).clamp(
+        CALENDAR_TOKEN_REFRESH_SKEW_SECONDS + 1,
+        CALENDAR_TOKEN_LIFETIME_SECONDS,
+    )
 }
 
 pub struct GoogleCalendarSource {

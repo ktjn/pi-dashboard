@@ -272,11 +272,13 @@ async fn control_handler(
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => {
                     eprintln!("override file clear failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
+                        .into_response();
                 }
                 Err(error) => {
                     eprintln!("override file clear task failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
+                        .into_response();
                 }
             }
         }
@@ -311,11 +313,13 @@ async fn control_handler(
                 Ok(Ok(updated)) => Some(updated),
                 Ok(Err(error)) => {
                     eprintln!("override file write failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
+                        .into_response();
                 }
                 Err(error) => {
                     eprintln!("override file write task failed: {error}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
+                        .into_response();
                 }
             }
         }
@@ -325,7 +329,10 @@ async fn control_handler(
     // keep the display on despite the operator's explicit "off", until the
     // wake window's own timeout elapsed.
     if action == OverrideAction::Off {
-        let mut touch_state = state.touch_state.lock().expect("touch state mutex poisoned");
+        let mut touch_state = state
+            .touch_state
+            .lock()
+            .expect("touch state mutex poisoned");
         *touch_state = clear_wake(&touch_state);
     }
     state.power_wake.notify();

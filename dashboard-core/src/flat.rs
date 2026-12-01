@@ -100,8 +100,10 @@ fn fraction_between(
 }
 
 pub fn daylight_bar(window: &DaylightWindow, now: jiff::civil::DateTime) -> Option<DaylightBar> {
-    let sunrise = fraction_between(window.civil_dawn, window.civil_dusk, window.sunrise)?.clamp(0.0, 1.0);
-    let sunset = fraction_between(window.civil_dawn, window.civil_dusk, window.sunset)?.clamp(0.0, 1.0);
+    let sunrise =
+        fraction_between(window.civil_dawn, window.civil_dusk, window.sunrise)?.clamp(0.0, 1.0);
+    let sunset =
+        fraction_between(window.civil_dawn, window.civil_dusk, window.sunset)?.clamp(0.0, 1.0);
     // An out-of-order solar event pairing shouldn't be possible, but
     // `draw_daylight` clamps `now` into `sunrise..=sunset`, which panics if
     // `sunrise > sunset`. Rather than silently swap the two (which would
@@ -112,7 +114,11 @@ pub fn daylight_bar(window: &DaylightWindow, now: jiff::civil::DateTime) -> Opti
     }
     let now = fraction_between(window.civil_dawn, window.civil_dusk, now)
         .filter(|fraction| (0.0..=1.0).contains(fraction));
-    Some(DaylightBar { sunrise, sunset, now })
+    Some(DaylightBar {
+        sunrise,
+        sunset,
+        now,
+    })
 }
 
 pub fn local_civil_now(clock: &LocalClock) -> Option<jiff::civil::DateTime> {
@@ -503,7 +509,14 @@ fn draw_station_card(
 
     let name_x = inner_x + badge_w + 20.0;
     let name = fit_text(meta.name, header_right_limit - name_x, theme.display, 46);
-    draw_text(&name, name_x, header_mid + 16.0, theme.display, 46, colors.text);
+    draw_text(
+        &name,
+        name_x,
+        header_mid + 16.0,
+        theme.display,
+        46,
+        colors.text,
+    );
     let walk = format!("{} min walk", meta.walk_time_min);
     let walk_x = name_x + text_width(&name, theme.display, 46) + 20.0;
     let walk = fit_text(&walk, header_right_limit - walk_x, theme.sans, 32);
@@ -1107,7 +1120,11 @@ fn draw_standings(
         };
         // Matches draw_station_card: an actual fetch failure is drawn in
         // colors.down, distinct from the merely-empty case.
-        let color = if unavailable { colors.down } else { colors.muted };
+        let color = if unavailable {
+            colors.down
+        } else {
+            colors.muted
+        };
         draw_text(
             status,
             left,
