@@ -2,7 +2,7 @@ use dashboard_core::clock::local_clock;
 use dashboard_core::weather::{
     DayRain, FixtureWeatherSource, RAIN_TODAY_THRESHOLD_PCT, RainOutlook, WEATHER_STALE_AFTER,
     WeatherCacheSnapshot, WeatherFetchError, WeatherPanelState, WeatherReading,
-    WeatherSnapshotStore, WeatherSource, parse_open_meteo_response, rain_outlook,
+    WeatherSnapshotStore, WeatherSource, parse_open_meteo_response, rain_outlook, todays_rain,
 };
 use time::macros::datetime;
 
@@ -279,6 +279,7 @@ fn today_reading(day_rain: Option<(time::Date, u8)>) -> WeatherReading {
         day_rain: day_rain.map(|(date, max_probability_pct)| DayRain {
             date,
             max_probability_pct,
+            hourly_pct: [None; 24],
         }),
         humidity_pct: None,
         observed_at: datetime!(2026-11-24 12:00:00 UTC),
@@ -316,6 +317,12 @@ fn parses_the_daily_peak_for_the_local_day_of_the_reading() {
         Some(DayRain {
             date: time::macros::date!(2026 - 11 - 25),
             max_probability_pct: 65,
+            hourly_pct: {
+                let mut hours = [None; 24];
+                hours[0] = Some(10);
+                hours[1] = Some(20);
+                hours
+            },
         })
     );
 }
@@ -472,4 +479,67 @@ fn snapshot_preserves_humidity_and_reads_caches_written_before_it_existed() {
     let legacy = r#"{"temp_c":1.0,"precip_probability_pct":10,"observed_at_unix":1795000000}"#;
     let snapshot: WeatherCacheSnapshot = serde_json::from_str(legacy).expect("legacy cache parses");
     assert_eq!(snapshot.humidity_pct, None);
+}
+
+#[test]
+fn hourly_strip_holds_only_todays_hours_and_skips_unusable_slots() {
+    let json = r#"{
+        "utc_offset_seconds": 7200,
+        "current": {"time": "2026-06-21T23:30", "temperature_2m": 15.0},
+        "hourly": {
+            "time": ["2026-06-21T22:00", "2026-06-21T23:00", "2026-06-22T00:00", "2026-06-21T21:00", "2026-06-21T20:00"],
+            "precipitation_probability": [40, 90, 100, null, 130]
+        },
+        "daily": {"time": ["2026-06-21", "2026-06-22"], "precipitation_probability_max": [90, 100]}
+    }"#;
+    let reading = parse_open_meteo_response(json).expect("valid response must parse");
+    let day = reading.day_rain.expect("daily value present");
+    assert_eq!(day.max_probability_pct, 90);
+    assert_eq!(day.hourly_pct[22], Some(40));
+    assert_eq!(day.hourly_pct[23], Some(90));
+    // Tomorrow's 00:00 must not land on today's slot 0; a null and an
+    // out-of-range slot stay empty.
+    assert_eq!(day.hourly_pct[0], None);
+    assert_eq!(day.hourly_pct[21], None);
+    assert_eq!(day.hourly_pct[20], None);
+    // The next-hour reading still crosses midnight into tomorrow.
+    assert_eq!(reading.precip_probability_pct, 100);
+}
+
+#[test]
+fn todays_rain_is_only_returned_for_the_local_day_it_was_forecast_for() {
+    let day = time::macros::date!(2026 - 11 - 24);
+    let state = fresh(today_reading(Some((day, 60))));
+    assert_eq!(
+        todays_rain(&state, &clock_on(24)).map(|d| d.date),
+        Some(day)
+    );
+    assert_eq!(todays_rain(&state, &clock_on(25)), None);
+    assert_eq!(
+        todays_rain(&WeatherPanelState::Unavailable, &clock_on(24)),
+        None
+    );
+}
+
+#[test]
+fn snapshot_preserves_the_hourly_strip() {
+    let day = time::macros::date!(2026 - 11 - 24);
+    let mut reading = today_reading(Some((day, 60)));
+    let mut hours = [None; 24];
+    hours[9] = Some(55);
+    hours[10] = Some(0);
+    reading.day_rain = reading.day_rain.map(|d| DayRain {
+        hourly_pct: hours,
+        ..d
+    });
+    let mut store = WeatherSnapshotStore::new();
+    store.record_success(reading);
+    let json = serde_json::to_string(&store.export_snapshot().unwrap()).unwrap();
+    let mut restored = WeatherSnapshotStore::new();
+    restored.restore_snapshot(serde_json::from_str(&json).unwrap());
+    let state = restored.state(datetime!(2026-11-24 12:05:00 UTC));
+    assert_eq!(
+        todays_rain(&state, &clock_on(24)).map(|d| d.hourly_pct),
+        Some(hours)
+    );
 }
