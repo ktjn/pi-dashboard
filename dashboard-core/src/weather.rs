@@ -26,6 +26,9 @@ pub struct WeatherReading {
     /// `None` when the response carried no usable daily value; the
     /// temperature and next-hour reading are still shown in that case.
     pub day_rain: Option<DayRain>,
+    /// Relative humidity at 2 m, whole percent; `None` when the response
+    /// carried no usable value.
+    pub humidity_pct: Option<u8>,
     pub observed_at: OffsetDateTime,
 }
 
@@ -131,6 +134,8 @@ pub struct WeatherCacheSnapshot {
     pub day_rain_julian_day: Option<i32>,
     #[serde(default)]
     pub day_rain_max_pct: Option<u8>,
+    #[serde(default)]
+    pub humidity_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -171,6 +176,7 @@ impl WeatherSnapshotStore {
             observed_at_unix: reading.observed_at.unix_timestamp(),
             day_rain_julian_day: reading.day_rain.map(|day| day.date.to_julian_day()),
             day_rain_max_pct: reading.day_rain.map(|day| day.max_probability_pct),
+            humidity_pct: reading.humidity_pct,
         })
     }
 
@@ -189,6 +195,7 @@ impl WeatherSnapshotStore {
                 temp_c: snapshot.temp_c,
                 precip_probability_pct: snapshot.precip_probability_pct,
                 day_rain,
+                humidity_pct: snapshot.humidity_pct,
                 observed_at,
             });
         }
@@ -233,6 +240,10 @@ struct OpenMeteoDaily {
 struct OpenMeteoCurrent {
     time: String,
     temperature_2m: f64,
+    // Optional so a response without it still yields a reading; parsed as
+    // a float because Open-Meteo may send either 80 or 80.0.
+    #[serde(default)]
+    relative_humidity_2m: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,7 +266,7 @@ fn local_to_utc(local: PrimitiveDateTime, utc_offset: Duration) -> OffsetDateTim
 }
 
 /// Parses an Open-Meteo `/v1/forecast` response fetched with
-/// `current=temperature_2m&hourly=precipitation_probability&forecast_hours=2&daily=precipitation_probability_max&forecast_days=1&timezone=auto`.
+/// `current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability&forecast_hours=2&daily=precipitation_probability_max&forecast_days=1&timezone=auto`.
 /// With `timezone=auto` the `time` values are local wall-clock timestamps
 /// at `utc_offset_seconds` (absent means UTC); they are converted to UTC
 /// instants here, and the daily value is attributed to the local calendar
@@ -324,10 +335,17 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
             })
     });
 
+    let humidity_pct = parsed
+        .current
+        .relative_humidity_2m
+        .filter(|humidity| (0.0..=100.0).contains(humidity))
+        .map(|humidity| humidity.round() as u8);
+
     Ok(WeatherReading {
         temp_c: parsed.current.temperature_2m,
         precip_probability_pct,
         day_rain,
+        humidity_pct,
         observed_at,
     })
 }

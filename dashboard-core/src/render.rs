@@ -966,6 +966,7 @@ mod tests {
             temp_c: 3.4,
             precip_probability_pct: 20,
             day_rain: None,
+            humidity_pct: None,
             observed_at: datetime!(2026-11-24 20:00:00 UTC),
         };
         let state = WeatherPanelState::Fresh {
@@ -984,6 +985,7 @@ mod tests {
             temp_c: -1.0,
             precip_probability_pct: 5,
             day_rain: None,
+            humidity_pct: None,
             observed_at: datetime!(2026-11-24 20:00:00 UTC),
         };
         let state = WeatherPanelState::Stale {
@@ -1684,6 +1686,7 @@ mod tests {
                 temp_c: 3.4,
                 precip_probability_pct: 45,
                 day_rain: None,
+                humidity_pct: None,
                 observed_at: datetime!(2026-11-24 20:00:00 UTC),
             },
             age: Duration::minutes(2),
@@ -1693,6 +1696,7 @@ mod tests {
                 temp_c: -1.0,
                 precip_probability_pct: 70,
                 day_rain: None,
+                humidity_pct: None,
                 observed_at: datetime!(2026-11-24 20:00:00 UTC),
             },
             age: Duration::minutes(45),

@@ -87,6 +87,7 @@ fn panel_is_fresh_immediately_after_a_successful_fetch() {
         temp_c: 1.0,
         precip_probability_pct: 20,
         day_rain: None,
+        humidity_pct: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
     store.record_success(reading);
@@ -107,6 +108,7 @@ fn a_backward_clock_step_never_reports_a_negative_age() {
         temp_c: 1.0,
         precip_probability_pct: 20,
         day_rain: None,
+        humidity_pct: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
     store.record_success(reading);
@@ -126,6 +128,7 @@ fn panel_becomes_stale_once_the_reading_exceeds_the_staleness_threshold() {
         temp_c: 1.0,
         precip_probability_pct: 20,
         day_rain: None,
+        humidity_pct: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
     store.record_success(reading);
@@ -149,6 +152,7 @@ fn clock_keeps_advancing_through_an_hour_boundary_while_the_weather_endpoint_is_
         temp_c: -2.0,
         precip_probability_pct: 5,
         day_rain: None,
+        humidity_pct: None,
         observed_at: datetime!(2026-11-24 23:50:00 UTC),
     };
     store.record_success(reading);
@@ -196,12 +200,14 @@ fn fixture_weather_source_replays_configured_responses_then_repeats_the_last_one
         temp_c: 3.0,
         precip_probability_pct: 10,
         day_rain: None,
+        humidity_pct: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
     let second = WeatherReading {
         temp_c: 4.0,
         precip_probability_pct: 15,
         day_rain: None,
+        humidity_pct: None,
         observed_at: datetime!(2026-11-24 21:00:00 UTC),
     };
     let mut source = FixtureWeatherSource::new(vec![Ok(first), Ok(second)]);
@@ -235,6 +241,7 @@ fn snapshot_round_trips_through_json_preserving_fresh_and_stale_age() {
         temp_c: 2.5,
         precip_probability_pct: 40,
         day_rain: None,
+        humidity_pct: None,
         observed_at,
     };
     store.record_success(reading);
@@ -273,6 +280,7 @@ fn today_reading(day_rain: Option<(time::Date, u8)>) -> WeatherReading {
             date,
             max_probability_pct,
         }),
+        humidity_pct: None,
         observed_at: datetime!(2026-11-24 12:00:00 UTC),
     }
 }
@@ -412,4 +420,56 @@ fn snapshot_preserves_the_day_rain_and_reads_caches_written_before_it_existed() 
         ),
         RainOutlook::Unknown
     );
+}
+
+fn response_with_humidity(value: &str) -> String {
+    format!(
+        r#"{{
+            "current": {{"time": "2026-11-24T20:00", "temperature_2m": 0.5, "relative_humidity_2m": {value}}},
+            "hourly": {{"time": ["2026-11-24T21:00"], "precipitation_probability": [35]}}
+        }}"#
+    )
+}
+
+#[test]
+fn parses_current_relative_humidity_rounded_to_a_whole_percent() {
+    let reading = parse_open_meteo_response(&response_with_humidity("81.6"))
+        .expect("valid response must parse");
+    assert_eq!(reading.humidity_pct, Some(82));
+    let reading =
+        parse_open_meteo_response(&response_with_humidity("0")).expect("zero is a valid humidity");
+    assert_eq!(reading.humidity_pct, Some(0));
+}
+
+#[test]
+fn missing_null_or_out_of_range_humidity_drops_only_humidity() {
+    for value in ["null", "140", "-3"] {
+        let reading = parse_open_meteo_response(&response_with_humidity(value))
+            .expect("temperature must survive");
+        assert_eq!(reading.temp_c, 0.5, "{value}");
+        assert_eq!(reading.humidity_pct, None, "{value}");
+    }
+    let reading = parse_open_meteo_response(&fixture("weather_current.json"))
+        .expect("valid response must parse");
+    assert_eq!(reading.humidity_pct, None);
+}
+
+#[test]
+fn snapshot_preserves_humidity_and_reads_caches_written_before_it_existed() {
+    let mut store = WeatherSnapshotStore::new();
+    store.record_success(WeatherReading {
+        humidity_pct: Some(77),
+        ..today_reading(None)
+    });
+    let json = serde_json::to_string(&store.export_snapshot().unwrap()).unwrap();
+    let mut restored = WeatherSnapshotStore::new();
+    restored.restore_snapshot(serde_json::from_str(&json).unwrap());
+    match restored.state(datetime!(2026-11-24 12:05:00 UTC)) {
+        WeatherPanelState::Fresh { reading, .. } => assert_eq!(reading.humidity_pct, Some(77)),
+        other => panic!("expected a fresh reading, got {other:?}"),
+    }
+
+    let legacy = r#"{"temp_c":1.0,"precip_probability_pct":10,"observed_at_unix":1795000000}"#;
+    let snapshot: WeatherCacheSnapshot = serde_json::from_str(legacy).expect("legacy cache parses");
+    assert_eq!(snapshot.humidity_pct, None);
 }

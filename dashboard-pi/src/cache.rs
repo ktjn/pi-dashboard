@@ -103,6 +103,7 @@ mod tests {
             temp_c: 4.5,
             precip_probability_pct: 30,
             day_rain: None,
+            humidity_pct: None,
             observed_at: now,
         });
 
