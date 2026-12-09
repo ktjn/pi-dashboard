@@ -16,7 +16,9 @@ use crate::render::{
 };
 use crate::standings::{StandingsPanelState, StandingsRow};
 use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color, mode_label};
-use crate::weather::{RainOutlook, WeatherPanelState, rain_outlook};
+use crate::weather::{
+    RAIN_TODAY_THRESHOLD_PCT, RainOutlook, WeatherPanelState, rain_outlook, todays_rain,
+};
 use macroquad::color::Color;
 use macroquad::text::Font;
 use time::OffsetDateTime;
@@ -40,6 +42,17 @@ pub fn use_night_palette(
 
 pub fn format_header_time(clock: &LocalClock) -> String {
     format!("{:02}:{:02}", clock.hour, clock.minute)
+}
+
+/// Height of one bar of the hourly rain strip. Every hour with data keeps a
+/// visible stub so a dry hour reads as "0%", not as missing; an hour with no
+/// data leaves a gap.
+pub fn rain_bar_height(pct: Option<u8>, max_height: f32) -> f32 {
+    const DRY_STUB: f32 = 3.0;
+    match pct {
+        None => 0.0,
+        Some(pct) => DRY_STUB + (max_height - DRY_STUB) * f32::from(pct.min(100)) / 100.0,
+    }
 }
 
 /// Text of the rain-today badge; `None` when today's outlook is unknown
@@ -419,6 +432,53 @@ fn tone_color(tone: CountdownTone, colors: &GlancePalette) -> Color {
     }
 }
 
+/// Right edge of the hourly rain strip: stops short of the "rain next hour"
+/// line (x >= 835) and the humidity label above it (bottom y ~ 140).
+const RAIN_STRIP_RIGHT: f32 = 830.0;
+const RAIN_STRIP_BASELINE: f32 = 222.0;
+const RAIN_STRIP_HEIGHT: f32 = 66.0;
+
+/// One bar per local hour of today: height is that hour's precipitation
+/// probability, amber at or above the rain threshold, muted below it. Hours
+/// already past are dimmed and the current hour is underlined, so the eye
+/// lands on what is still to come.
+fn draw_rain_strip(
+    hourly_pct: &[Option<u8>; 24],
+    now_hour: u8,
+    left: f32,
+    right: f32,
+    colors: &GlancePalette,
+) {
+    use macroquad::shapes::draw_rectangle;
+
+    let pitch = (right - left) / 24.0;
+    // Too narrow to read (a very wide badge): show nothing rather than mush.
+    if pitch < 5.0 {
+        return;
+    }
+    let pitch = pitch.min(12.0);
+    let bar_w = (pitch * 0.7).floor().max(3.0);
+    for (hour, pct) in hourly_pct.iter().enumerate() {
+        let height = rain_bar_height(*pct, RAIN_STRIP_HEIGHT);
+        if height <= 0.0 {
+            continue;
+        }
+        let base = match pct {
+            Some(pct) if *pct >= RAIN_TODAY_THRESHOLD_PCT => colors.now_fill,
+            _ => colors.muted,
+        };
+        let color = if hour < usize::from(now_hour) {
+            Color { a: 0.4, ..base }
+        } else {
+            base
+        };
+        let x = left + hour as f32 * pitch;
+        draw_rectangle(x, RAIN_STRIP_BASELINE - height, bar_w, height, color);
+    }
+    let marker_x = left + f32::from(now_hour.min(23)) * pitch;
+    draw_rectangle(marker_x, RAIN_STRIP_BASELINE + 3.0, bar_w, 3.0, colors.text);
+}
+
 fn draw_header(
     clock: &LocalClock,
     weather: &WeatherPanelState,
@@ -451,7 +511,16 @@ fn draw_header(
             _ => colors.surface,
         };
         let badge_x = left + text_width(&date_text, theme.sans, 40) + 28.0;
-        draw_badge(&label, badge_x, 180.0, 44.0, 30, fill, theme.display);
+        let badge_w = draw_badge(&label, badge_x, 180.0, 44.0, 30, fill, theme.display);
+        if let Some(day) = todays_rain(weather, clock) {
+            draw_rain_strip(
+                &day.hourly_pct,
+                clock.hour,
+                badge_x + badge_w + 24.0,
+                RAIN_STRIP_RIGHT,
+                colors,
+            );
+        }
     }
 
     let text = format_weather_header(weather);
@@ -1307,6 +1376,17 @@ mod tests {
             second: 59,
         };
         assert_eq!(format_header_time(&clock), "07:05");
+    }
+
+    #[test]
+    fn rain_bars_scale_with_probability_and_keep_dry_hours_visible() {
+        assert_eq!(rain_bar_height(None, 40.0), 0.0);
+        let dry = rain_bar_height(Some(0), 40.0);
+        let mid = rain_bar_height(Some(50), 40.0);
+        let wet = rain_bar_height(Some(100), 40.0);
+        assert!(dry > 0.0 && dry < mid && mid < wet);
+        assert_eq!(wet, 40.0);
+        assert_eq!(rain_bar_height(Some(250), 40.0), 40.0);
     }
 
     #[test]

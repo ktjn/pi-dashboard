@@ -17,6 +17,9 @@ pub const RAIN_TODAY_THRESHOLD_PCT: u8 = 50;
 pub struct DayRain {
     pub date: Date,
     pub max_probability_pct: u8,
+    /// Precipitation probability per local hour of `date` (index = hour of
+    /// day); `None` for an hour the response had no usable value for.
+    pub hourly_pct: [Option<u8>; 24],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,25 +47,29 @@ pub enum RainOutlook {
 /// reading carried across midnight yields `Unknown` rather than yesterday's
 /// verdict.
 pub fn rain_outlook(state: &WeatherPanelState, clock: &LocalClock) -> RainOutlook {
+    match todays_rain(state, clock) {
+        None => RainOutlook::Unknown,
+        Some(day) if day.max_probability_pct >= RAIN_TODAY_THRESHOLD_PCT => {
+            RainOutlook::Rain(day.max_probability_pct)
+        }
+        Some(day) => RainOutlook::Dry(day.max_probability_pct),
+    }
+}
+
+/// The reading's day rain, only when it was forecast for the local day of
+/// `clock`.
+pub fn todays_rain(state: &WeatherPanelState, clock: &LocalClock) -> Option<DayRain> {
     let reading = match state {
         WeatherPanelState::Fresh { reading, .. } | WeatherPanelState::Stale { reading, .. } => {
             reading
         }
-        WeatherPanelState::Unavailable => return RainOutlook::Unknown,
+        WeatherPanelState::Unavailable => return None,
     };
-    let Some(day) = reading.day_rain else {
-        return RainOutlook::Unknown;
-    };
+    let day = reading.day_rain?;
     let is_today = day.date.year() == i32::from(clock.year)
         && u8::from(day.date.month()) == clock.month
         && day.date.day() == clock.day;
-    if !is_today {
-        RainOutlook::Unknown
-    } else if day.max_probability_pct >= RAIN_TODAY_THRESHOLD_PCT {
-        RainOutlook::Rain(day.max_probability_pct)
-    } else {
-        RainOutlook::Dry(day.max_probability_pct)
-    }
+    is_today.then_some(day)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,6 +143,8 @@ pub struct WeatherCacheSnapshot {
     pub day_rain_max_pct: Option<u8>,
     #[serde(default)]
     pub humidity_pct: Option<u8>,
+    #[serde(default)]
+    pub day_rain_hourly_pct: [Option<u8>; 24],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -177,6 +186,7 @@ impl WeatherSnapshotStore {
             day_rain_julian_day: reading.day_rain.map(|day| day.date.to_julian_day()),
             day_rain_max_pct: reading.day_rain.map(|day| day.max_probability_pct),
             humidity_pct: reading.humidity_pct,
+            day_rain_hourly_pct: reading.day_rain.map_or([None; 24], |day| day.hourly_pct),
         })
     }
 
@@ -189,6 +199,7 @@ impl WeatherSnapshotStore {
                     Some(DayRain {
                         date: Date::from_julian_day(julian).ok()?,
                         max_probability_pct,
+                        hourly_pct: snapshot.day_rain_hourly_pct,
                     })
                 });
             self.last_successful = Some(WeatherReading {
@@ -266,7 +277,7 @@ fn local_to_utc(local: PrimitiveDateTime, utc_offset: Duration) -> OffsetDateTim
 }
 
 /// Parses an Open-Meteo `/v1/forecast` response fetched with
-/// `current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability&forecast_hours=2&daily=precipitation_probability_max&forecast_days=1&timezone=auto`.
+/// `current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability&daily=precipitation_probability_max&forecast_days=2&timezone=auto`.
 /// With `timezone=auto` the `time` values are local wall-clock timestamps
 /// at `utc_offset_seconds` (absent means UTC); they are converted to UTC
 /// instants here, and the daily value is attributed to the local calendar
@@ -318,6 +329,25 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
     // The daily value is optional: a missing, null or out-of-range value
     // drops only the rain-today indicator, never the temperature reading.
     let today = observed_local.date();
+    // Slot per local hour of today. A DST fall-back day repeats an hour;
+    // the later entry wins, which only matters for that one hour.
+    let mut today_hourly_pct = [None; 24];
+    for (time, probability) in parsed
+        .hourly
+        .time
+        .iter()
+        .zip(parsed.hourly.precipitation_probability.iter())
+    {
+        let (Ok(local), Some(probability)) = (parse_open_meteo_local(time), probability) else {
+            continue;
+        };
+        if local.date() == today
+            && let Ok(pct) = u8::try_from(*probability)
+            && pct <= 100
+        {
+            today_hourly_pct[usize::from(local.hour())] = Some(pct);
+        }
+    }
     let day_rain = parsed.daily.as_ref().and_then(|daily| {
         daily
             .time
@@ -331,6 +361,7 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
                 (date == today).then_some(DayRain {
                     date,
                     max_probability_pct: pct,
+                    hourly_pct: today_hourly_pct,
                 })
             })
     });
