@@ -16,7 +16,7 @@ use crate::render::{
 };
 use crate::standings::{StandingsPanelState, StandingsRow};
 use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color, mode_label};
-use crate::weather::WeatherPanelState;
+use crate::weather::{RainOutlook, WeatherPanelState, rain_outlook};
 use macroquad::color::Color;
 use macroquad::text::Font;
 use time::OffsetDateTime;
@@ -40,6 +40,16 @@ pub fn use_night_palette(
 
 pub fn format_header_time(clock: &LocalClock) -> String {
     format!("{:02}:{:02}", clock.hour, clock.minute)
+}
+
+/// Text of the rain-today badge; `None` when today's outlook is unknown
+/// (no data, feed unavailable, or a reading forecast for another day).
+pub fn format_rain_today(outlook: RainOutlook) -> Option<String> {
+    match outlook {
+        RainOutlook::Rain(pct) => Some(format!("RAIN TODAY · {pct}%")),
+        RainOutlook::Dry(pct) => Some(format!("DRY TODAY · {pct}%")),
+        RainOutlook::Unknown => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -425,14 +435,20 @@ fn draw_header(
         184,
         colors.text,
     );
-    draw_text(
-        &format_local_date(clock),
-        left,
-        216.0,
-        theme.sans,
-        40,
-        colors.muted,
-    );
+    let date_text = format_local_date(clock);
+    draw_text(&date_text, left, 216.0, theme.sans, 40, colors.muted);
+
+    // Solid amber for rain, a quiet surface pill for dry: rain is the one
+    // that changes what you do, so only it should catch the eye.
+    let outlook = rain_outlook(weather, clock);
+    if let Some(label) = format_rain_today(outlook) {
+        let fill = match outlook {
+            RainOutlook::Rain(_) => colors.now_fill,
+            _ => colors.surface,
+        };
+        let badge_x = left + text_width(&date_text, theme.sans, 40) + 28.0;
+        draw_badge(&label, badge_x, 180.0, 44.0, 30, fill, theme.display);
+    }
 
     let text = format_weather_header(weather);
     match &text.temperature {
@@ -1249,6 +1265,7 @@ mod tests {
         WeatherReading {
             temp_c,
             precip_probability_pct: 45,
+            day_rain: None,
             observed_at: datetime!(2026-06-21 10:00:00 UTC),
         }
     }
@@ -1264,6 +1281,19 @@ mod tests {
             second: 59,
         };
         assert_eq!(format_header_time(&clock), "07:05");
+    }
+
+    #[test]
+    fn rain_today_badge_names_the_verdict_and_percentage() {
+        assert_eq!(
+            format_rain_today(RainOutlook::Rain(70)).as_deref(),
+            Some("RAIN TODAY · 70%")
+        );
+        assert_eq!(
+            format_rain_today(RainOutlook::Dry(20)).as_deref(),
+            Some("DRY TODAY · 20%")
+        );
+        assert_eq!(format_rain_today(RainOutlook::Unknown), None);
     }
 
     #[test]

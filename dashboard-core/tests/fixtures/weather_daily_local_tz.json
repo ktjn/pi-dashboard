@@ -1,0 +1,15 @@
+{
+  "latitude": 59.36,
+  "longitude": 17.92,
+  "utc_offset_seconds": 3600,
+  "timezone": "Europe/Stockholm",
+  "current": { "time": "2026-11-25T00:30", "interval": 900, "temperature_2m": 1.0 },
+  "hourly": {
+    "time": ["2026-11-25T00:00", "2026-11-25T01:00"],
+    "precipitation_probability": [10, 20]
+  },
+  "daily": {
+    "time": ["2026-11-25"],
+    "precipitation_probability_max": [65]
+  }
+}
