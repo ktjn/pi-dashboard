@@ -1,8 +1,8 @@
 use dashboard_core::clock::local_clock;
 use dashboard_core::weather::{
-    FixtureWeatherSource, WEATHER_STALE_AFTER, WeatherCacheSnapshot, WeatherFetchError,
-    WeatherPanelState, WeatherReading, WeatherSnapshotStore, WeatherSource,
-    parse_open_meteo_response,
+    DayRain, FixtureWeatherSource, RAIN_TODAY_THRESHOLD_PCT, RainOutlook, WEATHER_STALE_AFTER,
+    WeatherCacheSnapshot, WeatherFetchError, WeatherPanelState, WeatherReading,
+    WeatherSnapshotStore, WeatherSource, parse_open_meteo_response, rain_outlook,
 };
 use time::macros::datetime;
 
@@ -86,6 +86,7 @@ fn panel_is_fresh_immediately_after_a_successful_fetch() {
     let reading = WeatherReading {
         temp_c: 1.0,
         precip_probability_pct: 20,
+        day_rain: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
     store.record_success(reading);
@@ -105,6 +106,7 @@ fn a_backward_clock_step_never_reports_a_negative_age() {
     let reading = WeatherReading {
         temp_c: 1.0,
         precip_probability_pct: 20,
+        day_rain: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
     store.record_success(reading);
@@ -123,6 +125,7 @@ fn panel_becomes_stale_once_the_reading_exceeds_the_staleness_threshold() {
     let reading = WeatherReading {
         temp_c: 1.0,
         precip_probability_pct: 20,
+        day_rain: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
     store.record_success(reading);
@@ -145,6 +148,7 @@ fn clock_keeps_advancing_through_an_hour_boundary_while_the_weather_endpoint_is_
     let reading = WeatherReading {
         temp_c: -2.0,
         precip_probability_pct: 5,
+        day_rain: None,
         observed_at: datetime!(2026-11-24 23:50:00 UTC),
     };
     store.record_success(reading);
@@ -191,11 +195,13 @@ fn fixture_weather_source_replays_configured_responses_then_repeats_the_last_one
     let first = WeatherReading {
         temp_c: 3.0,
         precip_probability_pct: 10,
+        day_rain: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
     };
     let second = WeatherReading {
         temp_c: 4.0,
         precip_probability_pct: 15,
+        day_rain: None,
         observed_at: datetime!(2026-11-24 21:00:00 UTC),
     };
     let mut source = FixtureWeatherSource::new(vec![Ok(first), Ok(second)]);
@@ -228,6 +234,7 @@ fn snapshot_round_trips_through_json_preserving_fresh_and_stale_age() {
     let reading = WeatherReading {
         temp_c: 2.5,
         precip_probability_pct: 40,
+        day_rain: None,
         observed_at,
     };
     store.record_success(reading);
@@ -255,5 +262,154 @@ fn snapshot_round_trips_through_json_preserving_fresh_and_stale_age() {
             reading,
             age: stale_now - observed_at,
         }
+    );
+}
+
+fn today_reading(day_rain: Option<(time::Date, u8)>) -> WeatherReading {
+    WeatherReading {
+        temp_c: 1.0,
+        precip_probability_pct: 10,
+        day_rain: day_rain.map(|(date, max_probability_pct)| DayRain {
+            date,
+            max_probability_pct,
+        }),
+        observed_at: datetime!(2026-11-24 12:00:00 UTC),
+    }
+}
+
+fn fresh(reading: WeatherReading) -> WeatherPanelState {
+    WeatherPanelState::Fresh {
+        reading,
+        age: time::Duration::minutes(1),
+    }
+}
+
+fn clock_on(day: u8) -> dashboard_core::clock::LocalClock {
+    dashboard_core::clock::LocalClock {
+        year: 2026,
+        month: 11,
+        day,
+        hour: 9,
+        minute: 0,
+        second: 0,
+    }
+}
+
+#[test]
+fn parses_the_daily_peak_for_the_local_day_of_the_reading() {
+    let reading = parse_open_meteo_response(&fixture("weather_daily_local_tz.json"))
+        .expect("valid response must parse");
+
+    // 00:30 local (UTC+1) is 23:30 UTC the previous day; the daily value
+    // belongs to the local date, not the UTC one.
+    assert_eq!(reading.observed_at, datetime!(2026-11-24 23:30:00 UTC));
+    assert_eq!(
+        reading.day_rain,
+        Some(DayRain {
+            date: time::macros::date!(2026 - 11 - 25),
+            max_probability_pct: 65,
+        })
+    );
+}
+
+#[test]
+fn a_response_without_daily_data_still_yields_a_reading() {
+    let reading = parse_open_meteo_response(&fixture("weather_current.json"))
+        .expect("valid response must parse");
+    assert_eq!(reading.day_rain, None);
+}
+
+#[test]
+fn an_unusable_daily_value_drops_only_the_indicator() {
+    for daily in [
+        r#""daily": {"time": ["2026-11-24"], "precipitation_probability_max": [null]}"#,
+        r#""daily": {"time": ["2026-11-24"], "precipitation_probability_max": [140]}"#,
+        r#""daily": {"time": ["2026-11-25"], "precipitation_probability_max": [80]}"#,
+        r#""daily": {"time": [], "precipitation_probability_max": []}"#,
+    ] {
+        let json = format!(
+            r#"{{
+                "current": {{"time": "2026-11-24T20:00", "temperature_2m": 0.5}},
+                "hourly": {{"time": ["2026-11-24T21:00"], "precipitation_probability": [35]}},
+                {daily}
+            }}"#
+        );
+        let reading = parse_open_meteo_response(&json).expect("temperature must survive");
+        assert_eq!(reading.temp_c, 0.5, "{daily}");
+        assert_eq!(reading.day_rain, None, "{daily}");
+    }
+}
+
+#[test]
+fn rain_outlook_flips_to_rain_at_the_threshold() {
+    let day = time::macros::date!(2026 - 11 - 24);
+    let outlook = |pct| rain_outlook(&fresh(today_reading(Some((day, pct)))), &clock_on(24));
+
+    assert_eq!(
+        outlook(RAIN_TODAY_THRESHOLD_PCT - 1),
+        RainOutlook::Dry(RAIN_TODAY_THRESHOLD_PCT - 1)
+    );
+    assert_eq!(
+        outlook(RAIN_TODAY_THRESHOLD_PCT),
+        RainOutlook::Rain(RAIN_TODAY_THRESHOLD_PCT)
+    );
+    assert_eq!(outlook(0), RainOutlook::Dry(0));
+    assert_eq!(outlook(100), RainOutlook::Rain(100));
+}
+
+#[test]
+fn rain_outlook_is_unknown_without_data_or_for_another_day() {
+    let day = time::macros::date!(2026 - 11 - 24);
+    assert_eq!(
+        rain_outlook(&WeatherPanelState::Unavailable, &clock_on(24)),
+        RainOutlook::Unknown
+    );
+    assert_eq!(
+        rain_outlook(&fresh(today_reading(None)), &clock_on(24)),
+        RainOutlook::Unknown
+    );
+    // A reading carried past midnight must not report yesterday's verdict.
+    assert_eq!(
+        rain_outlook(&fresh(today_reading(Some((day, 90)))), &clock_on(25)),
+        RainOutlook::Unknown
+    );
+}
+
+#[test]
+fn a_stale_reading_from_today_still_shows_todays_outlook() {
+    let day = time::macros::date!(2026 - 11 - 24);
+    let stale = WeatherPanelState::Stale {
+        reading: today_reading(Some((day, 80))),
+        age: time::Duration::minutes(45),
+    };
+    assert_eq!(rain_outlook(&stale, &clock_on(24)), RainOutlook::Rain(80));
+}
+
+#[test]
+fn snapshot_preserves_the_day_rain_and_reads_caches_written_before_it_existed() {
+    let day = time::macros::date!(2026 - 11 - 24);
+    let mut store = WeatherSnapshotStore::new();
+    store.record_success(today_reading(Some((day, 60))));
+    let json = serde_json::to_string(&store.export_snapshot().unwrap()).unwrap();
+    let mut restored = WeatherSnapshotStore::new();
+    restored.restore_snapshot(serde_json::from_str(&json).unwrap());
+    assert_eq!(
+        rain_outlook(
+            &restored.state(datetime!(2026-11-24 12:05:00 UTC)),
+            &clock_on(24)
+        ),
+        RainOutlook::Rain(60)
+    );
+
+    let legacy = r#"{"temp_c":1.0,"precip_probability_pct":10,"observed_at_unix":1795000000}"#;
+    let snapshot: WeatherCacheSnapshot = serde_json::from_str(legacy).expect("legacy cache parses");
+    let mut legacy_store = WeatherSnapshotStore::new();
+    legacy_store.restore_snapshot(snapshot);
+    assert_eq!(
+        rain_outlook(
+            &legacy_store.state(datetime!(2026-11-24 12:05:00 UTC)),
+            &clock_on(24)
+        ),
+        RainOutlook::Unknown
     );
 }

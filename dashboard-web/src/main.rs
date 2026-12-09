@@ -231,6 +231,10 @@ fn refresh_fixture_weather(store: &mut WeatherSnapshotStore, observed_at: time::
     let mut weather_source = FixtureWeatherSource::new(vec![Ok(WeatherReading {
         temp_c: 3.5,
         precip_probability_pct: 45,
+        day_rain: Some(dashboard_core::weather::DayRain {
+            date: observed_at.date(),
+            max_probability_pct: 70,
+        }),
         observed_at,
     })]);
     if let Ok(reading) = weather_source.fetch() {

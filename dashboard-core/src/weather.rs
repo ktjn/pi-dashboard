@@ -1,15 +1,65 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use time::macros::format_description;
-use time::{Duration, OffsetDateTime, PrimitiveDateTime};
+use time::{Date, Duration, OffsetDateTime, PrimitiveDateTime};
+
+use crate::clock::LocalClock;
 
 pub const WEATHER_STALE_AFTER: Duration = Duration::minutes(20);
+
+/// A day whose peak precipitation probability reaches this is shown as a
+/// rain day. Below it the day reads as dry; the percentage is always shown
+/// next to the verdict so a 30% day is visibly not a 0% day.
+pub const RAIN_TODAY_THRESHOLD_PCT: u8 = 50;
+
+/// Peak hourly precipitation probability for one local calendar day.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DayRain {
+    pub date: Date,
+    pub max_probability_pct: u8,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WeatherReading {
     pub temp_c: f64,
     pub precip_probability_pct: u8,
+    /// `None` when the response carried no usable daily value; the
+    /// temperature and next-hour reading are still shown in that case.
+    pub day_rain: Option<DayRain>,
     pub observed_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RainOutlook {
+    Rain(u8),
+    Dry(u8),
+    Unknown,
+}
+
+/// Whether today (by the local `clock`) is a rain day. A reading is only
+/// authoritative for the calendar day it was forecast for, so a stale
+/// reading carried across midnight yields `Unknown` rather than yesterday's
+/// verdict.
+pub fn rain_outlook(state: &WeatherPanelState, clock: &LocalClock) -> RainOutlook {
+    let reading = match state {
+        WeatherPanelState::Fresh { reading, .. } | WeatherPanelState::Stale { reading, .. } => {
+            reading
+        }
+        WeatherPanelState::Unavailable => return RainOutlook::Unknown,
+    };
+    let Some(day) = reading.day_rain else {
+        return RainOutlook::Unknown;
+    };
+    let is_today = day.date.year() == i32::from(clock.year)
+        && u8::from(day.date.month()) == clock.month
+        && day.date.day() == clock.day;
+    if !is_today {
+        RainOutlook::Unknown
+    } else if day.max_probability_pct >= RAIN_TODAY_THRESHOLD_PCT {
+        RainOutlook::Rain(day.max_probability_pct)
+    } else {
+        RainOutlook::Dry(day.max_probability_pct)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +126,11 @@ pub struct WeatherCacheSnapshot {
     pub temp_c: f64,
     pub precip_probability_pct: u8,
     pub observed_at_unix: i64,
+    /// Added after the first cache format; older cache files lack both.
+    #[serde(default)]
+    pub day_rain_julian_day: Option<i32>,
+    #[serde(default)]
+    pub day_rain_max_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,14 +169,26 @@ impl WeatherSnapshotStore {
             temp_c: reading.temp_c,
             precip_probability_pct: reading.precip_probability_pct,
             observed_at_unix: reading.observed_at.unix_timestamp(),
+            day_rain_julian_day: reading.day_rain.map(|day| day.date.to_julian_day()),
+            day_rain_max_pct: reading.day_rain.map(|day| day.max_probability_pct),
         })
     }
 
     pub fn restore_snapshot(&mut self, snapshot: WeatherCacheSnapshot) {
         if let Ok(observed_at) = OffsetDateTime::from_unix_timestamp(snapshot.observed_at_unix) {
+            let day_rain = snapshot
+                .day_rain_julian_day
+                .zip(snapshot.day_rain_max_pct)
+                .and_then(|(julian, max_probability_pct)| {
+                    Some(DayRain {
+                        date: Date::from_julian_day(julian).ok()?,
+                        max_probability_pct,
+                    })
+                });
             self.last_successful = Some(WeatherReading {
                 temp_c: snapshot.temp_c,
                 precip_probability_pct: snapshot.precip_probability_pct,
+                day_rain,
                 observed_at,
             });
         }
@@ -146,8 +213,20 @@ impl WeatherSnapshotStore {
 
 #[derive(Debug, Deserialize)]
 struct OpenMeteoResponse {
+    // Present with `timezone=auto`; every timestamp in the response is
+    // local wall-clock time at this offset from UTC.
+    #[serde(default)]
+    utc_offset_seconds: i64,
     current: OpenMeteoCurrent,
     hourly: OpenMeteoHourly,
+    #[serde(default)]
+    daily: Option<OpenMeteoDaily>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenMeteoDaily {
+    time: Vec<String>,
+    precipitation_probability_max: Vec<Option<i64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,23 +244,29 @@ struct OpenMeteoHourly {
     precipitation_probability: Vec<Option<i64>>,
 }
 
-fn parse_open_meteo_time(value: &str) -> Result<OffsetDateTime, WeatherFetchError> {
+fn parse_open_meteo_local(value: &str) -> Result<PrimitiveDateTime, WeatherFetchError> {
     let format = format_description!("[year]-[month]-[day]T[hour]:[minute]");
-    let naive = PrimitiveDateTime::parse(value, &format).map_err(|error| {
-        WeatherFetchError::InvalidJson(format!("current.time: '{value}' {error}"))
-    })?;
-    Ok(naive.assume_utc())
+    PrimitiveDateTime::parse(value, &format)
+        .map_err(|error| WeatherFetchError::InvalidJson(format!("current.time: '{value}' {error}")))
+}
+
+fn local_to_utc(local: PrimitiveDateTime, utc_offset: Duration) -> OffsetDateTime {
+    (local - utc_offset).assume_utc()
 }
 
 /// Parses an Open-Meteo `/v1/forecast` response fetched with
-/// `current=temperature_2m&hourly=precipitation_probability&forecast_hours=2&timezone=UTC`.
-/// Assumes the request used `timezone=UTC`, so `current.time`/`hourly.time`
-/// values are interpreted as UTC wall-clock timestamps.
+/// `current=temperature_2m&hourly=precipitation_probability&forecast_hours=2&daily=precipitation_probability_max&forecast_days=1&timezone=auto`.
+/// With `timezone=auto` the `time` values are local wall-clock timestamps
+/// at `utc_offset_seconds` (absent means UTC); they are converted to UTC
+/// instants here, and the daily value is attributed to the local calendar
+/// day of `current.time`.
 pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFetchError> {
     let parsed: OpenMeteoResponse = serde_json::from_str(json)
         .map_err(|error| WeatherFetchError::InvalidJson(error.to_string()))?;
 
-    let observed_at = parse_open_meteo_time(&parsed.current.time)?;
+    let utc_offset = Duration::seconds(parsed.utc_offset_seconds);
+    let observed_local = parse_open_meteo_local(&parsed.current.time)?;
+    let observed_at = local_to_utc(observed_local, utc_offset);
 
     // Compares actual instants, not the raw time strings: those happen to
     // sort the same way Open-Meteo's own fixed-width zero-padded format
@@ -193,7 +278,10 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
         .iter()
         .zip(parsed.hourly.precipitation_probability.iter())
         .filter_map(|(time, probability)| {
-            Some((parse_open_meteo_time(time).ok()?, (*probability)?))
+            Some((
+                local_to_utc(parse_open_meteo_local(time).ok()?, utc_offset),
+                (*probability)?,
+            ))
         })
         .find(|(time, _)| *time > observed_at)
         .map(|(_, probability)| probability)
@@ -216,9 +304,30 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
     }
     let precip_probability_pct = next_hour_probability as u8;
 
+    // The daily value is optional: a missing, null or out-of-range value
+    // drops only the rain-today indicator, never the temperature reading.
+    let today = observed_local.date();
+    let day_rain = parsed.daily.as_ref().and_then(|daily| {
+        daily
+            .time
+            .iter()
+            .zip(daily.precipitation_probability_max.iter())
+            .find_map(|(day, probability)| {
+                let date = Date::parse(day, format_description!("[year]-[month]-[day]")).ok()?;
+                let pct = u8::try_from((*probability)?)
+                    .ok()
+                    .filter(|pct| *pct <= 100)?;
+                (date == today).then_some(DayRain {
+                    date,
+                    max_probability_pct: pct,
+                })
+            })
+    });
+
     Ok(WeatherReading {
         temp_c: parsed.current.temperature_2m,
         precip_probability_pct,
+        day_rain,
         observed_at,
     })
 }
