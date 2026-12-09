@@ -235,6 +235,7 @@ fn refresh_fixture_weather(store: &mut WeatherSnapshotStore, observed_at: time::
             date: observed_at.date(),
             max_probability_pct: 70,
         }),
+        humidity_pct: Some(82),
         observed_at,
     })]);
     if let Ok(reading) = weather_source.fetch() {

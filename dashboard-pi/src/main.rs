@@ -272,7 +272,7 @@ impl OpenMeteoWeatherSource {
 impl WeatherSource for OpenMeteoWeatherSource {
     fn fetch(&mut self) -> Result<WeatherReading, WeatherFetchError> {
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m&hourly=precipitation_probability&forecast_hours=2&daily=precipitation_probability_max&forecast_days=1&timezone=auto",
+            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability&forecast_hours=2&daily=precipitation_probability_max&forecast_days=1&timezone=auto",
             self.latitude, self.longitude
         );
         let response = self

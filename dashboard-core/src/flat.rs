@@ -55,6 +55,8 @@ pub fn format_rain_today(outlook: RainOutlook) -> Option<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeatherHeaderText {
     pub temperature: Option<String>,
+    /// e.g. `82%`; `None` when the reading carried no humidity.
+    pub humidity: Option<String>,
     pub detail: String,
     pub age: Option<String>,
     pub age_is_warning: bool,
@@ -71,6 +73,7 @@ pub fn format_weather_header(state: &WeatherPanelState) -> WeatherHeaderText {
             let temp = if temp == 0.0 { 0.0 } else { temp };
             WeatherHeaderText {
                 temperature: Some(format!("{temp:.0}°")),
+                humidity: reading.humidity_pct.map(|pct| format!("{pct}%")),
                 detail: format!("{}% rain next hour", reading.precip_probability_pct),
                 age: Some(if stale {
                     format!("stale · {} min old", age.whole_minutes())
@@ -82,6 +85,7 @@ pub fn format_weather_header(state: &WeatherPanelState) -> WeatherHeaderText {
         }
         WeatherPanelState::Unavailable => WeatherHeaderText {
             temperature: None,
+            humidity: None,
             detail: "weather unavailable".to_string(),
             age: None,
             age_is_warning: true,
@@ -454,6 +458,27 @@ fn draw_header(
     match &text.temperature {
         Some(temperature) => {
             draw_text_right(temperature, right, 128.0, theme.display, 132, colors.text);
+            // Sits left of the temperature, in the free band between the
+            // clock/rain badge and the weather block.
+            if let Some(humidity) = &text.humidity {
+                let humidity_right = right - text_width(temperature, theme.display, 132) - 36.0;
+                draw_text_right(
+                    humidity,
+                    humidity_right,
+                    100.0,
+                    theme.display,
+                    64,
+                    colors.text,
+                );
+                draw_text_right(
+                    "humidity",
+                    humidity_right,
+                    134.0,
+                    theme.sans,
+                    30,
+                    colors.muted,
+                );
+            }
             draw_text_right(&text.detail, right, 176.0, theme.sans, 36, colors.text);
         }
         None => draw_text_right(&text.detail, right, 128.0, theme.sans, 40, colors.warn),
@@ -1266,6 +1291,7 @@ mod tests {
             temp_c,
             precip_probability_pct: 45,
             day_rain: None,
+            humidity_pct: None,
             observed_at: datetime!(2026-06-21 10:00:00 UTC),
         }
     }
@@ -1294,6 +1320,27 @@ mod tests {
             Some("DRY TODAY · 20%")
         );
         assert_eq!(format_rain_today(RainOutlook::Unknown), None);
+    }
+
+    #[test]
+    fn weather_header_shows_humidity_only_when_the_reading_has_it() {
+        let with = format_weather_header(&WeatherPanelState::Fresh {
+            reading: WeatherReading {
+                humidity_pct: Some(82),
+                ..reading(3.0)
+            },
+            age: Duration::minutes(1),
+        });
+        assert_eq!(with.humidity.as_deref(), Some("82%"));
+        let without = format_weather_header(&WeatherPanelState::Fresh {
+            reading: reading(3.0),
+            age: Duration::minutes(1),
+        });
+        assert_eq!(without.humidity, None);
+        assert_eq!(
+            format_weather_header(&WeatherPanelState::Unavailable).humidity,
+            None
+        );
     }
 
     #[test]

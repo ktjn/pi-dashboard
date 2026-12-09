@@ -102,7 +102,7 @@ pub enum Kind {
 pub fn url(kind: &Kind, lat: f64, lon: f64) -> String {
     match kind {
         Kind::Weather => format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m&hourly=precipitation_probability&forecast_hours=2&daily=precipitation_probability_max&forecast_days=1&timezone=auto"
+            "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability&forecast_hours=2&daily=precipitation_probability_max&forecast_days=1&timezone=auto"
         ),
         Kind::Departures(site) => {
             format!("https://transport.integration.sl.se/v1/sites/{site}/departures")
@@ -226,7 +226,7 @@ mod tests {
         let weather = url(&Kind::Weather, 59.5, 18.0);
         assert!(weather.starts_with("https://api.open-meteo.com/v1/forecast?"));
         assert!(weather.contains("latitude=59.5&longitude=18"));
-        assert!(weather.contains("current=temperature_2m"));
+        assert!(weather.contains("current=temperature_2m,relative_humidity_2m"));
         assert!(weather.contains("hourly=precipitation_probability"));
         assert!(weather.contains("forecast_hours=2"));
         assert!(weather.contains("daily=precipitation_probability_max"));
