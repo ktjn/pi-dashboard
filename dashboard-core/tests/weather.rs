@@ -1,8 +1,9 @@
 use dashboard_core::clock::local_clock;
 use dashboard_core::weather::{
-    DayRain, FixtureWeatherSource, RAIN_TODAY_THRESHOLD_PCT, RainOutlook, WEATHER_STALE_AFTER,
-    WeatherCacheSnapshot, WeatherFetchError, WeatherPanelState, WeatherReading,
-    WeatherSnapshotStore, WeatherSource, parse_open_meteo_response, rain_outlook, todays_rain,
+    DayRain, FixtureWeatherSource, PrecipKind, RAIN_TODAY_THRESHOLD_PCT, RainOutlook,
+    WEATHER_STALE_AFTER, WeatherCacheSnapshot, WeatherFetchError, WeatherPanelState,
+    WeatherReading, WeatherSnapshotStore, WeatherSource, parse_open_meteo_response, rain_outlook,
+    todays_rain,
 };
 use time::macros::datetime;
 
@@ -86,6 +87,7 @@ fn panel_is_fresh_immediately_after_a_successful_fetch() {
     let reading = WeatherReading {
         temp_c: 1.0,
         precip_probability_pct: 20,
+        precip_kind: PrecipKind::Rain,
         day_rain: None,
         humidity_pct: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
@@ -107,6 +109,7 @@ fn a_backward_clock_step_never_reports_a_negative_age() {
     let reading = WeatherReading {
         temp_c: 1.0,
         precip_probability_pct: 20,
+        precip_kind: PrecipKind::Rain,
         day_rain: None,
         humidity_pct: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
@@ -127,6 +130,7 @@ fn panel_becomes_stale_once_the_reading_exceeds_the_staleness_threshold() {
     let reading = WeatherReading {
         temp_c: 1.0,
         precip_probability_pct: 20,
+        precip_kind: PrecipKind::Rain,
         day_rain: None,
         humidity_pct: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
@@ -151,6 +155,7 @@ fn clock_keeps_advancing_through_an_hour_boundary_while_the_weather_endpoint_is_
     let reading = WeatherReading {
         temp_c: -2.0,
         precip_probability_pct: 5,
+        precip_kind: PrecipKind::Rain,
         day_rain: None,
         humidity_pct: None,
         observed_at: datetime!(2026-11-24 23:50:00 UTC),
@@ -199,6 +204,7 @@ fn fixture_weather_source_replays_configured_responses_then_repeats_the_last_one
     let first = WeatherReading {
         temp_c: 3.0,
         precip_probability_pct: 10,
+        precip_kind: PrecipKind::Rain,
         day_rain: None,
         humidity_pct: None,
         observed_at: datetime!(2026-11-24 20:00:00 UTC),
@@ -206,6 +212,7 @@ fn fixture_weather_source_replays_configured_responses_then_repeats_the_last_one
     let second = WeatherReading {
         temp_c: 4.0,
         precip_probability_pct: 15,
+        precip_kind: PrecipKind::Rain,
         day_rain: None,
         humidity_pct: None,
         observed_at: datetime!(2026-11-24 21:00:00 UTC),
@@ -240,6 +247,7 @@ fn snapshot_round_trips_through_json_preserving_fresh_and_stale_age() {
     let reading = WeatherReading {
         temp_c: 2.5,
         precip_probability_pct: 40,
+        precip_kind: PrecipKind::Rain,
         day_rain: None,
         humidity_pct: None,
         observed_at,
@@ -276,9 +284,11 @@ fn today_reading(day_rain: Option<(time::Date, u8)>) -> WeatherReading {
     WeatherReading {
         temp_c: 1.0,
         precip_probability_pct: 10,
+        precip_kind: PrecipKind::Rain,
         day_rain: day_rain.map(|(date, max_probability_pct)| DayRain {
             date,
             max_probability_pct,
+            kind: PrecipKind::Rain,
             hourly_pct: [None; 24],
         }),
         humidity_pct: None,
@@ -317,6 +327,7 @@ fn parses_the_daily_peak_for_the_local_day_of_the_reading() {
         Some(DayRain {
             date: time::macros::date!(2026 - 11 - 25),
             max_probability_pct: 65,
+            kind: PrecipKind::Rain,
             hourly_pct: {
                 let mut hours = [None; 24];
                 hours[0] = Some(10);
@@ -366,10 +377,10 @@ fn rain_outlook_flips_to_rain_at_the_threshold() {
     );
     assert_eq!(
         outlook(RAIN_TODAY_THRESHOLD_PCT),
-        RainOutlook::Rain(RAIN_TODAY_THRESHOLD_PCT)
+        RainOutlook::Wet(PrecipKind::Rain, RAIN_TODAY_THRESHOLD_PCT)
     );
     assert_eq!(outlook(0), RainOutlook::Dry(0));
-    assert_eq!(outlook(100), RainOutlook::Rain(100));
+    assert_eq!(outlook(100), RainOutlook::Wet(PrecipKind::Rain, 100));
 }
 
 #[test]
@@ -397,7 +408,10 @@ fn a_stale_reading_from_today_still_shows_todays_outlook() {
         reading: today_reading(Some((day, 80))),
         age: time::Duration::minutes(45),
     };
-    assert_eq!(rain_outlook(&stale, &clock_on(24)), RainOutlook::Rain(80));
+    assert_eq!(
+        rain_outlook(&stale, &clock_on(24)),
+        RainOutlook::Wet(PrecipKind::Rain, 80)
+    );
 }
 
 #[test]
@@ -413,7 +427,7 @@ fn snapshot_preserves_the_day_rain_and_reads_caches_written_before_it_existed() 
             &restored.state(datetime!(2026-11-24 12:05:00 UTC)),
             &clock_on(24)
         ),
-        RainOutlook::Rain(60)
+        RainOutlook::Wet(PrecipKind::Rain, 60)
     );
 
     let legacy = r#"{"temp_c":1.0,"precip_probability_pct":10,"observed_at_unix":1795000000}"#;
@@ -542,4 +556,118 @@ fn snapshot_preserves_the_hourly_strip() {
         todays_rain(&state, &clock_on(24)).map(|d| d.hourly_pct),
         Some(hours)
     );
+}
+
+#[test]
+fn wmo_codes_map_snow_to_snow_and_liquid_to_rain() {
+    for code in [71, 73, 75, 77, 85, 86] {
+        assert_eq!(
+            PrecipKind::from_wmo_code(code),
+            Some(PrecipKind::Snow),
+            "{code}"
+        );
+    }
+    for code in [
+        51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99,
+    ] {
+        assert_eq!(
+            PrecipKind::from_wmo_code(code),
+            Some(PrecipKind::Rain),
+            "{code}"
+        );
+    }
+    for code in [0, 1, 2, 3, 45, 48, -1, 100] {
+        assert_eq!(PrecipKind::from_wmo_code(code), None, "{code}");
+    }
+}
+
+fn response_with_codes(probabilities: &str, codes: &str) -> String {
+    format!(
+        r#"{{
+            "current": {{"time": "2026-12-10T07:30", "temperature_2m": -1.0}},
+            "hourly": {{
+                "time": ["2026-12-10T07:00", "2026-12-10T08:00", "2026-12-10T09:00", "2026-12-10T10:00"],
+                "precipitation_probability": {probabilities},
+                "weather_code": {codes}
+            }},
+            "daily": {{"time": ["2026-12-10"], "precipitation_probability_max": [95]}}
+        }}"#
+    )
+}
+
+#[test]
+fn a_snowy_forecast_reads_as_snow_not_rain() {
+    let reading =
+        parse_open_meteo_response(&response_with_codes("[90, 95, 80, 40]", "[73, 75, 71, 3]"))
+            .expect("valid response must parse");
+    assert_eq!(reading.precip_kind, PrecipKind::Snow);
+    assert_eq!(reading.day_rain.map(|d| d.kind), Some(PrecipKind::Snow));
+    let state = fresh(reading);
+    let clock = dashboard_core::clock::LocalClock {
+        year: 2026,
+        month: 12,
+        day: 10,
+        hour: 7,
+        minute: 30,
+        second: 0,
+    };
+    assert_eq!(
+        rain_outlook(&state, &clock),
+        RainOutlook::Wet(PrecipKind::Snow, 95)
+    );
+}
+
+#[test]
+fn the_day_kind_is_the_probability_weighted_majority_of_precipitating_hours() {
+    // A likely snowy morning outweighs an unlikely rainy hour; the next
+    // hour (08:00) itself is rain-coded and is reported as rain.
+    let reading =
+        parse_open_meteo_response(&response_with_codes("[90, 20, 90, 0]", "[71, 61, 73, 0]"))
+            .unwrap();
+    assert_eq!(reading.day_rain.map(|d| d.kind), Some(PrecipKind::Snow));
+    assert_eq!(reading.precip_kind, PrecipKind::Rain);
+
+    let reading =
+        parse_open_meteo_response(&response_with_codes("[30, 90, 90, 0]", "[71, 63, 80, 0]"))
+            .unwrap();
+    assert_eq!(reading.day_rain.map(|d| d.kind), Some(PrecipKind::Rain));
+}
+
+#[test]
+fn a_dry_coded_next_hour_takes_todays_kind_and_missing_codes_read_as_rain() {
+    let reading =
+        parse_open_meteo_response(&response_with_codes("[90, 10, 90, 0]", "[73, 3, 75, 0]"))
+            .unwrap();
+    assert_eq!(reading.precip_kind, PrecipKind::Snow);
+
+    let reading =
+        parse_open_meteo_response(&response_with_codes("[90, 10, 90, 0]", "[73, null]")).unwrap();
+    assert_eq!(reading.precip_kind, PrecipKind::Snow);
+
+    let reading = parse_open_meteo_response(&fixture("weather_current.json")).unwrap();
+    assert_eq!(reading.precip_kind, PrecipKind::Rain);
+}
+
+#[test]
+fn snapshot_preserves_the_precipitation_kind_and_reads_caches_written_before_it_existed() {
+    let reading =
+        parse_open_meteo_response(&response_with_codes("[90, 95, 80, 40]", "[73, 75, 71, 3]"))
+            .unwrap();
+    let mut store = WeatherSnapshotStore::new();
+    store.record_success(reading);
+    let json = serde_json::to_string(&store.export_snapshot().unwrap()).unwrap();
+    let mut restored = WeatherSnapshotStore::new();
+    restored.restore_snapshot(serde_json::from_str(&json).unwrap());
+    match restored.state(datetime!(2026-12-10 06:35:00 UTC)) {
+        WeatherPanelState::Fresh { reading, .. } => {
+            assert_eq!(reading.precip_kind, PrecipKind::Snow);
+            assert_eq!(reading.day_rain.map(|d| d.kind), Some(PrecipKind::Snow));
+        }
+        other => panic!("expected a fresh reading, got {other:?}"),
+    }
+
+    let legacy = r#"{"temp_c":1.0,"precip_probability_pct":10,"observed_at_unix":1795000000}"#;
+    let snapshot: WeatherCacheSnapshot = serde_json::from_str(legacy).expect("legacy cache parses");
+    assert_eq!(snapshot.precip_kind, PrecipKind::Rain);
+    assert_eq!(snapshot.day_rain_kind, PrecipKind::Rain);
 }

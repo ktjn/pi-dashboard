@@ -12,11 +12,45 @@ pub const WEATHER_STALE_AFTER: Duration = Duration::minutes(20);
 /// next to the verdict so a 30% day is visibly not a 0% day.
 pub const RAIN_TODAY_THRESHOLD_PCT: u8 = 50;
 
+/// What falls: Open-Meteo's precipitation probability covers rain and snow
+/// alike, so the kind comes from the forecast's WMO weather code. Rain is
+/// the default when the response carries no usable code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrecipKind {
+    #[default]
+    Rain,
+    Snow,
+}
+
+impl PrecipKind {
+    /// WMO 4677 as used by Open-Meteo: 70-79 and 85-86 are solid
+    /// precipitation (snow, snow grains, snow showers); 50-69 (drizzle,
+    /// rain, freezing drizzle/rain), 80-82 (rain showers) and 95-99
+    /// (thunderstorm) are liquid. Every other code is not precipitation.
+    pub fn from_wmo_code(code: i64) -> Option<Self> {
+        match code {
+            70..=79 | 85 | 86 => Some(Self::Snow),
+            50..=69 | 80..=82 | 95..=99 => Some(Self::Rain),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rain => "rain",
+            Self::Snow => "snow",
+        }
+    }
+}
+
 /// Peak hourly precipitation probability for one local calendar day.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DayRain {
     pub date: Date,
     pub max_probability_pct: u8,
+    /// Dominant kind over the day's precipitating hours.
+    pub kind: PrecipKind,
     /// Precipitation probability per local hour of `date` (index = hour of
     /// day); `None` for an hour the response had no usable value for.
     pub hourly_pct: [Option<u8>; 24],
@@ -26,6 +60,8 @@ pub struct DayRain {
 pub struct WeatherReading {
     pub temp_c: f64,
     pub precip_probability_pct: u8,
+    /// Kind expected in the next hour.
+    pub precip_kind: PrecipKind,
     /// `None` when the response carried no usable daily value; the
     /// temperature and next-hour reading are still shown in that case.
     pub day_rain: Option<DayRain>,
@@ -37,7 +73,7 @@ pub struct WeatherReading {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RainOutlook {
-    Rain(u8),
+    Wet(PrecipKind, u8),
     Dry(u8),
     Unknown,
 }
@@ -50,7 +86,7 @@ pub fn rain_outlook(state: &WeatherPanelState, clock: &LocalClock) -> RainOutloo
     match todays_rain(state, clock) {
         None => RainOutlook::Unknown,
         Some(day) if day.max_probability_pct >= RAIN_TODAY_THRESHOLD_PCT => {
-            RainOutlook::Rain(day.max_probability_pct)
+            RainOutlook::Wet(day.kind, day.max_probability_pct)
         }
         Some(day) => RainOutlook::Dry(day.max_probability_pct),
     }
@@ -145,6 +181,10 @@ pub struct WeatherCacheSnapshot {
     pub humidity_pct: Option<u8>,
     #[serde(default)]
     pub day_rain_hourly_pct: [Option<u8>; 24],
+    #[serde(default)]
+    pub precip_kind: PrecipKind,
+    #[serde(default)]
+    pub day_rain_kind: PrecipKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -187,6 +227,10 @@ impl WeatherSnapshotStore {
             day_rain_max_pct: reading.day_rain.map(|day| day.max_probability_pct),
             humidity_pct: reading.humidity_pct,
             day_rain_hourly_pct: reading.day_rain.map_or([None; 24], |day| day.hourly_pct),
+            precip_kind: reading.precip_kind,
+            day_rain_kind: reading
+                .day_rain
+                .map_or_else(PrecipKind::default, |day| day.kind),
         })
     }
 
@@ -199,12 +243,14 @@ impl WeatherSnapshotStore {
                     Some(DayRain {
                         date: Date::from_julian_day(julian).ok()?,
                         max_probability_pct,
+                        kind: snapshot.day_rain_kind,
                         hourly_pct: snapshot.day_rain_hourly_pct,
                     })
                 });
             self.last_successful = Some(WeatherReading {
                 temp_c: snapshot.temp_c,
                 precip_probability_pct: snapshot.precip_probability_pct,
+                precip_kind: snapshot.precip_kind,
                 day_rain,
                 humidity_pct: snapshot.humidity_pct,
                 observed_at,
@@ -264,6 +310,10 @@ struct OpenMeteoHourly {
     // window; a plain `Vec<i64>` would fail the whole response's parse on
     // one missing hour instead of just skipping that hour.
     precipitation_probability: Vec<Option<i64>>,
+    // WMO code per hour, index-aligned with `time`. Optional so a response
+    // without it still parses; every hour then reads as rain.
+    #[serde(default)]
+    weather_code: Vec<Option<i64>>,
 }
 
 fn parse_open_meteo_local(value: &str) -> Result<PrimitiveDateTime, WeatherFetchError> {
@@ -277,7 +327,7 @@ fn local_to_utc(local: PrimitiveDateTime, utc_offset: Duration) -> OffsetDateTim
 }
 
 /// Parses an Open-Meteo `/v1/forecast` response fetched with
-/// `current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability&daily=precipitation_probability_max&forecast_days=2&timezone=auto`.
+/// `current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability,weather_code&daily=precipitation_probability_max&forecast_days=2&timezone=auto`.
 /// With `timezone=auto` the `time` values are local wall-clock timestamps
 /// at `utc_offset_seconds` (absent means UTC); they are converted to UTC
 /// instants here, and the daily value is attributed to the local calendar
@@ -294,26 +344,38 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
     // sort the same way Open-Meteo's own fixed-width zero-padded format
     // does today, but that's an implicit coupling to an exact string
     // shape rather than the chronological order this is actually after.
-    let next_hour_probability = parsed
+    let hour_kind = |index: usize| {
+        parsed
+            .hourly
+            .weather_code
+            .get(index)
+            .copied()
+            .flatten()
+            .and_then(PrecipKind::from_wmo_code)
+    };
+    let (next_hour_index, next_hour_probability) = parsed
         .hourly
         .time
         .iter()
         .zip(parsed.hourly.precipitation_probability.iter())
-        .filter_map(|(time, probability)| {
+        .enumerate()
+        .filter_map(|(index, (time, probability))| {
             Some((
+                index,
                 local_to_utc(parse_open_meteo_local(time).ok()?, utc_offset),
                 (*probability)?,
             ))
         })
-        .find(|(time, _)| *time > observed_at)
-        .map(|(_, probability)| probability)
+        .find(|(_, time, _)| *time > observed_at)
+        .map(|(index, _, probability)| (index, probability))
         .or_else(|| {
             parsed
                 .hourly
                 .precipitation_probability
                 .iter()
+                .enumerate()
                 .rev()
-                .find_map(|probability| *probability)
+                .find_map(|(index, probability)| Some((index, (*probability)?)))
         })
         .ok_or_else(|| {
             WeatherFetchError::MissingData("hourly.precipitation_probability is empty".to_string())
@@ -332,11 +394,15 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
     // Slot per local hour of today. A DST fall-back day repeats an hour;
     // the later entry wins, which only matters for that one hour.
     let mut today_hourly_pct = [None; 24];
-    for (time, probability) in parsed
+    // Probability-weighted vote over today's precipitating hours, so a
+    // likely snowy afternoon outweighs an unlikely wet morning.
+    let (mut rain_weight, mut snow_weight) = (0u32, 0u32);
+    for (index, (time, probability)) in parsed
         .hourly
         .time
         .iter()
         .zip(parsed.hourly.precipitation_probability.iter())
+        .enumerate()
     {
         let (Ok(local), Some(probability)) = (parse_open_meteo_local(time), probability) else {
             continue;
@@ -346,8 +412,21 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
             && pct <= 100
         {
             today_hourly_pct[usize::from(local.hour())] = Some(pct);
+            match hour_kind(index) {
+                Some(PrecipKind::Rain) => rain_weight += u32::from(pct),
+                Some(PrecipKind::Snow) => snow_weight += u32::from(pct),
+                None => {}
+            }
         }
     }
+    let today_kind = if snow_weight > rain_weight {
+        PrecipKind::Snow
+    } else {
+        PrecipKind::Rain
+    };
+    // A dry-coded next hour (common when the probability is low) still
+    // needs a word; today's dominant kind is the best guess for it.
+    let precip_kind = hour_kind(next_hour_index).unwrap_or(today_kind);
     let day_rain = parsed.daily.as_ref().and_then(|daily| {
         daily
             .time
@@ -361,6 +440,7 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
                 (date == today).then_some(DayRain {
                     date,
                     max_probability_pct: pct,
+                    kind: today_kind,
                     hourly_pct: today_hourly_pct,
                 })
             })
@@ -375,6 +455,7 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
     Ok(WeatherReading {
         temp_c: parsed.current.temperature_2m,
         precip_probability_pct,
+        precip_kind,
         day_rain,
         humidity_pct,
         observed_at,
