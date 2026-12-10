@@ -91,15 +91,17 @@ pub fn format_clock_weather_header(
 
     let weather_text = match weather_state {
         WeatherPanelState::Fresh { reading, age } => format!(
-            "{:.0}°C  {}% rain ({}m)",
+            "{:.0}°C  {}% {} ({}m)",
             reading.temp_c,
             reading.precip_probability_pct,
+            reading.precip_kind.label(),
             age.whole_minutes()
         ),
         WeatherPanelState::Stale { reading, age } => format!(
-            "{:.0}°C  {}% rain (stale, {}m old)",
+            "{:.0}°C  {}% {} (stale, {}m old)",
             reading.temp_c,
             reading.precip_probability_pct,
+            reading.precip_kind.label(),
             age.whole_minutes()
         ),
         WeatherPanelState::Unavailable => "weather unavailable".to_string(),
@@ -939,7 +941,7 @@ pub fn hit_test(layout: &DashboardLayout, x: f32, y: f32) -> Option<TouchTarget>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::weather::WeatherReading;
+    use crate::weather::{PrecipKind, WeatherReading};
     use time::Duration;
     use time::macros::datetime;
 
@@ -965,6 +967,7 @@ mod tests {
         let reading = WeatherReading {
             temp_c: 3.4,
             precip_probability_pct: 20,
+            precip_kind: PrecipKind::Rain,
             day_rain: None,
             humidity_pct: None,
             observed_at: datetime!(2026-11-24 20:00:00 UTC),
@@ -984,6 +987,7 @@ mod tests {
         let reading = WeatherReading {
             temp_c: -1.0,
             precip_probability_pct: 5,
+            precip_kind: PrecipKind::Rain,
             day_rain: None,
             humidity_pct: None,
             observed_at: datetime!(2026-11-24 20:00:00 UTC),
@@ -1685,6 +1689,7 @@ mod tests {
             reading: WeatherReading {
                 temp_c: 3.4,
                 precip_probability_pct: 45,
+                precip_kind: PrecipKind::Rain,
                 day_rain: None,
                 humidity_pct: None,
                 observed_at: datetime!(2026-11-24 20:00:00 UTC),
@@ -1695,6 +1700,7 @@ mod tests {
             reading: WeatherReading {
                 temp_c: -1.0,
                 precip_probability_pct: 70,
+                precip_kind: PrecipKind::Rain,
                 day_rain: None,
                 humidity_pct: None,
                 observed_at: datetime!(2026-11-24 20:00:00 UTC),

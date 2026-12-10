@@ -231,9 +231,11 @@ fn refresh_fixture_weather(store: &mut WeatherSnapshotStore, observed_at: time::
     let mut weather_source = FixtureWeatherSource::new(vec![Ok(WeatherReading {
         temp_c: 3.5,
         precip_probability_pct: 45,
+        precip_kind: dashboard_core::weather::PrecipKind::Rain,
         day_rain: Some(dashboard_core::weather::DayRain {
             date: observed_at.date(),
             max_probability_pct: 70,
+            kind: dashboard_core::weather::PrecipKind::Rain,
             // A showery afternoon so the playground shows the strip's shape.
             hourly_pct: [
                 Some(5),

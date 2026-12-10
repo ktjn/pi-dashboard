@@ -59,7 +59,10 @@ pub fn rain_bar_height(pct: Option<u8>, max_height: f32) -> f32 {
 /// (no data, feed unavailable, or a reading forecast for another day).
 pub fn format_rain_today(outlook: RainOutlook) -> Option<String> {
     match outlook {
-        RainOutlook::Rain(pct) => Some(format!("RAIN TODAY · {pct}%")),
+        RainOutlook::Wet(kind, pct) => Some(format!(
+            "{} TODAY · {pct}%",
+            kind.label().to_ascii_uppercase()
+        )),
         RainOutlook::Dry(pct) => Some(format!("DRY TODAY · {pct}%")),
         RainOutlook::Unknown => None,
     }
@@ -87,7 +90,11 @@ pub fn format_weather_header(state: &WeatherPanelState) -> WeatherHeaderText {
             WeatherHeaderText {
                 temperature: Some(format!("{temp:.0}°")),
                 humidity: reading.humidity_pct.map(|pct| format!("{pct}%")),
-                detail: format!("{}% rain next hour", reading.precip_probability_pct),
+                detail: format!(
+                    "{}% {} next hour",
+                    reading.precip_probability_pct,
+                    reading.precip_kind.label()
+                ),
                 age: Some(if stale {
                     format!("stale · {} min old", age.whole_minutes())
                 } else {
@@ -507,7 +514,7 @@ fn draw_header(
     let outlook = rain_outlook(weather, clock);
     if let Some(label) = format_rain_today(outlook) {
         let fill = match outlook {
-            RainOutlook::Rain(_) => colors.now_fill,
+            RainOutlook::Wet(..) => colors.now_fill,
             _ => colors.surface,
         };
         let badge_x = left + text_width(&date_text, theme.sans, 40) + 28.0;
@@ -1351,7 +1358,7 @@ fn draw_standings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::weather::WeatherReading;
+    use crate::weather::{PrecipKind, WeatherReading};
     use time::Duration;
     use time::macros::datetime;
 
@@ -1359,6 +1366,7 @@ mod tests {
         WeatherReading {
             temp_c,
             precip_probability_pct: 45,
+            precip_kind: PrecipKind::Rain,
             day_rain: None,
             humidity_pct: None,
             observed_at: datetime!(2026-06-21 10:00:00 UTC),
@@ -1392,14 +1400,37 @@ mod tests {
     #[test]
     fn rain_today_badge_names_the_verdict_and_percentage() {
         assert_eq!(
-            format_rain_today(RainOutlook::Rain(70)).as_deref(),
+            format_rain_today(RainOutlook::Wet(PrecipKind::Rain, 70)).as_deref(),
             Some("RAIN TODAY · 70%")
+        );
+        assert_eq!(
+            format_rain_today(RainOutlook::Wet(PrecipKind::Snow, 90)).as_deref(),
+            Some("SNOW TODAY · 90%")
         );
         assert_eq!(
             format_rain_today(RainOutlook::Dry(20)).as_deref(),
             Some("DRY TODAY · 20%")
         );
         assert_eq!(format_rain_today(RainOutlook::Unknown), None);
+    }
+
+    #[test]
+    fn weather_header_names_snow_when_snow_is_expected() {
+        let state = |precip_kind| WeatherPanelState::Fresh {
+            reading: WeatherReading {
+                precip_kind,
+                ..reading(-1.0)
+            },
+            age: Duration::minutes(1),
+        };
+        assert_eq!(
+            format_weather_header(&state(PrecipKind::Snow)).detail,
+            "45% snow next hour"
+        );
+        assert_eq!(
+            format_weather_header(&state(PrecipKind::Rain)).detail,
+            "45% rain next hour"
+        );
     }
 
     #[test]

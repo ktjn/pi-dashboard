@@ -102,6 +102,7 @@ mod tests {
         weather.record_success(WeatherReading {
             temp_c: 4.5,
             precip_probability_pct: 30,
+            precip_kind: dashboard_core::weather::PrecipKind::Rain,
             day_rain: None,
             humidity_pct: None,
             observed_at: now,
