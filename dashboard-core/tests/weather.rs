@@ -671,3 +671,51 @@ fn snapshot_preserves_the_precipitation_kind_and_reads_caches_written_before_it_
     assert_eq!(snapshot.precip_kind, PrecipKind::Rain);
     assert_eq!(snapshot.day_rain_kind, PrecipKind::Rain);
 }
+
+#[test]
+fn liquid_codes_at_or_below_one_degree_read_as_snow_except_freezing_rain() {
+    use dashboard_core::weather::SNOW_AT_OR_BELOW_C;
+    let at = PrecipKind::from_wmo_code_at;
+    for code in [51, 53, 55, 61, 63, 65, 80, 81, 82, 95] {
+        assert_eq!(
+            at(code, Some(SNOW_AT_OR_BELOW_C)),
+            Some(PrecipKind::Snow),
+            "{code}"
+        );
+        assert_eq!(at(code, Some(0.4)), Some(PrecipKind::Snow), "{code}");
+        assert_eq!(at(code, Some(1.1)), Some(PrecipKind::Rain), "{code}");
+        assert_eq!(at(code, None), Some(PrecipKind::Rain), "{code}");
+    }
+    for code in [56, 57, 66, 67] {
+        assert_eq!(at(code, Some(-2.0)), Some(PrecipKind::Rain), "{code}");
+    }
+    assert_eq!(at(73, Some(3.0)), Some(PrecipKind::Snow));
+    assert_eq!(at(3, Some(-5.0)), None);
+}
+
+#[test]
+fn wet_snow_coded_as_drizzle_by_met_nordic_reads_as_snow() {
+    // Open-Meteo's default model for Stockholm on 2026-12-10 08:45, while
+    // it was snowing: drizzle/rain codes at +0.4..+0.8 °C until 11:00.
+    let reading = parse_open_meteo_response(&fixture("weather_metno_wet_snow.json"))
+        .expect("valid response must parse");
+    assert_eq!(reading.precip_kind, PrecipKind::Snow);
+    assert_eq!(reading.day_rain.map(|d| d.kind), Some(PrecipKind::Snow));
+}
+
+#[test]
+fn rain_codes_above_one_degree_stay_rain() {
+    let json = r#"{
+        "current": {"time": "2026-12-10T07:30", "temperature_2m": 3.0},
+        "hourly": {
+            "time": ["2026-12-10T07:00", "2026-12-10T08:00"],
+            "precipitation_probability": [90, 90],
+            "weather_code": [61, 63],
+            "temperature_2m": [2.8, 3.1]
+        },
+        "daily": {"time": ["2026-12-10"], "precipitation_probability_max": [90]}
+    }"#;
+    let reading = parse_open_meteo_response(json).unwrap();
+    assert_eq!(reading.precip_kind, PrecipKind::Rain);
+    assert_eq!(reading.day_rain.map(|d| d.kind), Some(PrecipKind::Rain));
+}
