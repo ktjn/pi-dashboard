@@ -12,6 +12,10 @@ pub const WEATHER_STALE_AFTER: Duration = Duration::minutes(20);
 /// next to the verdict so a 30% day is visibly not a 0% day.
 pub const RAIN_TODAY_THRESHOLD_PCT: u8 = 50;
 
+/// 2 m air temperature at or below which liquid-coded precipitation is
+/// shown as snow. Over land the rain/snow split is about even near +1 °C.
+pub const SNOW_AT_OR_BELOW_C: f64 = 1.0;
+
 /// What falls: Open-Meteo's precipitation probability covers rain and snow
 /// alike, so the kind comes from the forecast's WMO weather code. Rain is
 /// the default when the response carries no usable code.
@@ -34,6 +38,20 @@ impl PrecipKind {
             50..=69 | 80..=82 | 95..=99 => Some(Self::Rain),
             _ => None,
         }
+    }
+
+    /// Like [`Self::from_wmo_code`], but a liquid code at or below
+    /// [`SNOW_AT_OR_BELOW_C`] reads as snow. Near 0 °C some models (MET
+    /// Nordic, Open-Meteo's default for Scandinavia) code wet snow as
+    /// drizzle or rain. Freezing drizzle/rain (56, 57, 66, 67) stays rain:
+    /// it is liquid by definition at sub-zero temperatures.
+    pub fn from_wmo_code_at(code: i64, temp_c: Option<f64>) -> Option<Self> {
+        let kind = Self::from_wmo_code(code)?;
+        let freezing = matches!(code, 56 | 57 | 66 | 67);
+        Some(match temp_c {
+            Some(t) if kind == Self::Rain && !freezing && t <= SNOW_AT_OR_BELOW_C => Self::Snow,
+            _ => kind,
+        })
     }
 
     pub fn label(self) -> &'static str {
@@ -314,6 +332,9 @@ struct OpenMeteoHourly {
     // without it still parses; every hour then reads as rain.
     #[serde(default)]
     weather_code: Vec<Option<i64>>,
+    // Index-aligned with `time`; optional, used only to classify the kind.
+    #[serde(default)]
+    temperature_2m: Vec<Option<f64>>,
 }
 
 fn parse_open_meteo_local(value: &str) -> Result<PrimitiveDateTime, WeatherFetchError> {
@@ -327,7 +348,7 @@ fn local_to_utc(local: PrimitiveDateTime, utc_offset: Duration) -> OffsetDateTim
 }
 
 /// Parses an Open-Meteo `/v1/forecast` response fetched with
-/// `current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability,weather_code&daily=precipitation_probability_max&forecast_days=2&timezone=auto`.
+/// `current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability,weather_code,temperature_2m&daily=precipitation_probability_max&forecast_days=2&timezone=auto`.
 /// With `timezone=auto` the `time` values are local wall-clock timestamps
 /// at `utc_offset_seconds` (absent means UTC); they are converted to UTC
 /// instants here, and the daily value is attributed to the local calendar
@@ -351,7 +372,10 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
             .get(index)
             .copied()
             .flatten()
-            .and_then(PrecipKind::from_wmo_code)
+            .and_then(|code| {
+                let temp_c = parsed.hourly.temperature_2m.get(index).copied().flatten();
+                PrecipKind::from_wmo_code_at(code, temp_c)
+            })
     };
     let (next_hour_index, next_hour_probability) = parsed
         .hourly
