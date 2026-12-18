@@ -1,5 +1,5 @@
-use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
+use jiff::{SignedDuration, Timestamp};
 use solar_positioning::{Horizon, Location, SolarEvents};
 use std::fmt;
 
@@ -12,6 +12,9 @@ pub struct DaylightWindow {
     pub civil_dusk: DateTime,
     pub sunrise_utc: Timestamp,
     pub sunset_utc: Timestamp,
+    /// Today's daylight duration minus the previous local day's; `None` when
+    /// the previous day's window can't be computed.
+    pub change_since_yesterday: Option<SignedDuration>,
 }
 
 impl DaylightWindow {
@@ -19,6 +22,10 @@ impl DaylightWindow {
         self.sunset_utc
             .since((jiff::Unit::Hour, self.sunrise_utc))
             .map_err(|error| DaylightError::Computation(error.to_string()))
+    }
+
+    fn daylight_signed_duration(&self) -> SignedDuration {
+        self.sunset_utc.duration_since(self.sunrise_utc)
     }
 }
 
@@ -137,8 +144,24 @@ fn pick_bracketing_pair(
 /// Position Algorithm (Reda & Andreas, 2003, as implemented by the
 /// `solar-positioning` crate). Civil twilight is the sun 6 degrees below the
 /// horizon. Pure function of its inputs: call again with a new local date to
-/// recompute for the next day.
+/// recompute for the next day. `change_since_yesterday` compares against the
+/// previous local calendar day computed the same way.
 pub fn daylight_window(
+    time_zone: &str,
+    latitude: f64,
+    longitude: f64,
+    date: Date,
+) -> Result<DaylightWindow, DaylightError> {
+    let mut window = window_for_date(time_zone, latitude, longitude, date)?;
+    window.change_since_yesterday = date
+        .yesterday()
+        .ok()
+        .and_then(|previous| window_for_date(time_zone, latitude, longitude, previous).ok())
+        .map(|previous| window.daylight_signed_duration() - previous.daylight_signed_duration());
+    Ok(window)
+}
+
+fn window_for_date(
     time_zone: &str,
     latitude: f64,
     longitude: f64,
@@ -242,6 +265,7 @@ pub fn daylight_window(
         civil_dusk: timestamp_in_tz(civil_dusk_utc, time_zone)?,
         sunrise_utc,
         sunset_utc,
+        change_since_yesterday: None,
     })
 }
 

@@ -7,12 +7,13 @@ use crate::calendar::{CalendarPanelState, MAX_CALENDAR_ROWS, upcoming_calendar_r
 use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::render::{
-    CountdownTone, DISRUPTION_LINE_HEIGHT, DashboardLayout, DepartureRowLayout, HEADER_HEIGHT,
-    MAX_STANDINGS_ROWS_PER_PANEL, SCREEN_MARGIN_X, STANDINGS_COL_HEADER_HEIGHT,
-    STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT, STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT,
-    StandingsLine, StandingsRenderContext, StandingsZone, StationCardLayout, StationHeaderMeta,
-    classify_standings_zone, countdown_tone, format_daylight_strip, format_following_countdowns,
-    format_local_date, hero_countdown, select_standings_lines,
+    CountdownTone, DISRUPTION_LINE_HEIGHT, DashboardLayout, DaylightTrendDirection,
+    DepartureRowLayout, HEADER_HEIGHT, MAX_STANDINGS_ROWS_PER_PANEL, SCREEN_MARGIN_X,
+    STANDINGS_COL_HEADER_HEIGHT, STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT,
+    STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT, StandingsLine, StandingsRenderContext,
+    StandingsZone, StationCardLayout, StationHeaderMeta, classify_standings_zone, countdown_tone,
+    format_daylight_strip, format_following_countdowns, format_local_date, hero_countdown,
+    select_standings_lines,
 };
 use crate::standings::{StandingsPanelState, StandingsRow};
 use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color, mode_label};
@@ -949,14 +950,37 @@ fn draw_daylight(
     let label = |name: &str, value: &str| format!("{name} {value}");
     let sunrise = label("Sunrise", &text.sunrise_text);
     let sunset = label("Sunset", &text.sunset_text);
+    let duration_w = text_width(&text.duration_text, theme.display, 34);
+    let trend = text.trend.as_ref().map(|trend| {
+        let color = match trend.direction {
+            DaylightTrendDirection::Longer => colors.sun,
+            DaylightTrendDirection::Shorter | DaylightTrendDirection::Unchanged => colors.muted,
+        };
+        (trend.text.as_str(), color)
+    });
+    let trend_gap = 24.0;
+    let trend_w = trend.map_or(0.0, |(text, _)| {
+        trend_gap + text_width(text, theme.display, 34)
+    });
+    let duration_x = left + (width - duration_w - trend_w) / 2.0;
     draw_text(
         &text.duration_text,
-        left + (width - text_width(&text.duration_text, theme.display, 34)) / 2.0,
+        duration_x,
         top + 40.0,
         theme.display,
         34,
         colors.text,
     );
+    if let Some((trend_text, color)) = trend {
+        draw_text(
+            trend_text,
+            duration_x + duration_w + trend_gap,
+            top + 40.0,
+            theme.display,
+            34,
+            color,
+        );
+    }
 
     let bar_y = top + 64.0;
     let bar_h = 20.0;
@@ -1488,6 +1512,7 @@ mod tests {
             civil_dusk: date.at(22, 0, 0, 0),
             sunrise_utc: jiff::Timestamp::from_second(0).unwrap(),
             sunset_utc: jiff::Timestamp::from_second(57_600).unwrap(),
+            change_since_yesterday: None,
         }
     }
 
