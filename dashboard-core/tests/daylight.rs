@@ -271,6 +271,7 @@ fn daylight_duration_uses_utc_instants_across_dst_transitions() {
         civil_dusk: day.at(19, 30, 0, 0),
         sunrise_utc: day.at(5, 0, 0, 0).in_tz("UTC").unwrap().timestamp(),
         sunset_utc: day.at(17, 0, 0, 0).in_tz("UTC").unwrap().timestamp(),
+        change_since_yesterday: None,
     };
 
     let spring_duration = spring_forward.daylight_duration().expect("must compute");
@@ -286,9 +287,55 @@ fn daylight_duration_uses_utc_instants_across_dst_transitions() {
         civil_dusk: fall_day.at(17, 30, 0, 0),
         sunrise_utc: fall_day.at(4, 0, 0, 0).in_tz("UTC").unwrap().timestamp(),
         sunset_utc: fall_day.at(16, 0, 0, 0).in_tz("UTC").unwrap().timestamp(),
+        change_since_yesterday: None,
     };
 
     let fall_duration = fall_back.daylight_duration().expect("must compute");
     assert_eq!(fall_duration.get_hours(), 12);
     assert_eq!(fall_duration.get_minutes(), 0);
+}
+
+#[test]
+fn change_since_yesterday_equals_todays_duration_minus_yesterdays() {
+    let today = daylight_window(
+        STOCKHOLM_TZ,
+        STOCKHOLM_LAT,
+        STOCKHOLM_LON,
+        date(2026, 3, 20),
+    )
+    .expect("today must compute");
+    let yesterday = daylight_window(
+        STOCKHOLM_TZ,
+        STOCKHOLM_LAT,
+        STOCKHOLM_LON,
+        date(2026, 3, 19),
+    )
+    .expect("yesterday must compute");
+
+    let expected = today.sunset_utc.duration_since(today.sunrise_utc)
+        - yesterday.sunset_utc.duration_since(yesterday.sunrise_utc);
+    assert_eq!(today.change_since_yesterday, Some(expected));
+}
+
+#[test]
+fn change_since_yesterday_grows_in_spring_shrinks_in_autumn_and_flattens_at_the_solstice() {
+    let change = |day| {
+        daylight_window(STOCKHOLM_TZ, STOCKHOLM_LAT, STOCKHOLM_LON, day)
+            .expect("must compute")
+            .change_since_yesterday
+            .expect("yesterday must compute at this latitude")
+    };
+
+    // Near the equinoxes Stockholm gains/loses roughly 5 minutes a day.
+    let spring = change(date(2026, 3, 20)).as_secs();
+    assert!((240..=360).contains(&spring), "spring change {spring}s");
+    let autumn = change(date(2026, 9, 23)).as_secs();
+    assert!((-360..=-240).contains(&autumn), "autumn change {autumn}s");
+
+    // Shrinking before the winter solstice, growing after it, and under a
+    // minute a day on either side.
+    let before = change(date(2026, 12, 18)).as_secs_f64();
+    let after = change(date(2026, 12, 24)).as_secs_f64();
+    assert!(before < 0.0 && before > -60.0, "before solstice {before}s");
+    assert!(after > 0.0 && after < 60.0, "after solstice {after}s");
 }

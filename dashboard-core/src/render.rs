@@ -129,6 +129,40 @@ pub struct DaylightStripDisplay {
     pub sunset_text: String,
     pub civil_dusk_text: String,
     pub duration_text: String,
+    pub trend: Option<DaylightTrend>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaylightTrendDirection {
+    Longer,
+    Shorter,
+    Unchanged,
+}
+
+/// Day-over-day change in daylight length, e.g. "▲ 2m 13s".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaylightTrend {
+    pub direction: DaylightTrendDirection,
+    pub text: String,
+}
+
+pub fn format_daylight_trend(change: jiff::SignedDuration) -> DaylightTrend {
+    let seconds = change.as_secs_f64().round() as i64;
+    let magnitude = seconds.unsigned_abs();
+    let (direction, arrow) = match seconds.signum() {
+        1 => (DaylightTrendDirection::Longer, "\u{25B2}"),
+        -1 => (DaylightTrendDirection::Shorter, "\u{25BC}"),
+        _ => (DaylightTrendDirection::Unchanged, "\u{00B1}"),
+    };
+    let amount = if magnitude >= 60 {
+        format!("{}m {:02}s", magnitude / 60, magnitude % 60)
+    } else {
+        format!("{magnitude}s")
+    };
+    DaylightTrend {
+        direction,
+        text: format!("{arrow} {amount}"),
+    }
 }
 
 fn format_hhmm(datetime: jiff::civil::DateTime) -> String {
@@ -147,6 +181,7 @@ pub fn format_daylight_strip(window: &DaylightWindow) -> DaylightStripDisplay {
         sunset_text: format_hhmm(window.sunset),
         civil_dusk_text: format_hhmm(window.civil_dusk),
         duration_text,
+        trend: window.change_since_yesterday.map(format_daylight_trend),
     }
 }
 
@@ -1024,6 +1059,7 @@ mod tests {
             civil_dusk: date(2026, 6, 21).at(23, 41, 0, 0),
             sunrise_utc: sunrise.in_tz("UTC").unwrap().timestamp(),
             sunset_utc: sunset.in_tz("UTC").unwrap().timestamp(),
+            change_since_yesterday: None,
         };
 
         let display = format_daylight_strip(&window);
@@ -1033,6 +1069,51 @@ mod tests {
         assert_eq!(display.sunset_text, "22:09");
         assert_eq!(display.civil_dusk_text, "23:41");
         assert_eq!(display.duration_text, "18h 38m daylight");
+    }
+
+    #[test]
+    fn formats_daylight_trend_with_direction_and_whole_seconds() {
+        use jiff::SignedDuration;
+
+        let trend = |millis| format_daylight_trend(SignedDuration::from_millis(millis));
+
+        let longer = trend(133_400);
+        assert_eq!(longer.direction, DaylightTrendDirection::Longer);
+        assert_eq!(longer.text, "\u{25B2} 2m 13s");
+
+        let shorter = trend(-41_400);
+        assert_eq!(shorter.direction, DaylightTrendDirection::Shorter);
+        assert_eq!(shorter.text, "\u{25BC} 41s");
+
+        assert_eq!(trend(-60_000).text, "\u{25BC} 1m 00s");
+
+        let flat = trend(400);
+        assert_eq!(flat.direction, DaylightTrendDirection::Unchanged);
+        assert_eq!(flat.text, "\u{00B1} 0s");
+    }
+
+    #[test]
+    fn daylight_strip_shows_a_trend_only_when_yesterday_is_known() {
+        use jiff::civil::date;
+
+        let day = date(2026, 12, 18);
+        let sunrise = day.at(8, 43, 0, 0);
+        let sunset = day.at(14, 48, 0, 0);
+        let mut window = DaylightWindow {
+            date: day,
+            civil_dawn: day.at(7, 56, 0, 0),
+            sunrise,
+            sunset,
+            civil_dusk: day.at(15, 35, 0, 0),
+            sunrise_utc: sunrise.in_tz("UTC").unwrap().timestamp(),
+            sunset_utc: sunset.in_tz("UTC").unwrap().timestamp(),
+            change_since_yesterday: None,
+        };
+        assert_eq!(format_daylight_strip(&window).trend, None);
+
+        window.change_since_yesterday = Some(jiff::SignedDuration::from_secs(-41));
+        let trend = format_daylight_strip(&window).trend.expect("trend shown");
+        assert_eq!(trend.text, "\u{25BC} 41s");
     }
 
     #[test]
