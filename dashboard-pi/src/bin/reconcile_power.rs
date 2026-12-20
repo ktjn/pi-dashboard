@@ -48,7 +48,7 @@ fn main() {
         now_utc,
         control.as_mut(),
     ) {
-        eprintln!("reconcile_power failed: {error}");
+        dashboard_pi::log_error!("reconcile_power failed: {error}");
         std::process::exit(1);
     }
 }

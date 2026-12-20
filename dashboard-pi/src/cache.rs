@@ -34,14 +34,14 @@ pub fn load_cache(path: &Path) -> Option<DashboardCache> {
         // filesystem) silently cold-booting the dashboard is not.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(error) => {
-            eprintln!("cache read failed for {}: {error}", path.display());
+            crate::log_warn!("cache read failed for {}: {error}", path.display());
             return None;
         }
     };
     match serde_json::from_slice(&bytes) {
         Ok(cache) => Some(cache),
         Err(error) => {
-            eprintln!(
+            crate::log_warn!(
                 "cache at {} is corrupt, starting cold: {error}",
                 path.display()
             );

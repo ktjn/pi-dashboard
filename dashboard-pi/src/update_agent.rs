@@ -244,7 +244,7 @@ pub fn prune_releases(layout: &InstallLayout) -> Result<(), UpdateAgentIoError> 
             std::fs::remove_file(&path)
         };
         if let Err(error) = result {
-            eprintln!("update agent: could not prune {}: {error}", path.display());
+            crate::log_warn!("update agent: could not prune {}: {error}", path.display());
         }
     }
     Ok(())
@@ -392,6 +392,62 @@ pub enum RunOutcome {
     RolledBack { failed: String, kept: String },
 }
 
+/// How loudly a run's outcome is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl RunOutcome {
+    /// Release changes and failures stand out in the journal: activating a
+    /// release is a warning, rolling one back an error.
+    pub fn severity(&self) -> OutcomeSeverity {
+        match self {
+            RunOutcome::UpToDate | RunOutcome::StagedDeferred { .. } => OutcomeSeverity::Info,
+            RunOutcome::PollFailed(_)
+            | RunOutcome::DownloadFailed(_)
+            | RunOutcome::DigestMismatch
+            | RunOutcome::Activated { .. } => OutcomeSeverity::Warning,
+            RunOutcome::RolledBack { .. } => OutcomeSeverity::Error,
+        }
+    }
+
+    /// A short machine-readable outcome name, for telemetry.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            RunOutcome::UpToDate => "up_to_date",
+            RunOutcome::PollFailed(_) => "poll_failed",
+            RunOutcome::DownloadFailed(_) => "download_failed",
+            RunOutcome::DigestMismatch => "digest_mismatch",
+            RunOutcome::StagedDeferred { .. } => "staged_deferred",
+            RunOutcome::Activated { .. } => "activated",
+            RunOutcome::RolledBack { .. } => "rolled_back",
+        }
+    }
+
+    /// One log line naming the versions involved; `running` is the
+    /// agent's own version, the one that was active when the run started.
+    pub fn describe(&self, running: &str) -> String {
+        match self {
+            RunOutcome::UpToDate => format!("{running} is up to date"),
+            RunOutcome::PollFailed(error) => format!("release check failed: {error}"),
+            RunOutcome::DownloadFailed(error) => format!("download failed: {error}"),
+            RunOutcome::DigestMismatch => "downloaded bundle failed its digest check".to_string(),
+            RunOutcome::StagedDeferred { version } => {
+                format!("{version} staged; activation waits for the next scheduled wake")
+            }
+            RunOutcome::Activated { version } => {
+                format!("activated {version}, replacing {running}")
+            }
+            RunOutcome::RolledBack { failed, kept } => {
+                format!("rolled back: {failed} failed its health check, kept {kept}")
+            }
+        }
+    }
+}
+
 /// True when the health file names `version`.
 pub fn health_reports(health_path: &Path, version: &str) -> bool {
     std::fs::read_to_string(health_path)
@@ -442,16 +498,18 @@ fn finish_activation(
     match effect {
         HealthCheckEffect::Activated { version } => {
             if let Err(error) = prune_releases(layout) {
-                eprintln!("update agent: pruning old releases failed: {error}");
+                crate::log_warn!("update agent: pruning old releases failed: {error}");
             }
             (next, RunOutcome::Activated { version })
         }
         HealthCheckEffect::RolledBack { restore_version } => {
             if let Err(error) = switch_link(&layout.current_link(), &restore_version) {
-                eprintln!("update agent: switching back to {restore_version} failed: {error}");
+                crate::log_error!(
+                    "update agent: switching back to {restore_version} failed: {error}"
+                );
             }
             if let Err(error) = host.restart_dashboard() {
-                eprintln!("update agent: restarting {restore_version} failed: {error}");
+                crate::log_error!("update agent: restarting {restore_version} failed: {error}");
             }
             (
                 next,
@@ -486,7 +544,7 @@ fn activate(
     save_state(layout, &activating, etag.clone())?;
     switch_link(&layout.current_link(), &candidate)?;
     if let Err(error) = host.restart_dashboard() {
-        eprintln!("update agent: restarting into {candidate} failed: {error}");
+        crate::log_error!("update agent: restarting into {candidate} failed: {error}");
     }
     Ok(finish_activation(layout, host, &activating))
 }
@@ -1011,5 +1069,35 @@ mod tests {
         assert_eq!(idle.rollback_notice(), None);
         let round_trip = PersistedUpdateState::from_core(&idle.to_core(), None);
         assert_eq!(round_trip, idle);
+    }
+
+    #[test]
+    fn release_changes_and_failures_are_logged_above_info() {
+        let rolled_back = RunOutcome::RolledBack {
+            failed: "v0.3.0".to_string(),
+            kept: "v0.2.0".to_string(),
+        };
+        assert_eq!(rolled_back.severity(), OutcomeSeverity::Error);
+        assert_eq!(
+            rolled_back.describe("v0.2.0"),
+            "rolled back: v0.3.0 failed its health check, kept v0.2.0"
+        );
+        let activated = RunOutcome::Activated {
+            version: "v0.3.0".to_string(),
+        };
+        assert_eq!(activated.severity(), OutcomeSeverity::Warning);
+        assert_eq!(
+            activated.describe("v0.2.0"),
+            "activated v0.3.0, replacing v0.2.0"
+        );
+        assert_eq!(activated.kind(), "activated");
+        for failure in [
+            RunOutcome::PollFailed("timeout".to_string()),
+            RunOutcome::DownloadFailed("reset".to_string()),
+            RunOutcome::DigestMismatch,
+        ] {
+            assert_eq!(failure.severity(), OutcomeSeverity::Warning);
+        }
+        assert_eq!(RunOutcome::UpToDate.severity(), OutcomeSeverity::Info);
     }
 }

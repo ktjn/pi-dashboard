@@ -96,6 +96,7 @@ jobs:
           cp board.toml deploy/install.sh bundle/
           cp -r deploy/systemd bundle/systemd
           cp -r deploy/autostart bundle/autostart
+          cp -r deploy/telemetry bundle/telemetry
           archive="pi-dashboard-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
           tar -czf "$archive" -C bundle .
           sha256sum "$archive" > "$archive.sha256"

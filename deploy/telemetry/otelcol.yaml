@@ -1,0 +1,100 @@
+# OpenTelemetry Collector for the Pi Dashboard (otelcol-contrib).
+# Sends host metrics, the dashboard units' journal, kernel warnings and the
+# dashboard's own OTLP metrics and traces to Observable. The endpoint and
+# API key come from ~/.config/pi-dashboard/telemetry.env; this file ships in
+# the release bundle and must never hold either.
+receivers:
+  # The dashboard and update agent export here; loopback only. Not 4318:
+  # Observable's own ingest on this Pi publishes that port.
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:14318
+  host_metrics:
+    collection_interval: 60s
+    scrapers:
+      cpu: {}
+      load: {}
+      memory: {}
+      network: {}
+      disk: {}
+      filesystem:
+        include_mount_points:
+          mount_points: [/, /boot/firmware]
+          match_type: strict
+      process:
+        include:
+          names: [dashboard-pi, otelcol-contrib]
+          match_type: strict
+        mute_process_name_error: true
+        mute_process_exe_error: true
+        mute_process_io_error: true
+        mute_process_user_error: true
+  journald/dashboard:
+    directory: ${env:PI_JOURNAL_DIR}
+    convert_to_semantic_conventions: true
+    priority: info
+    matches:
+      - _SYSTEMD_USER_UNIT: pi-dashboard.service
+      - _SYSTEMD_USER_UNIT: pi-dashboard-update.service
+      - _SYSTEMD_USER_UNIT: pi-dashboard-power.service
+      - _SYSTEMD_USER_UNIT: pi-dashboard-otelcol.service
+  # Needs the desktop user in the adm or systemd-journal group (Pi OS's
+  # default user is in adm); without it this receiver just reads nothing.
+  journald/kernel:
+    directory: ${env:PI_JOURNAL_DIR}
+    convert_to_semantic_conventions: true
+    dmesg: true
+    priority: warning
+
+processors:
+  memory_limiter:
+    check_interval: 5s
+    limit_mib: 100
+    spike_limit_mib: 20
+  resource_detection/system:
+    detectors: [system]
+    system:
+      hostname_sources: [os]
+
+exporters:
+  otlp_http/observable:
+    endpoint: ${env:OBSERVABLE_OTLP_ENDPOINT}
+    headers:
+      authorization: Bearer ${env:OBSERVABLE_API_KEY}
+    timeout: 10s
+    # Memory only, so no SD-card writes. While Observable is down the queue
+    # fills, and then new telemetry is dropped rather than blocking.
+    sending_queue:
+      enabled: true
+      sizer: items
+      queue_size: 20000
+      block_on_overflow: false
+      num_consumers: 2
+      batch:
+        sizer: items
+        min_size: 512
+        flush_timeout: 10s
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 5m
+
+service:
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers: [host_metrics, otlp]
+      processors: [memory_limiter, resource_detection/system]
+      exporters: [otlp_http/observable]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource_detection/system]
+      exporters: [otlp_http/observable]
+    logs:
+      receivers: [journald/dashboard, journald/kernel]
+      processors: [memory_limiter, resource_detection/system]
+      exporters: [otlp_http/observable]

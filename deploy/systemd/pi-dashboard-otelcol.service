@@ -1,0 +1,28 @@
+[Unit]
+Description=Pi Dashboard Telemetry Collector (OpenTelemetry to Observable)
+# Stays stopped until telemetry.env holds Observable's endpoint and key.
+ConditionPathExists=%h/.config/pi-dashboard/telemetry.env
+ConditionPathExists=%h/pi-dashboard/otelcol/otelcol-contrib
+# A release from before telemetry existed has no collector config.
+ConditionPathExists=%h/pi-dashboard/current/telemetry/otelcol.yaml
+
+[Service]
+Type=simple
+WorkingDirectory=%h/pi-dashboard
+# Only the telemetry settings: the collector never sees the dashboard's keys.
+EnvironmentFile=%h/.config/pi-dashboard/telemetry.env
+Environment=GOMEMLIMIT=100MiB
+# The journal is persistent (/var/log/journal) or volatile (/run/log/journal).
+# `$$` is a literal `$` for the shell; systemd would expand a single one.
+ExecStart=/bin/sh -c 'd=/run/log/journal; [ -d /var/log/journal ] && d=/var/log/journal; PI_JOURNAL_DIR=$$d exec %h/pi-dashboard/otelcol/otelcol-contrib --config %h/pi-dashboard/current/telemetry/otelcol.yaml'
+Restart=on-failure
+RestartSec=30
+# Never compete with the display: capped memory, low CPU and IO priority.
+MemoryHigh=120M
+MemoryMax=150M
+CPUWeight=20
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

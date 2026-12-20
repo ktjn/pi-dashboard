@@ -6,10 +6,14 @@ use dashboard_core::schedule::is_within_display_window;
 use dashboard_core::update_agent::parse_github_latest_release;
 use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, read_bounded_text};
 use dashboard_pi::power::env_path;
+use dashboard_pi::telemetry::in_span;
 use dashboard_pi::update_agent::{
-    InstallLayout, LatestRelease, UpdateHost, health_reports, read_bounded_bytes, run_once,
+    InstallLayout, LatestRelease, OutcomeSeverity, RunOutcome, UpdateHost, health_reports,
+    read_bounded_bytes, run_once,
 };
 use dashboard_pi::version::VERSION;
+use dashboard_pi::{log_error, log_info, log_warn};
+use opentelemetry::KeyValue;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -20,6 +24,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(90);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DASHBOARD_UNIT: &str = "pi-dashboard.service";
+const COLLECTOR_UNIT: &str = "pi-dashboard-otelcol.service";
 
 struct SystemHost {
     client: reqwest::blocking::Client,
@@ -86,7 +91,7 @@ impl UpdateHost for SystemHost {
             )
             .unwrap_or(true),
             Err(error) => {
-                eprintln!("update agent: {error}; treating the schedule as awake");
+                log_warn!("update agent: {error}; treating the schedule as awake");
                 true
             }
         }
@@ -133,11 +138,77 @@ fn main() {
         board_config_path: env_path("BOARD_CONFIG_PATH", "current/board.toml"),
     };
 
-    match run_once(&layout, &mut host) {
-        Ok(outcome) => println!("update agent {VERSION}: {outcome:?}"),
-        Err(error) => {
-            eprintln!("update agent {VERSION}: {error}");
-            std::process::exit(1);
+    let telemetry = dashboard_pi::telemetry::init("pi-dashboard-update-agent");
+    let result = in_span(
+        "update_agent.run",
+        || run_once(&layout, &mut host),
+        describe_run,
+    );
+    let failed = match &result {
+        Ok(outcome) => {
+            let message = format!("update agent {VERSION}: {}", outcome.describe(VERSION));
+            match outcome.severity() {
+                OutcomeSeverity::Info => log_info!("{message}"),
+                OutcomeSeverity::Warning => log_warn!("{message}"),
+                OutcomeSeverity::Error => log_error!("{message}"),
+            }
+            if matches!(
+                outcome,
+                RunOutcome::Activated { .. } | RunOutcome::RolledBack { .. }
+            ) {
+                restart_collector();
+            }
+            false
         }
+        Err(error) => {
+            log_error!("update agent {VERSION}: {error}");
+            true
+        }
+    };
+    if let Some(telemetry) = telemetry {
+        telemetry.shutdown();
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+/// The collector's config ships in the release, so a release change
+/// reloads it; `try-restart` leaves a stopped collector stopped.
+fn restart_collector() {
+    match Command::new("systemctl")
+        .args(["--user", "try-restart", COLLECTOR_UNIT])
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => log_warn!("update agent: restarting {COLLECTOR_UNIT} exited with {status}"),
+        Err(error) => log_warn!("update agent: restarting {COLLECTOR_UNIT} failed: {error}"),
+    }
+}
+
+fn describe_run<E: std::fmt::Display>(
+    result: &Result<RunOutcome, E>,
+) -> (Vec<KeyValue>, Option<String>) {
+    match result {
+        Ok(outcome) => {
+            let mut attributes = vec![KeyValue::new("update.outcome", outcome.kind())];
+            match outcome {
+                RunOutcome::Activated { version } | RunOutcome::StagedDeferred { version } => {
+                    attributes.push(KeyValue::new("update.version", version.clone()));
+                }
+                RunOutcome::RolledBack { failed, kept } => {
+                    attributes.push(KeyValue::new("update.failed_version", failed.clone()));
+                    attributes.push(KeyValue::new("update.kept_version", kept.clone()));
+                }
+                _ => {}
+            }
+            let error = matches!(outcome.severity(), OutcomeSeverity::Error)
+                .then(|| outcome.describe(VERSION));
+            (attributes, error)
+        }
+        Err(error) => (
+            vec![KeyValue::new("update.outcome", "error")],
+            Some(error.to_string()),
+        ),
     }
 }
