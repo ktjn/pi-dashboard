@@ -61,22 +61,19 @@ day_type = "weekend"
 start = "08:00"
 end = "23:00"
 
-# Shared Google calendar, shown as a panel next to the league tables.
-# Share the calendar with the service account's email ("See all event
-# details"), set `calendar_id` to the calendar's ID (Calendar settings ->
-# Integrate calendar) and point `credential_ref` at the environment variable
-# that holds the service-account key file path. Uncomment to enable.
+# Google calendar, shown as a panel next to the league tables. Read from its
+# secret iCal address (Calendar settings -> Integrate calendar -> "Secret
+# address in iCal format"). The address is a password: put it in
+# ~/.config/pi-dashboard/env as CALENDAR_ICAL_URL=..., never here.
+# Uncomment to enable.
 # [calendar]
-# calendar_id = "<id>@group.calendar.google.com"
-# credential_ref = "GOOGLE_SERVICE_ACCOUNT"
+# ical_url_ref = "CALENDAR_ICAL_URL"
 
 # Shared Google Sheet with activity ideas ("Idébank – saker att göra"),
-# shown as "Idéer idag" next to the league tables. Share the sheet with the
-# same service account's email as Viewer and uncomment. Uses the
-# spreadsheets.readonly scope.
+# shown as "Idéer idag" next to the league tables. Share the sheet as
+# "Anyone with the link: Viewer" and uncomment; it is read without a login.
 # [ideas]
 # spreadsheet_id = "1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w"
-# credential_ref = "GOOGLE_SERVICE_ACCOUNT"
 
 [panel_rotation]
 interval_seconds = 15

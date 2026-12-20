@@ -66,15 +66,13 @@ struct RawDisplayWindow {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCalendar {
-    calendar_id: String,
-    credential_ref: String,
+    ical_url_ref: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawIdeas {
     spreadsheet_id: String,
-    credential_ref: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,21 +271,20 @@ pub struct DisplayWindow {
     pub end: Time,
 }
 
-/// A Google calendar shared with a service account, shown as a panel in the
-/// football rotation. `credential_ref` names the environment variable that
-/// holds the path of the service-account key file.
+/// A calendar read from its secret iCal address, shown as a panel in the
+/// football rotation. The address is a credential (anyone holding it can
+/// read the calendar), so `ical_url_ref` names the environment variable
+/// that holds it rather than the address itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalendarConfig {
-    pub calendar_id: String,
-    pub credential_ref: String,
+    pub ical_url_ref: String,
 }
 
-/// A Google Sheet ("Idébank") shared with the same kind of service account
-/// as the calendar, read for the daily ideas panel.
+/// A Google Sheet ("Idébank") shared as "Anyone with the link: Viewer",
+/// read without credentials for the daily ideas panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IdeasConfig {
     pub spreadsheet_id: String,
-    pub credential_ref: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -344,11 +341,11 @@ fn parse_time(field: &str, value: &str) -> Result<Time, BoardConfigError> {
 }
 
 /// Must be settable as a POSIX environment variable name (it's read via
-/// std::env::var): a value like "google-service-account" looks plausible
+/// std::env::var): a value like "calendar-ical-url" looks plausible
 /// but can't actually be exported via a shell or a systemd EnvironmentFile,
 /// so std::env::var would always fail with a confusing "not set" error at
 /// runtime.
-fn validate_credential_ref(field: &str, value: &str) -> Result<String, BoardConfigError> {
+fn validate_env_var_ref(field: &str, value: &str) -> Result<String, BoardConfigError> {
     let value = value.trim();
     if value.is_empty() {
         return Err(BoardConfigError::Invalid(format!(
@@ -523,17 +520,9 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
 
     let calendar = match raw.calendar {
         Some(calendar) => {
-            if calendar.calendar_id.trim().is_empty() {
-                return Err(BoardConfigError::Invalid(
-                    "calendar.calendar_id: must not be blank".to_string(),
-                ));
-            }
-            let credential_ref =
-                validate_credential_ref("calendar.credential_ref", &calendar.credential_ref)?;
-            Some(CalendarConfig {
-                calendar_id: calendar.calendar_id.trim().to_string(),
-                credential_ref,
-            })
+            let ical_url_ref =
+                validate_env_var_ref("calendar.ical_url_ref", &calendar.ical_url_ref)?;
+            Some(CalendarConfig { ical_url_ref })
         }
         None => None,
     };
@@ -541,7 +530,7 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
     let ideas = match raw.ideas {
         Some(ideas) => {
             let spreadsheet_id = ideas.spreadsheet_id.trim();
-            // Goes into the Sheets API URL path: only the characters Google
+            // Goes into the sheet's URL path: only the characters Google
             // uses in ids, so a pasted URL is rejected instead of mangled.
             if spreadsheet_id.is_empty()
                 || !spreadsheet_id
@@ -554,10 +543,6 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
             }
             Some(IdeasConfig {
                 spreadsheet_id: spreadsheet_id.to_string(),
-                credential_ref: validate_credential_ref(
-                    "ideas.credential_ref",
-                    &ideas.credential_ref,
-                )?,
             })
         }
         None => None,

@@ -1,15 +1,14 @@
-//! Shared Google Calendar events, shown as one panel of the football/calendar
-//! rotation. Read-only: the Pi lists upcoming events of one calendar that is
-//! shared with a service account.
+//! Calendar events, shown as one panel of the football/calendar rotation.
+//! Read-only: the Pi lists upcoming events of one calendar, read from its
+//! secret iCal address (see `dashboard-pi/src/ical.rs`).
 use jiff::civil::{Date, Weekday};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
-/// A fetch older than this is shown as stale (the poll runs every few
-/// minutes, so this absorbs a few failed polls before the note appears).
-pub const CALENDAR_STALE_AFTER: Duration = Duration::minutes(20);
+/// A fetch older than this is shown as stale (the poll runs every 15
+/// minutes, so this absorbs two failed polls before the note appears).
+pub const CALENDAR_STALE_AFTER: Duration = Duration::minutes(45);
 /// How far ahead events are fetched.
 pub const CALENDAR_LOOKAHEAD_DAYS: i64 = 14;
 pub const MAX_CALENDAR_ROWS: usize = 12;
@@ -36,15 +35,15 @@ pub struct CalendarEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CalendarFetchError {
-    InvalidJson(String),
+    Malformed(String),
     MissingData(String),
 }
 
 impl fmt::Display for CalendarFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidJson(message) => {
-                write!(f, "calendar response is not valid JSON: {message}")
+            Self::Malformed(message) => {
+                write!(f, "calendar feed is not valid iCalendar: {message}")
             }
             Self::MissingData(message) => {
                 write!(f, "calendar response is missing usable data: {message}")
@@ -56,8 +55,12 @@ impl fmt::Display for CalendarFetchError {
 impl std::error::Error for CalendarFetchError {}
 
 pub trait CalendarSource {
-    fn fetch_events(&mut self, calendar_id: &str)
-    -> Result<Vec<CalendarEvent>, CalendarFetchError>;
+    /// `calendar_ref` names the calendar: for the iCal source, the
+    /// environment variable holding its secret address.
+    fn fetch_events(
+        &mut self,
+        calendar_ref: &str,
+    ) -> Result<Vec<CalendarEvent>, CalendarFetchError>;
 }
 
 #[cfg(feature = "fixtures")]
@@ -89,123 +92,6 @@ impl CalendarSource for FixtureCalendarSource {
             ))
         })?
     }
-}
-
-// --- Google Calendar API v3 `events.list` -----------------------------
-// https://developers.google.com/calendar/api/v3/reference/events/list
-// Timed events carry `dateTime` (RFC3339, or offset-less with a sibling
-// `timeZone`); all-day events carry `date` with an exclusive end date.
-// Unverified against a live response: no credential was available when this
-// was written.
-
-#[derive(Debug, Deserialize)]
-struct GoogleEventsResponse {
-    #[serde(default)]
-    items: Vec<GoogleEvent>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GoogleEvent {
-    id: String,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    summary: Option<String>,
-    /// Google omits both on a cancelled instance of a recurring event, so
-    /// these can't be required fields without failing the whole response.
-    #[serde(default)]
-    start: Option<GoogleEventTime>,
-    #[serde(default)]
-    end: Option<GoogleEventTime>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GoogleEventTime {
-    #[serde(rename = "dateTime", default)]
-    date_time: Option<String>,
-    #[serde(default)]
-    date: Option<String>,
-    #[serde(rename = "timeZone", default)]
-    time_zone: Option<String>,
-}
-
-fn resolve_date_time(time: &GoogleEventTime) -> Result<Option<OffsetDateTime>, CalendarFetchError> {
-    let Some(date_time) = time.date_time.as_deref() else {
-        return Ok(None);
-    };
-    if let Ok(parsed) = OffsetDateTime::parse(date_time, &Rfc3339) {
-        return Ok(Some(parsed));
-    }
-    let time_zone = time.time_zone.as_deref().ok_or_else(|| {
-        CalendarFetchError::MissingData(format!(
-            "'{date_time}' has no UTC offset and no sibling 'timeZone'"
-        ))
-    })?;
-    let civil: jiff::civil::DateTime = date_time.parse().map_err(|error| {
-        CalendarFetchError::MissingData(format!("'{date_time}' is not a local datetime: {error}"))
-    })?;
-    let zoned = civil.in_tz(time_zone).map_err(|_| {
-        CalendarFetchError::MissingData(format!("'{time_zone}' is not an IANA time zone"))
-    })?;
-    OffsetDateTime::from_unix_timestamp(zoned.timestamp().as_second())
-        .map(Some)
-        .map_err(|error| CalendarFetchError::MissingData(error.to_string()))
-}
-
-fn parse_date(value: &str) -> Result<Date, CalendarFetchError> {
-    value
-        .parse()
-        .map_err(|error| CalendarFetchError::MissingData(format!("'{value}': {error}")))
-}
-
-/// Cancelled events are skipped. An untitled event is kept. An event whose
-/// time cannot be resolved fails the response rather than vanishing.
-pub fn parse_google_calendar_events_response(
-    json: &str,
-) -> Result<Vec<CalendarEvent>, CalendarFetchError> {
-    let parsed: GoogleEventsResponse = serde_json::from_str(json)
-        .map_err(|error| CalendarFetchError::InvalidJson(error.to_string()))?;
-    let mut events = Vec::with_capacity(parsed.items.len());
-    for item in parsed.items {
-        if item.status.as_deref() == Some("cancelled") {
-            continue;
-        }
-        let (Some(start_time), Some(end_time)) = (&item.start, &item.end) else {
-            return Err(CalendarFetchError::MissingData(format!(
-                "event '{}' has no start/end and is not cancelled",
-                item.id
-            )));
-        };
-        let when = match (resolve_date_time(start_time)?, resolve_date_time(end_time)?) {
-            (Some(start), Some(end)) => EventWhen::Timed { start, end },
-            _ => match (start_time.date.as_deref(), end_time.date.as_deref()) {
-                (Some(first), Some(end_exclusive)) => {
-                    let first = parse_date(first)?;
-                    let end_exclusive = parse_date(end_exclusive)?;
-                    let last = end_exclusive
-                        .yesterday()
-                        .map_err(|error| CalendarFetchError::MissingData(error.to_string()))?
-                        .max(first);
-                    EventWhen::AllDay { first, last }
-                }
-                // Neither a timed nor an all-day shape resolved: per this
-                // function's contract, an unresolvable non-cancelled event
-                // fails the response rather than silently vanishing.
-                _ => {
-                    return Err(CalendarFetchError::MissingData(format!(
-                        "event '{}' has neither a resolvable dateTime nor date",
-                        item.id
-                    )));
-                }
-            },
-        };
-        events.push(CalendarEvent {
-            event_id: item.id,
-            title: item.summary.unwrap_or_default(),
-            when,
-        });
-    }
-    Ok(events)
 }
 
 // --- State and cache --------------------------------------------------
@@ -468,74 +354,6 @@ mod tests {
             title: title.to_string(),
             when: EventWhen::Timed { start, end },
         }
-    }
-
-    #[test]
-    fn parses_timed_all_day_and_offsetless_events_and_skips_cancelled() {
-        let json = r#"{"items":[
-          {"id":"a","summary":"Tandläkare","start":{"dateTime":"2026-11-30T14:00:00+01:00"},"end":{"dateTime":"2026-11-30T15:00:00+01:00"}},
-          {"id":"b","summary":"Semester","start":{"date":"2026-12-24"},"end":{"date":"2026-12-27"}},
-          {"id":"c","summary":"Lokal","start":{"dateTime":"2026-12-01T09:00:00","timeZone":"Europe/Stockholm"},"end":{"dateTime":"2026-12-01T10:00:00","timeZone":"Europe/Stockholm"}},
-          {"id":"d","status":"cancelled","summary":"Inställt","start":{"dateTime":"2026-12-02T09:00:00Z"},"end":{"dateTime":"2026-12-02T10:00:00Z"}},
-          {"id":"e","start":{"dateTime":"2026-12-03T09:00:00Z"},"end":{"dateTime":"2026-12-03T10:00:00Z"}},
-          {"id":"f","status":"cancelled"}
-        ]}"#;
-        let events = parse_google_calendar_events_response(json).unwrap();
-        assert_eq!(events.len(), 4);
-        assert_eq!(
-            events[0].when,
-            EventWhen::Timed {
-                start: datetime!(2026-11-30 13:00 UTC),
-                end: datetime!(2026-11-30 14:00 UTC),
-            }
-        );
-        assert_eq!(
-            events[1].when,
-            EventWhen::AllDay {
-                first: jiff::civil::date(2026, 12, 24),
-                last: jiff::civil::date(2026, 12, 26),
-            }
-        );
-        assert_eq!(
-            events[2].when,
-            EventWhen::Timed {
-                start: datetime!(2026-12-01 08:00 UTC),
-                end: datetime!(2026-12-01 09:00 UTC),
-            }
-        );
-        assert_eq!(events[3].title, "");
-    }
-
-    #[test]
-    fn rejects_malformed_json_and_unresolvable_times() {
-        assert!(matches!(
-            parse_google_calendar_events_response("nope"),
-            Err(CalendarFetchError::InvalidJson(_))
-        ));
-        let bad = r#"{"items":[{"id":"a","start":{"dateTime":"2026-12-01T09:00:00"},"end":{"dateTime":"2026-12-01T10:00:00"}}]}"#;
-        assert!(matches!(
-            parse_google_calendar_events_response(bad),
-            Err(CalendarFetchError::MissingData(_))
-        ));
-        let missing_times = r#"{"items":[{"id":"a"}]}"#;
-        assert!(matches!(
-            parse_google_calendar_events_response(missing_times),
-            Err(CalendarFetchError::MissingData(_))
-        ));
-        assert!(
-            parse_google_calendar_events_response(r#"{}"#)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn rejects_rather_than_silently_drops_an_event_with_neither_a_datetime_nor_a_date() {
-        let json = r#"{"items":[{"id":"a","start":{},"end":{}}]}"#;
-        assert!(matches!(
-            parse_google_calendar_events_response(json),
-            Err(CalendarFetchError::MissingData(_))
-        ));
     }
 
     #[test]

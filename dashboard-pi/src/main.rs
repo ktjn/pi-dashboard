@@ -45,9 +45,9 @@ use dashboard_core::weather::{
     parse_open_meteo_response,
 };
 use dashboard_pi::cache::DashboardCache;
-use dashboard_pi::google_calendar::{CALENDAR_POLL_INTERVAL, GoogleCalendarSource};
 use dashboard_pi::google_sheets::{GoogleSheetsIdeasSource, IDEAS_POLL_INTERVAL};
 use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, percent_encode_path_segment, read_bounded_text};
+use dashboard_pi::ical::{CALENDAR_POLL_INTERVAL, IcalCalendarSource};
 use dashboard_pi::power::WakeSignal;
 use dashboard_pi::{atomic_fs, cache, power, remote_control, update_agent};
 use jiff::civil::Date;
@@ -241,14 +241,15 @@ fn dispatch_touch_effects(
 
 fn spawn_calendar_poll_thread(
     calendar: CalendarConfig,
+    time_zone: jiff::tz::TimeZone,
     store: Arc<Mutex<CalendarStore>>,
     cache_persister: CachePersister,
     wake_signal: WakeSignal,
 ) {
     std::thread::spawn(move || {
-        let mut source = GoogleCalendarSource::new(calendar.credential_ref.clone());
+        let mut source = IcalCalendarSource::new(time_zone);
         loop {
-            match source.fetch_events(&calendar.calendar_id) {
+            match source.fetch_events(&calendar.ical_url_ref) {
                 Ok(events) => {
                     store
                         .lock()
@@ -256,7 +257,8 @@ fn spawn_calendar_poll_thread(
                         .record_success(events, OffsetDateTime::now_utc());
                     cache_persister.save();
                 }
-                // Never log event content; the error text carries none.
+                // Never log event content or the address; the error text
+                // carries neither.
                 Err(error) => eprintln!("calendar fetch failed: {error}"),
             }
             wake_signal.wait_timeout(CALENDAR_POLL_INTERVAL);
@@ -271,7 +273,7 @@ fn spawn_ideas_poll_thread(
     wake_signal: WakeSignal,
 ) {
     std::thread::spawn(move || {
-        let mut source = GoogleSheetsIdeasSource::new(ideas.credential_ref.clone());
+        let mut source = GoogleSheetsIdeasSource::new();
         loop {
             match source.fetch_ideas(&ideas.spreadsheet_id) {
                 Ok(bank) => {
@@ -1033,8 +1035,12 @@ async fn main() {
     }
 
     if let Some(calendar) = board_config.calendar.clone() {
+        // Validated as an IANA zone when board.toml was parsed.
+        let time_zone = jiff::tz::TimeZone::get(&board_config.time_zone)
+            .expect("board time zone was validated at startup");
         spawn_calendar_poll_thread(
             calendar,
+            time_zone,
             Arc::clone(&calendar_store),
             cache_persister.clone(),
             calendar_wake.clone(),

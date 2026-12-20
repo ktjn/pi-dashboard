@@ -122,14 +122,14 @@ pub struct IdeaBank {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IdeasFetchError {
-    InvalidJson(String),
+    Malformed(String),
     MissingData(String),
 }
 
 impl fmt::Display for IdeasFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidJson(message) => write!(f, "ideas response is not valid JSON: {message}"),
+            Self::Malformed(message) => write!(f, "ideas sheet is not valid CSV: {message}"),
             Self::MissingData(message) => {
                 write!(f, "ideas response is missing usable data: {message}")
             }
@@ -248,8 +248,8 @@ fn cell_text(row: &[Value], column: Option<usize>) -> String {
     }
 }
 
-/// Numbers arrive as JSON numbers with `UNFORMATTED_VALUE`; text cells are
-/// still accepted, including the Swedish locale's `−` and decimal comma.
+/// Numbers arrive as the sheet formats them, so the Swedish locale's `−`
+/// and decimal comma are accepted.
 fn cell_number(row: &[Value], column: Option<usize>) -> Result<Option<f64>, InvalidCell> {
     match column.and_then(|index| row.get(index)) {
         Some(Value::Number(number)) => number.as_f64().map(Some).ok_or(InvalidCell),
@@ -396,37 +396,64 @@ fn parse_conditions(rows: &[Vec<Value>]) -> Conditions {
     conditions
 }
 
-#[derive(Debug, Deserialize)]
-struct BatchGetResponse {
-    #[serde(rename = "valueRanges", default)]
-    value_ranges: Vec<ValueRange>,
+/// Parses RFC 4180 CSV (quoted fields, `""` escapes, quoted line breaks;
+/// LF or CRLF line ends) into rows of cells.
+pub fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => in_quotes = false,
+                _ => field.push(c),
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => in_quotes = true,
+            ',' => row.push(std::mem::take(&mut field)),
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            _ => field.push(c),
+        }
+    }
+    if in_quotes {
+        return Err("unterminated quoted field".to_string());
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
-#[derive(Debug, Deserialize)]
-struct ValueRange {
-    #[serde(default)]
-    range: String,
-    #[serde(default)]
-    values: Vec<Vec<Value>>,
+fn csv_rows(text: &str, tab: &str) -> Result<Vec<Vec<Value>>, IdeasFetchError> {
+    let rows =
+        parse_csv(text).map_err(|error| IdeasFetchError::Malformed(format!("'{tab}': {error}")))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| row.into_iter().map(Value::String).collect())
+        .collect())
 }
 
-fn tab_of(range: &str) -> String {
-    let tab = range.rsplit_once('!').map_or(range, |(tab, _)| tab);
-    tab.trim_matches('\'').to_string()
-}
-
-/// Parses a Sheets `values:batchGet` response for the `Idéer` and
-/// `Förhållanden` ranges (the latter optional).
-pub fn parse_sheets_batch_get(json: &str) -> Result<IdeaBank, IdeasFetchError> {
-    let parsed: BatchGetResponse = serde_json::from_str(json)
-        .map_err(|error| IdeasFetchError::InvalidJson(error.to_string()))?;
-    let ideas_range = parsed
-        .value_ranges
-        .iter()
-        .find(|range| tab_of(&range.range) == IDEAS_TAB)
-        .ok_or_else(|| IdeasFetchError::MissingData(format!("no '{IDEAS_TAB}' tab")))?;
-    let (header, rows) = ideas_range
-        .values
+/// Parses the `Idéer` tab and, when given, the `Förhållanden` tab, each as
+/// CSV with a header row first.
+pub fn parse_idea_sheets(
+    ideas_csv: &str,
+    conditions_csv: Option<&str>,
+) -> Result<IdeaBank, IdeasFetchError> {
+    let ideas = csv_rows(ideas_csv, IDEAS_TAB)?;
+    let (header, rows) = ideas
         .split_first()
         .ok_or_else(|| IdeasFetchError::MissingData(format!("'{IDEAS_TAB}' is empty")))?;
     let columns = Columns::from_header(header)
@@ -439,12 +466,8 @@ pub fn parse_sheets_batch_get(json: &str) -> Result<IdeaBank, IdeasFetchError> {
             None => {}
         }
     }
-    if let Some(conditions) = parsed
-        .value_ranges
-        .iter()
-        .find(|range| tab_of(&range.range) == CONDITIONS_TAB)
-    {
-        bank.conditions = parse_conditions(&conditions.values);
+    if let Some(conditions_csv) = conditions_csv {
+        bank.conditions = parse_conditions(&csv_rows(conditions_csv, CONDITIONS_TAB)?);
     }
     Ok(bank)
 }
@@ -665,7 +688,6 @@ pub fn idea_subtitle(idea: &Idea) -> String {
 mod tests {
     use super::*;
     use jiff::civil::date;
-    use serde_json::json;
 
     fn idea(title: &str) -> Idea {
         Idea {
@@ -726,37 +748,23 @@ mod tests {
         assert_eq!(parse_window("snart"), Err(InvalidCell));
     }
 
-    fn sheet_json() -> String {
-        json!({
-            "spreadsheetId": "x",
-            "valueRanges": [
-                {
-                    "range": "'Idéer'!A1:Z1000",
-                    "values": [
-                        ["Idé", "Detaljer", "Länk", "Månader", "Datum", "Miljö", "Min °C", "Max °C",
-                         "Regn", "Kräver", "Tid", "Dagar", "Senast gjort", "Aktiv"],
-                        ["Skridsko", "Kolla isen.", "", "dec-mar", "", "Ute", -15, 3,
-                         "Torrt", "Is", "Halvdag", "Helg", "", "Ja"],
-                        ["Bio", "", "", "", "", "Inne", "", "", "Alla", "", "2 h", "Alla", "2026-12-01", "Ja"],
-                        ["Gammal idé", "", "", "", "", "Inne", "", "", "Alla", "", "", "", "", "Nej"],
-                        ["Trasig", "", "", "vinter", "", "Inne"],
-                        ["Kort rad"],
-                        ["", "tom titel"],
-                        ["Text-minus", "", "", "", "", "Ute", "−5,5", "10"]
-                    ]
-                },
-                {
-                    "range": "Förhållanden!A1:C3",
-                    "values": [["Förhållande", "Värde"], ["Snö på marken", "Nej"], ["Isen är säker", "Ja"]]
-                }
-            ]
-        })
-        .to_string()
-    }
+    const IDEAS_CSV: &str = "\
+\"Idé\",\"Detaljer\",\"Länk\",\"Månader\",\"Datum\",\"Miljö\",\"Min °C\",\"Max °C\",\"Regn\",\"Kräver\",\"Tid\",\"Dagar\",\"Senast gjort\",\"Aktiv\"\r
+\"Skridsko\",\"Kolla isen, \"\"säker\"\"\nis.\",\"\",\"dec-mar\",\"\",\"Ute\",\"-15\",\"3\",\"Torrt\",\"Is\",\"Halvdag\",\"Helg\",\"\",\"Ja\"\r
+\"Bio\",\"\",\"\",\"\",\"\",\"Inne\",\"\",\"\",\"Alla\",\"\",\"2 h\",\"Alla\",\"2026-12-01\",\"Ja\"
+\"Gammal idé\",\"\",\"\",\"\",\"\",\"Inne\",\"\",\"\",\"Alla\",\"\",\"\",\"\",\"\",\"Nej\"
+\"Trasig\",\"\",\"\",\"vinter\",\"\",\"Inne\"
+Kort rad
+,tom titel
+\"Text-minus\",\"\",\"\",\"\",\"\",\"Ute\",\"−5,5\",\"10\"
+";
+
+    const CONDITIONS_CSV: &str =
+        "\"Förhållande\",\"Värde\"\n\"Snö på marken\",\"Nej\"\n\"Isen är säker\",\"Ja\"\n";
 
     #[test]
     fn parses_the_sheet_skipping_inactive_blank_and_unreadable_rows() {
-        let bank = parse_sheets_batch_get(&sheet_json()).expect("valid response");
+        let bank = parse_idea_sheets(IDEAS_CSV, Some(CONDITIONS_CSV)).expect("valid sheet");
         assert_eq!(
             bank.ideas
                 .iter()
@@ -778,6 +786,7 @@ mod tests {
             (skate.min_temp_c, skate.max_temp_c),
             (Some(-15.0), Some(3.0))
         );
+        assert_eq!(skate.details, "Kolla isen, \"säker\"\nis.");
         assert!(skate.needs_dry);
         assert_eq!(skate.needs, Some(Needs::Ice));
         assert_eq!(skate.days, DayFilter::Weekend);
@@ -789,17 +798,19 @@ mod tests {
     #[test]
     fn a_response_without_the_ideas_tab_or_title_column_is_an_error() {
         assert!(matches!(
-            parse_sheets_batch_get(r#"{"valueRanges":[]}"#),
+            parse_idea_sheets("", None),
             Err(IdeasFetchError::MissingData(_))
         ));
         assert!(matches!(
-            parse_sheets_batch_get(r#"{"valueRanges":[{"range":"Idéer!A1","values":[["Namn"]]}]}"#),
+            parse_idea_sheets("\"Namn\"\n\"Bio\"\n", None),
             Err(IdeasFetchError::MissingData(_))
         ));
         assert!(matches!(
-            parse_sheets_batch_get("not json"),
-            Err(IdeasFetchError::InvalidJson(_))
+            parse_idea_sheets("\"Idé\"\n\"Bio", None),
+            Err(IdeasFetchError::Malformed(_))
         ));
+        let without_conditions = parse_idea_sheets(IDEAS_CSV, None).expect("valid sheet");
+        assert_eq!(without_conditions.conditions, Conditions::default());
     }
 
     #[test]

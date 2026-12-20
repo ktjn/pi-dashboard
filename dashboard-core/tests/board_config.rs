@@ -273,18 +273,27 @@ fn calendar_is_optional_and_validated() {
     assert!(config.calendar.is_none());
 
     let with_calendar = format!(
-        "{}\n[calendar]\ncalendar_id = \" family@group.calendar.google.com \"\ncredential_ref = \"GOOGLE_SERVICE_ACCOUNT\"\n",
+        "{}\n[calendar]\nical_url_ref = \" CALENDAR_ICAL_URL \"\n",
         fixture("valid.toml")
     );
     let config = parse_board_config(&with_calendar).expect("calendar config must parse");
     let calendar = config.calendar.expect("calendar must be present");
-    assert_eq!(calendar.calendar_id, "family@group.calendar.google.com");
-    assert_eq!(calendar.credential_ref, "GOOGLE_SERVICE_ACCOUNT");
+    assert_eq!(calendar.ical_url_ref, "CALENDAR_ICAL_URL");
 
-    let blank = with_calendar.replace("family@group.calendar.google.com", "  ");
+    let blank = with_calendar.replace("CALENDAR_ICAL_URL", "  ");
     assert!(matches!(
         parse_board_config(&blank),
-        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.calendar_id")
+        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.ical_url_ref")
+    ));
+
+    // The service-account fields are gone: a leftover config fails loudly.
+    let service_account = format!(
+        "{}\n[calendar]\ncalendar_id = \"family@group.calendar.google.com\"\ncredential_ref = \"GOOGLE_SERVICE_ACCOUNT\"\n",
+        fixture("valid.toml")
+    );
+    assert!(matches!(
+        parse_board_config(&service_account),
+        Err(BoardConfigError::Schema(message)) if message.contains("calendar_id")
     ));
 }
 
@@ -357,23 +366,34 @@ fn season_window_treats_a_february_29_boundary_as_february_28_in_a_non_leap_year
 }
 
 #[test]
-fn calendar_credential_ref_must_be_a_valid_environment_variable_name() {
+fn calendar_ical_url_ref_must_be_a_valid_environment_variable_name() {
     let with_hyphen = format!(
-        "{}\n[calendar]\ncalendar_id = \"family@group.calendar.google.com\"\ncredential_ref = \"google-service-account\"\n",
+        "{}\n[calendar]\nical_url_ref = \"calendar-ical-url\"\n",
         fixture("valid.toml")
     );
     assert!(matches!(
         parse_board_config(&with_hyphen),
-        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.credential_ref")
+        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.ical_url_ref")
     ));
 
-    let starts_with_digit = with_hyphen.replace("google-service-account", "1_service_account");
+    let starts_with_digit = with_hyphen.replace("calendar-ical-url", "1_CALENDAR");
     assert!(matches!(
         parse_board_config(&starts_with_digit),
-        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.credential_ref")
+        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.ical_url_ref")
     ));
 
-    let valid = with_hyphen.replace("google-service-account", "GOOGLE_SERVICE_ACCOUNT");
+    // The address itself pasted into board.toml is refused, so it can't be
+    // committed by mistake.
+    let pasted_url = with_hyphen.replace(
+        "calendar-ical-url",
+        "https://calendar.google.com/calendar/ical/x/private-y/basic.ics",
+    );
+    assert!(matches!(
+        parse_board_config(&pasted_url),
+        Err(BoardConfigError::Invalid(message)) if message.contains("calendar.ical_url_ref")
+    ));
+
+    let valid = with_hyphen.replace("calendar-ical-url", "CALENDAR_ICAL_URL");
     assert!(parse_board_config(&valid).is_ok());
 }
 
@@ -383,7 +403,7 @@ fn ideas_sheet_is_optional_and_validated() {
     assert!(config.ideas.is_none());
 
     let with_ideas = format!(
-        "{}\n[ideas]\nspreadsheet_id = \" 1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w \"\ncredential_ref = \"GOOGLE_SERVICE_ACCOUNT\"\n",
+        "{}\n[ideas]\nspreadsheet_id = \" 1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w \"\n",
         fixture("valid.toml")
     );
     let ideas = parse_board_config(&with_ideas)
@@ -394,7 +414,6 @@ fn ideas_sheet_is_optional_and_validated() {
         ideas.spreadsheet_id,
         "1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w"
     );
-    assert_eq!(ideas.credential_ref, "GOOGLE_SERVICE_ACCOUNT");
 
     let pasted_url = with_ideas.replace(
         " 1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w ",
@@ -403,10 +422,5 @@ fn ideas_sheet_is_optional_and_validated() {
     assert!(matches!(
         parse_board_config(&pasted_url),
         Err(BoardConfigError::Invalid(message)) if message.contains("ideas.spreadsheet_id")
-    ));
-    let bad_ref = with_ideas.replace("GOOGLE_SERVICE_ACCOUNT", "google-service-account");
-    assert!(matches!(
-        parse_board_config(&bad_ref),
-        Err(BoardConfigError::Invalid(message)) if message.contains("ideas.credential_ref")
     ));
 }

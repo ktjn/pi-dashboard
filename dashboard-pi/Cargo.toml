@@ -6,11 +6,12 @@ default-run = "dashboard-pi"
 
 [dependencies]
 axum = "0.8.9"
+chrono = { version = "0.4.39", default-features = false }
 dashboard-core = { path = "../dashboard-core" }
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
-jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
 macroquad.workspace = true
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "charset", "form", "http2", "query", "rustls-no-provider", "system-proxy"] }
+rrule = "0.14.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.1"

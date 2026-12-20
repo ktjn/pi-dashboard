@@ -59,20 +59,20 @@ Exit criteria: on device, a short display window (e.g. 2-minute test window) dem
 ## Phase 4 — Calendar panel (PI-07)
 Depends on: Phase 3.
 
-1. Google Calendar client using a service-account credential (provisioned manually on the Pi, outside the repo); `events.list` for the shared calendar.
-2. Poll loop (~5 min), cache last-known events (persisted with the dashboard cache); on API failure keep the events and mark the panel stale.
+1. Calendar client for the calendar's secret iCal address (provisioned in the Pi's environment file, outside the repo); RFC 5545 parsing and recurrence expansion on the Pi.
+2. Poll loop (~15 min), cache last-known events (persisted with the dashboard cache); on API failure keep the events and mark the panel stale.
 3. Calendar panel in the league-table rotation: upcoming events with day label and time.
 
-Exit criteria: events of a shared test calendar appear in the panel and in `status`; revoking the credential leaves the last events visible and marked stale.
+Exit criteria: events of a test calendar appear in the panel and in `status`; resetting the secret address leaves the last events visible and marked stale.
 
 ## Phase 4b — Ideas panel (PI-14)
-Depends on: Phase 4 (service-account auth, rotation slot).
+Depends on: Phase 4 (rotation slot).
 
-1. Shared service-account token flow (`dashboard-pi/src/google_auth.rs`) used by both the calendar and a Sheets `values:batchGet` client.
+1. Read the link-shared sheet's `Idéer` and `Förhållanden` tabs through its CSV export, without credentials.
 2. Parse the Idébank tabs by header name, pick three ideas per local date from season, date window, weekday, snow/ice conditions, last-done and the day's rain peak and 10–18 temperature range; cache the last sheet.
 3. Ideas panel in the rotation; tapping a pick shows its details and pauses the rotation.
 
-Exit criteria: with the sheet shared with the service account, the panel shows three ideas that match the day's forecast and the same three all day; revoking access leaves them visible and marked stale; `status` reports `ideas=`.
+Exit criteria: with the sheet shared as "Anyone with the link: Viewer", the panel shows three ideas that match the day's forecast and the same three all day; turning link sharing off leaves them visible and marked stale; `status` reports `ideas=`.
 
 ## Phase 5 — Remote control & status (PI-08)
 Depends on: Phase 3 (state machine + override file already exist), Phase 1 (HTTP server scaffolding can start earlier in parallel if useful, but wiring to real state needs Phase 3).
