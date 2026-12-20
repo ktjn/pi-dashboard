@@ -4,7 +4,7 @@ system:
   version: "0.1"
   status: specified
   layers: [presentation, application, platform]
-  external_sources: [sl-transport-api, open-meteo, football-data-org, highlightly-api, google-calendar-ical, google-sheets-csv-export, github-releases]
+  external_sources: [sl-transport-api, open-meteo, football-data-org, highlightly-api, google-calendar-ical, google-sheets-csv-export, github-releases, observable-otlp-ingest]
   quality_attributes: { frame_time: "sustained ~50fps target on Pi 5 + Touch Display 2", legibility: "readable across a room at a glance" }
   verification_categories: [functional, semantic, contract, serialization, concurrency, performance, resilience, security, observability]
   context_budget: { max_owns_data: 5 }
@@ -88,6 +88,14 @@ capabilities:
     postconditions: [playground_deployed]
     invariants: [no_real_credentials_required]
     failure_modes: [deploy_failed, live_fetch_unavailable, live_fetch_failed]
+
+  - id: export-telemetry
+    version: "0.1"
+    status: specified
+    preconditions: [telemetry_endpoint_configured]
+    postconditions: [host_metrics_exported, dashboard_logs_exported, dashboard_metrics_exported]
+    invariants: [dashboard_unaffected_by_telemetry_backend, telemetry_key_outside_repository]
+    failure_modes: [telemetry_backend_unavailable, telemetry_key_rejected]
 
 components:
   - id: dashboard-core
@@ -180,6 +188,17 @@ components:
     test_paths: [dashboard-web/src/main.rs, dashboard-web/src/live.rs]
     formal_assessment: { applies: false, rationale: "Scripted demo timeline over fixture data, plus live keyless polling of SL and Open-Meteo through the shared parsers; no concurrency, external credentials, or safety-critical behavior." }
 
+  - id: telemetry
+    version: "0.1"
+    status: specified
+    layer: platform
+    owner: homelab
+    provides: [export-telemetry]
+    owns_data: [dashboard-metrics]
+    source_paths: [dashboard-pi/src/telemetry.rs, dashboard-pi/src/lib.rs, dashboard-pi/src/main.rs, dashboard-pi/src/update_agent.rs, dashboard-pi/src/bin/update_agent.rs, deploy/telemetry, deploy/systemd, deploy/install.sh]
+    test_paths: [dashboard-pi/src/telemetry.rs, dashboard-pi/src/main.rs, scripts/test_telemetry_config.py]
+    formal_assessment: { applies: false, rationale: "Read-only counters scraped over loopback plus an off-the-shelf collector; no distributed state or safety-critical behavior." }
+
 data_models:
   - id: departure
     version: "0.1"
@@ -254,6 +273,12 @@ data_models:
     classification: internal
     fields: { current_version: string, last_known_good_version: string, candidate_version: string, candidate_digest: string, status: string, last_checked_at: datetime, etag: string }
 
+  - id: dashboard-metrics
+    version: "0.1"
+    owner: telemetry
+    classification: internal
+    fields: { feed: string, fetch_attempts_total: int, fetch_failures_total: int, last_success_at: datetime, version: string, display_on: bool, cpu_temp_c: float, throttled_flags: int }
+
 requirements:
   - { id: req-departures-func, version: "0.1", status: specified, category: functional, target: show-departures, criteria: [elapsed departures are removed from view, walking-time countdown reflects the configured walk time] }
   - { id: req-clock-weather-func, version: "0.1", status: specified, category: functional, target: show-clock-weather, criteria: ["the clock advances through an hour boundary while the weather endpoint is offline", "the weather panel identifies the age of its last reading", "the header shows a rain-today or dry-today indicator with the day's peak precipitation probability, rain at 50% or above", "the indicator is hidden when the daily value is missing or belongs to another local day", "the header shows relative humidity as a whole percent when the feed provides it and omits it otherwise without affecting the other weather fields", "the header shows an hourly precipitation-probability strip for the current local day, one bar per hour, hidden together with the rain-today indicator when the data is missing or belongs to another day", "the precipitation indicator and the next-hour text name snow instead of rain when the forecast weather codes say snow: the indicator by the probability-weighted majority of the local day's precipitating hours, the next-hour text by that hour's code or the day's kind when the hour is not precipitating, rain when no code is available; a liquid, non-freezing code at an hourly 2 m temperature at or below +1 °C counts as snow"] }
@@ -293,6 +318,12 @@ requirements:
   - { id: req-update-follow-latest, version: "0.1", status: specified, category: functional, target: deploy-release, criteria: ["any published latest release whose version differs from the running one is a candidate, including an older version, so removing a bad release on GitHub rolls the Pi back"] }
   - { id: req-update-security, version: "0.1", status: specified, category: security, kind: non-functional, target: deploy-release, criteria: ["release assets are only downloaded over https from this repository's release download URLs, and a bundle is unpacked only after its digest matches"] }
   - { id: req-playground-deploy, version: "0.1", status: specified, category: functional, target: preview-playground, criteria: ["pushing to main updates the live Pages URL within the workflow's run time", "the playground never requires or references real credentials"] }
+
+  - { id: req-telemetry-func, version: "0.1", status: specified, category: functional, target: export-telemetry, criteria: ["a collector on the Pi sends host CPU, memory, load, disk, network and dashboard-process metrics every 60 s to the configured OTLP endpoint", "journal lines of the pi-dashboard units and kernel warnings reach the endpoint as log records with their journal severity", "dashboard errors and warnings are logged at error and warning severity, not info", "the dashboard serves per-feed fetch attempts, failures and last success time, the running version, display power state, CPU temperature and throttle flags as Prometheus text, which the collector scrapes", "update-agent activations and rollbacks are logged at warning severity or above, naming the versions involved"] }
+  - { id: req-telemetry-security, version: "0.1", status: specified, category: security, kind: non-functional, target: export-telemetry, criteria: ["the telemetry endpoint and API key are read only from a 0600 file outside the repository that holds no dashboard credentials, and the collector gets no dashboard credentials", "the metrics endpoint and the collector's receivers listen on loopback only", "exported logs carry no credential or secret address"] }
+  - { id: req-telemetry-resilience, version: "0.1", status: specified, category: resilience, kind: non-functional, target: export-telemetry, criteria: ["an unreachable or rejecting telemetry backend, or a stopped collector, leaves rendering, feeds and updates unchanged", "the collector buffers in memory only and drops the oldest telemetry when its bounded queue is full", "without a telemetry config the collector stays stopped and install.sh still succeeds"] }
+  - { id: req-telemetry-performance, version: "0.1", status: specified, category: performance, kind: non-functional, target: export-telemetry, criteria: ["the collector is capped by systemd at 150 MB memory and runs at lower CPU and IO priority than the dashboard"] }
+  - { id: req-telemetry-deploy, version: "0.1", status: specified, category: contract, target: export-telemetry, criteria: ["install.sh installs a pinned collector release verified by its SHA-256 outside the release directories, so dashboard updates and rollbacks do not remove it", "the collector config ships in the release bundle and follows the active release"] }
 
 evidence:
   - { id: ev-dashboard-core-tests-board_config-rs-error_messages_are_descriptive, requirement_id: req-board-toml-serialization, requirement_version: "0.1", method: test, passed: true, provenance: "dashboard-core/tests/board_config.rs::error_messages_are_descriptive", subject_revision: "0.1", timestamp: 2026-11-24, verifier: ci }
