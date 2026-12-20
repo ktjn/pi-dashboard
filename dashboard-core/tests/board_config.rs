@@ -376,3 +376,37 @@ fn calendar_credential_ref_must_be_a_valid_environment_variable_name() {
     let valid = with_hyphen.replace("google-service-account", "GOOGLE_SERVICE_ACCOUNT");
     assert!(parse_board_config(&valid).is_ok());
 }
+
+#[test]
+fn ideas_sheet_is_optional_and_validated() {
+    let config = parse_board_config(&fixture("valid.toml")).expect("valid config must parse");
+    assert!(config.ideas.is_none());
+
+    let with_ideas = format!(
+        "{}\n[ideas]\nspreadsheet_id = \" 1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w \"\ncredential_ref = \"GOOGLE_SERVICE_ACCOUNT\"\n",
+        fixture("valid.toml")
+    );
+    let ideas = parse_board_config(&with_ideas)
+        .expect("ideas config must parse")
+        .ideas
+        .expect("ideas must be present");
+    assert_eq!(
+        ideas.spreadsheet_id,
+        "1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w"
+    );
+    assert_eq!(ideas.credential_ref, "GOOGLE_SERVICE_ACCOUNT");
+
+    let pasted_url = with_ideas.replace(
+        " 1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w ",
+        "https://docs.google.com/spreadsheets/d/abc/edit",
+    );
+    assert!(matches!(
+        parse_board_config(&pasted_url),
+        Err(BoardConfigError::Invalid(message)) if message.contains("ideas.spreadsheet_id")
+    ));
+    let bad_ref = with_ideas.replace("GOOGLE_SERVICE_ACCOUNT", "google-service-account");
+    assert!(matches!(
+        parse_board_config(&bad_ref),
+        Err(BoardConfigError::Invalid(message)) if message.contains("ideas.credential_ref")
+    ));
+}

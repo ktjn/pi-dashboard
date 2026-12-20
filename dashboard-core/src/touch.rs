@@ -37,6 +37,8 @@ pub struct TouchState {
     pub wake_until: Option<OffsetDateTime>,
     pub football_index: Option<usize>,
     pub expanded_departure: Option<String>,
+    /// Title of the idea whose details are shown in the ideas panel.
+    pub expanded_idea: Option<String>,
     pub last_input_at: Option<OffsetDateTime>,
     pub last_refetch_at: BTreeMap<String, OffsetDateTime>,
 }
@@ -48,6 +50,7 @@ impl TouchState {
             wake_until: None,
             football_index: None,
             expanded_departure: None,
+            expanded_idea: None,
             last_input_at: None,
             last_refetch_at: BTreeMap::new(),
         }
@@ -81,6 +84,13 @@ pub enum TouchTarget {
     },
     DepartureRow {
         departure_id: String,
+    },
+    /// One pick in the ideas panel. Expanding it pauses the rotation on
+    /// that panel, so the details stay put while they are read.
+    IdeaRow {
+        title: String,
+        panel_count: usize,
+        current_index: usize,
     },
     StalePanel {
         provider: String,
@@ -136,6 +146,7 @@ fn wake(
     // referenced (e.g. a specific departure_id) may no longer even exist.
     next.football_index = None;
     next.expanded_departure = None;
+    next.expanded_idea = None;
     (
         next,
         vec![
@@ -176,6 +187,23 @@ fn dashboard_tap(
             next.last_input_at = Some(now);
             (next, Vec::new())
         }
+        TouchTarget::IdeaRow {
+            title,
+            panel_count,
+            current_index,
+        } => {
+            let mut next = state.clone();
+            if state.expanded_idea.as_deref() == Some(title.as_str()) {
+                next.expanded_idea = None;
+            } else {
+                next.expanded_idea = Some(title);
+                if panel_count > 0 {
+                    next.football_index = Some(current_index % panel_count);
+                }
+            }
+            next.last_input_at = Some(now);
+            (next, Vec::new())
+        }
         TouchTarget::StalePanel { provider } => {
             let rate_limit = Duration::seconds(i64::from(REFETCH_RATE_LIMIT_SECONDS));
             let rate_limited = state
@@ -210,6 +238,7 @@ pub fn revert_idle(state: &TouchState, now: OffsetDateTime, config: &TouchConfig
     if idle_expired {
         next.football_index = None;
         next.expanded_departure = None;
+        next.expanded_idea = None;
         // Once idle has fully reverted the state it tracks, there's
         // nothing left for it to describe; leaving the old timestamp in
         // place would make the state look like input is still pending

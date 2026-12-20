@@ -290,6 +290,7 @@ fn today_reading(day_rain: Option<(time::Date, u8)>) -> WeatherReading {
             max_probability_pct,
             kind: PrecipKind::Rain,
             hourly_pct: [None; 24],
+            daytime_temp_c: None,
         }),
         humidity_pct: None,
         observed_at: datetime!(2026-11-24 12:00:00 UTC),
@@ -334,6 +335,7 @@ fn parses_the_daily_peak_for_the_local_day_of_the_reading() {
                 hours[1] = Some(20);
                 hours
             },
+            daytime_temp_c: None,
         })
     );
 }
@@ -718,4 +720,44 @@ fn rain_codes_above_one_degree_stay_rain() {
     let reading = parse_open_meteo_response(json).unwrap();
     assert_eq!(reading.precip_kind, PrecipKind::Rain);
     assert_eq!(reading.day_rain.map(|d| d.kind), Some(PrecipKind::Rain));
+}
+
+#[test]
+fn daytime_temperature_range_covers_only_todays_local_daytime_hours() {
+    let mut times = Vec::new();
+    let mut temps = Vec::new();
+    for day in ["2026-12-20", "2026-12-21"] {
+        for hour in 0..24 {
+            times.push(format!("{day}T{hour:02}:00"));
+            // Cold nights, mild 14:00; tomorrow much warmer.
+            let base = if day == "2026-12-20" { 0.0 } else { 10.0 };
+            temps.push(base - (f64::from(hour) - 14.0).abs());
+        }
+    }
+    let json = serde_json::json!({
+        "utc_offset_seconds": 3600,
+        "current": { "time": "2026-12-20T08:00", "temperature_2m": -6.0 },
+        "hourly": {
+            "time": times,
+            "precipitation_probability": vec![0; 48],
+            "temperature_2m": temps,
+        },
+        "daily": { "time": ["2026-12-20"], "precipitation_probability_max": [5] }
+    })
+    .to_string();
+    let reading = parse_open_meteo_response(&json).expect("valid response must parse");
+    let day = reading.day_rain.expect("today's daily value");
+    // 10:00 is -4, 14:00 is 0, 18:00 is -4; the -14 midnight is ignored.
+    assert_eq!(day.daytime_temp_c, Some((-4.0, 0.0)));
+
+    let mut store = WeatherSnapshotStore::new();
+    store.record_success(reading);
+    let mut restored = WeatherSnapshotStore::new();
+    restored.restore_snapshot(store.export_snapshot().expect("snapshot"));
+    assert_eq!(
+        restored
+            .export_snapshot()
+            .and_then(|s| s.day_temp_min_c.zip(s.day_temp_max_c)),
+        Some((-4.0, 0.0))
+    );
 }

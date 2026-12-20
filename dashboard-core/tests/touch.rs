@@ -498,3 +498,71 @@ fn clear_wake_is_a_no_op_outside_an_active_wake_window() {
     );
     assert_eq!(clear_wake(&default_state), default_state);
 }
+
+#[test]
+fn a_tap_on_an_idea_shows_its_details_and_pauses_the_rotation_on_the_ideas_panel() {
+    let now = datetime!(2026-12-20 18:00:00 UTC);
+    let (state, effects) = apply_touch(
+        &TouchState::new(),
+        DisplayContext::Dashboard,
+        TouchTarget::IdeaRow {
+            title: "Bio".to_string(),
+            panel_count: 3,
+            current_index: 2,
+        },
+        now,
+        &ENABLED,
+    );
+    assert!(effects.is_empty());
+    assert_eq!(state.expanded_idea.as_deref(), Some("Bio"));
+    assert_eq!(state.football_index, Some(2));
+
+    let (other, _) = apply_touch(
+        &state,
+        DisplayContext::Dashboard,
+        TouchTarget::IdeaRow {
+            title: "Pulka".to_string(),
+            panel_count: 3,
+            current_index: 2,
+        },
+        now,
+        &ENABLED,
+    );
+    assert_eq!(other.expanded_idea.as_deref(), Some("Pulka"));
+
+    let (collapsed, _) = apply_touch(
+        &other,
+        DisplayContext::Dashboard,
+        TouchTarget::IdeaRow {
+            title: "Pulka".to_string(),
+            panel_count: 3,
+            current_index: 2,
+        },
+        now,
+        &ENABLED,
+    );
+    assert_eq!(collapsed.expanded_idea, None);
+}
+
+#[test]
+fn expanded_idea_details_close_after_the_idle_timeout_and_on_a_wake() {
+    let now = datetime!(2026-12-20 18:00:00 UTC);
+    let expanded = TouchState {
+        expanded_idea: Some("Bio".to_string()),
+        football_index: Some(2),
+        last_input_at: Some(now),
+        ..TouchState::new()
+    };
+    let reverted = revert_idle(&expanded, now + Duration::seconds(45), &ENABLED);
+    assert_eq!(reverted.expanded_idea, None);
+    assert_eq!(reverted.football_index, None);
+
+    let (woken, _) = apply_touch(
+        &expanded,
+        DisplayContext::Blanked,
+        TouchTarget::Header,
+        now,
+        &ENABLED,
+    );
+    assert_eq!(woken.expanded_idea, None);
+}

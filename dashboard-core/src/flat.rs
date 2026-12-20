@@ -6,14 +6,15 @@
 use crate::calendar::{CalendarPanelState, MAX_CALENDAR_ROWS, upcoming_calendar_rows};
 use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
+use crate::ideas::{Idea, idea_subtitle};
 use crate::render::{
     CountdownTone, DISRUPTION_LINE_HEIGHT, DashboardLayout, DaylightTrendDirection,
-    DepartureRowLayout, HEADER_HEIGHT, MAX_STANDINGS_ROWS_PER_PANEL, SCREEN_MARGIN_X,
-    STANDINGS_COL_HEADER_HEIGHT, STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT,
-    STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT, StandingsLine, StandingsRenderContext,
-    StandingsZone, StationCardLayout, StationHeaderMeta, classify_standings_zone, countdown_tone,
-    format_daylight_strip, format_following_countdowns, format_local_date, hero_countdown,
-    select_standings_lines,
+    DepartureRowLayout, HEADER_HEIGHT, IDEA_EXPANDED_ROW_HEIGHT, IDEA_ROW_HEIGHT,
+    MAX_STANDINGS_ROWS_PER_PANEL, SCREEN_MARGIN_X, STANDINGS_COL_HEADER_HEIGHT,
+    STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT, STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT,
+    StandingsLine, StandingsRenderContext, StandingsZone, StationCardLayout, StationHeaderMeta,
+    classify_standings_zone, countdown_tone, format_daylight_strip, format_following_countdowns,
+    format_local_date, hero_countdown, idea_row_spans, select_standings_lines,
 };
 use crate::standings::{StandingsPanelState, StandingsRow};
 use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color, mode_label};
@@ -259,6 +260,16 @@ pub struct CalendarPanelView<'a> {
     pub time_zone: &'a str,
 }
 
+/// What the ideas panel needs to draw itself.
+#[derive(Debug, Clone, Copy)]
+pub struct IdeasPanelView<'a> {
+    /// `None` when the sheet has never been read.
+    pub picks: Option<&'a [&'a Idea]>,
+    pub expanded: Option<&'a str>,
+    pub stale_age: Option<time::Duration>,
+    pub skipped_rows: usize,
+}
+
 pub struct FlatDashboardFrame<'a> {
     pub clock: &'a LocalClock,
     pub weather: &'a WeatherPanelState,
@@ -272,6 +283,8 @@ pub struct FlatDashboardFrame<'a> {
     /// When set, the rotating bottom panel shows the calendar instead of a
     /// league table; `standings` still supplies the panel dots.
     pub calendar: Option<CalendarPanelView<'a>>,
+    /// When set, the rotating bottom panel shows today's ideas.
+    pub ideas: Option<IdeasPanelView<'a>>,
     pub viewport: Viewport,
 }
 
@@ -300,8 +313,17 @@ pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
         );
     }
     if let Some(standings) = &frame.standings {
-        match &frame.calendar {
-            Some(calendar) => draw_calendar(
+        match (&frame.calendar, &frame.ideas) {
+            (_, Some(ideas)) => draw_ideas(
+                standings,
+                ideas,
+                frame.layout.standings_top,
+                screen_w,
+                screen_h,
+                colors,
+                theme,
+            ),
+            (Some(calendar), None) => draw_calendar(
                 standings,
                 calendar,
                 frame.layout.standings_top,
@@ -310,7 +332,7 @@ pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
                 colors,
                 theme,
             ),
-            None => draw_standings(
+            (None, None) => draw_standings(
                 standings,
                 frame.standings_state,
                 frame.layout.standings_top,
@@ -1216,6 +1238,167 @@ fn draw_calendar(
     }
 }
 
+/// Greedy word wrap into at most `max_lines` lines no wider than
+/// `max_width`; text that does not fit ends the last line with `…`.
+/// `measure` returns the drawn width of a string.
+pub fn wrap_words(
+    text: &str,
+    max_width: f32,
+    max_lines: usize,
+    measure: impl Fn(&str) -> f32,
+) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut words = text.split_whitespace();
+    for word in words.by_ref() {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if current.is_empty() || measure(&candidate) <= max_width {
+            current = candidate;
+            continue;
+        }
+        lines.push(std::mem::take(&mut current));
+        current = word.to_string();
+        if lines.len() == max_lines {
+            break;
+        }
+    }
+    let overflow = lines.len() == max_lines;
+    if !overflow && !current.is_empty() {
+        lines.push(current);
+    }
+    if (overflow || lines.iter().any(|line| measure(line) > max_width))
+        && let Some(last) = lines.last_mut()
+    {
+        let mut clipped = if overflow {
+            format!("{last}…")
+        } else {
+            last.clone()
+        };
+        while measure(&clipped) > max_width && clipped.chars().count() > 1 {
+            let mut chars: Vec<char> = clipped.trim_end_matches('…').chars().collect();
+            chars.pop();
+            clipped = format!("{}…", chars.into_iter().collect::<String>().trim_end());
+        }
+        *last = clipped;
+    }
+    lines
+}
+
+const IDEA_DETAIL_LINE_HEIGHT: f32 = 44.0;
+
+fn draw_ideas(
+    context: &StandingsRenderContext<'_>,
+    view: &IdeasPanelView<'_>,
+    top: f32,
+    screen_w: f32,
+    screen_h: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    let left = SCREEN_MARGIN_X + 16.0;
+    let right = screen_w - SCREEN_MARGIN_X - 16.0;
+    let stale_note = view
+        .stale_age
+        .map(|age| format!("uppdaterad {} min sedan", age.whole_minutes()));
+    let skipped_note =
+        (view.skipped_rows > 0).then(|| format!("{} rader kunde inte läsas", view.skipped_rows));
+    draw_panel_header(
+        context,
+        "Idéer idag",
+        "",
+        stale_note.or(skipped_note),
+        top,
+        (left, right),
+        colors,
+        theme,
+    );
+
+    let Some(picks) = view.picks else {
+        draw_text(
+            "idébanken är inte tillgänglig",
+            left,
+            top + STANDINGS_HEADER_HEIGHT + 48.0,
+            theme.sans,
+            34,
+            colors.down,
+        );
+        return;
+    };
+    if picks.is_empty() {
+        draw_text(
+            "inga idéer passar idag",
+            left,
+            top + STANDINGS_HEADER_HEIGHT + 48.0,
+            theme.sans,
+            34,
+            colors.muted,
+        );
+        return;
+    }
+
+    let titles: Vec<&str> = picks.iter().map(|idea| idea.title.as_str()).collect();
+    let bottom = screen_h - STANDINGS_BOTTOM_MARGIN;
+    for (idea, (row_top, height)) in picks
+        .iter()
+        .zip(idea_row_spans(top, &titles, view.expanded))
+    {
+        if row_top + IDEA_ROW_HEIGHT > bottom {
+            break;
+        }
+        let expanded = view.expanded == Some(idea.title.as_str());
+        if expanded {
+            fill_rounded_rect(
+                left - 12.0,
+                row_top + 4.0,
+                right - left + 24.0,
+                (height - 8.0).min(bottom - row_top),
+                10.0,
+                colors.rule,
+            );
+        }
+        let title = fit_text(&idea.title, right - left, theme.display, 42);
+        draw_text(&title, left, row_top + 56.0, theme.display, 42, colors.text);
+        draw_text(
+            &idea_subtitle(idea),
+            left,
+            row_top + 98.0,
+            theme.sans,
+            30,
+            colors.muted,
+        );
+        if expanded {
+            let room =
+                (row_top + IDEA_EXPANDED_ROW_HEIGHT).min(bottom) - (row_top + IDEA_ROW_HEIGHT);
+            let max_lines = (room / IDEA_DETAIL_LINE_HEIGHT).floor().max(0.0) as usize;
+            let details = if idea.details.is_empty() {
+                "inga detaljer i idébanken"
+            } else {
+                idea.details.as_str()
+            };
+            let lines = wrap_words(details, right - left, max_lines, |text| {
+                text_width(text, theme.sans, 32)
+            });
+            for (index, line) in lines.iter().enumerate() {
+                draw_text(
+                    line,
+                    left,
+                    row_top + IDEA_ROW_HEIGHT + 30.0 + index as f32 * IDEA_DETAIL_LINE_HEIGHT,
+                    theme.sans,
+                    32,
+                    colors.text,
+                );
+            }
+        }
+    }
+}
+
 fn draw_standings(
     context: &StandingsRenderContext<'_>,
     state: &StandingsPanelState,
@@ -1630,5 +1813,24 @@ mod tests {
         assert!(use_night_palette(Some(&w), Some(date.at(1, 0, 0, 0))));
         assert!(!use_night_palette(Some(&w), Some(date.at(12, 0, 0, 0))));
         assert!(use_night_palette(Some(&w), Some(date.at(23, 30, 0, 0))));
+    }
+
+    #[test]
+    fn wraps_details_into_lines_and_ellipsizes_what_does_not_fit() {
+        let measure = |text: &str| text.chars().count() as f32;
+        assert_eq!(
+            wrap_words("ta med isdubbar och lina", 12.0, 3, measure),
+            ["ta med", "isdubbar och", "lina"]
+        );
+        assert_eq!(
+            wrap_words("ett två tre fyra fem sex", 8.0, 2, measure),
+            ["ett två", "tre fyr…"]
+        );
+        let clipped = wrap_words("ett två tre fyra fem sex", 7.0, 2, measure);
+        assert_eq!(clipped.len(), 2);
+        assert!(clipped.iter().all(|line| measure(line) <= 7.0));
+        assert!(clipped[1].ends_with('…'));
+        assert!(wrap_words("allt", 10.0, 0, measure).is_empty());
+        assert!(wrap_words("", 10.0, 3, measure).is_empty());
     }
 }

@@ -21,13 +21,14 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 | PI-11 | Football panel: tap advances or pauses rotation; auto-rotation resumes after the idle timeout. | A tap moves to the next competition and pauses; 45 s idle resumes rotation. |
 | PI-12 | Departures: tap a row to expand deviations and the next three departures; collapses after the idle timeout. | Tapping a row shows detail; with no input it collapses within the timeout. Header taps do nothing. |
 | PI-13 | Tap a stale panel to force a refetch, rate-limited per provider. | Tapping a stale weather panel triggers one fetch; repeated taps within the rate limit trigger none. |
+| PI-14 | Show three activity ideas for the day, for the household, from a shared Google Sheet ("Idébank") as a panel in the same bottom rotation as the league tables and calendar. Ideas fit the season, the date and today's forecast; tapping one shows its details. | With the sheet shared with the app's service account, three ideas appear that are in season, inside their date window, allowed on the weekday and not done in the last 30 days; on a rainy forecast no dry-weather outdoor idea appears and at least one pick is indoor. The same date shows the same picks all day. Snow and ice ideas appear only while the sheet's conditions say so. A tap on a pick shows its details and holds the panel. A Google outage keeps the last ideas and marks the panel stale. |
 
 ## Runtime
 
 - Single fullscreen Rust application rendered with Macroquad — no Electron/Node/Python runtime on the device.
 - Presentation (decided 2026-11-29, glanceable redesign):
   - Main view is flat and opaque, sized for the panel's ~224 PPI and reading at 2–3 m: per station one large "Gå om N min" hero for the next departure the rider can still catch, colored by urgency (filled amber for "Gå nu", amber text up to 5 min, neutral beyond), further line/destination groups as single rows with their following countdowns, and a station's disruption shown once per card. A warm, dimmed night palette applies between civil dusk and civil dawn.
-  - There are no 3D scenes and no screensaver (removed 2026-11-29): the dashboard is the only view, and idle blanking is the OS's job. The bottom panel rotates between the league tables and, when `[calendar]` is configured, the calendar (PI-07).
+  - There are no 3D scenes and no screensaver (removed 2026-11-29): the dashboard is the only view, and idle blanking is the OS's job. The bottom panel rotates between the league tables and, when configured, the calendar (`[calendar]`, PI-07) and today's ideas (`[ideas]`, PI-14).
 - Target panel: official Raspberry Pi Touch Display 2 (10.1", 1200×1920 DSI, natively portrait) on a Raspberry Pi 5. Layout is a vertical stack: clock and weather header, departures as the large middle block, a flat daylight bar (dawn, sunrise, sunset, dusk, duration with day-over-day change, and now), football in a rotating panel at the bottom. The glance view is laid out in a fixed 1200 px column and scaled uniformly to the window (centered when the window is wider than 1200:1920, extended downward with more standings rows when taller), so the browser playground and other resolutions match the panel; taps are mapped back through the same scale.
 - Fetch data outside the render loop. Keep a timestamped snapshot per provider and per station/league so one failing request only affects its panel. Distinguish a successful-empty result from an unavailable feed. Remove elapsed departures, mark stale values, show an unavailable state when no usable data exists. Compute clock, countdowns and daylight locally, never from a remote clock.
 - Screen power control uses `wlr-randr --output DSI-1 --off/--on` (not `vcgencmd display_power`, which is non-functional on Pi 5 + Wayland/labwc). Any process invoking it (the systemd timer, or indirectly PI-08) must run with the correct `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` for the active graphical session, or the call fails silently.
@@ -41,6 +42,7 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 | Weather | Open-Meteo candidate. Refresh every 15 minutes. |
 | Football | Two separate adapters, one per competition, since no single free provider covers both: Serie A via football-data.org (free tier, 10 req/min); Allsvenskan via Highlightly Football API (free tier, 100 req/day) — verify Highlightly's attribution/commercial-use terms before relying on it. Hourly refresh, cache the last successful table per competition and season. |
 | Calendar (PI-07) | Google Calendar API `events.list` for one calendar shared with a service account (read-only scope; key provisioned on the Pi, no browser OAuth). Poll every 5 minutes for the next 14 days, cache the last result; a failed poll keeps it and marks it stale after 20 minutes. |
+| Ideas (PI-14) | Google Sheets API `values:batchGet` for the `Idéer` and `Förhållanden` tabs of one sheet shared with a service account (read-only `spreadsheets.readonly` scope; same key handling as the calendar). Numbers unformatted (the Swedish locale writes `−15`), dates as shown. Poll every 30 minutes, cache the last result; a failed poll keeps it and marks it stale after 2 hours. Daytime temperature comes from the existing Open-Meteo hourly `temperature_2m` (local 10–18). |
 | Daylight and clock | Configured coordinates, local system time, IANA time zone (initially Europe/Stockholm). Recompute solar events daily. |
 
 ### Reference defaults (from the original React prototype, for continuity — not binding)
@@ -67,6 +69,14 @@ DEFAULT_STATIONS = [
 - Failure handling: keep the last events, mark stale, show "calendar unavailable" only if there never was a successful poll.
 - Credentials: never commit them.
 
+## Ideas panel (PI-14)
+
+- Config: optional `[ideas]` in `board.toml` with `spreadsheet_id` (the part of the sheet URL between `/d/` and `/edit`) and `credential_ref` (as for the calendar). Without it there is no ideas panel.
+- The sheet is shared with the service account's email as Viewer; the app only reads it. Columns are found by header name, so they can be reordered: Idé, Detaljer, Länk, Månader (`dec-mar`, `maj, sep`, blank = all year), Datum (`30 apr`, `29 nov - 23 dec`), Miljö (Ute/Inne/Båda), Min °C, Max °C, Regn (Torrt/Alla), Kräver (Snö/Is), Tid, Dagar (Alla/Helg/Vardag), Senast gjort (YYYY-MM-DD), Aktiv (Ja/Nej). `Förhållanden` holds two Ja/Nej rows, "Snö på marken" and "Isen är säker", because no forecast says whether there is snow on the ground or the ice is safe.
+- Selection, once per local date: an idea is eligible when it is active, in season for the month, inside its date window if it has one, allowed on the weekday, its snow/ice condition is set, it was not done in the last 30 days, and (unless it is Inne) the weather fits: Torrt ideas need the day's peak precipitation probability below 50%, and the day's 10–18 temperature range must lie within its Min/Max. Unknown weather rules nothing out. Eligible ideas are ranked by an FNV-1a hash of date and title, so picks change daily, stay put within a day and only shift by one when one idea is added. At most one dated event is picked, first, shortest window first; then the rest, keeping at least one Inne/Båda pick when any is eligible.
+- Shown: "Idéer idag" with each pick's title and `Tid · miljö`; a tap shows the details in place and pauses the rotation on the panel until the idle timeout. Rows that could not be read are counted in the header ("N rader kunde inte läsas").
+- Failure handling: keep the last ideas, mark stale, show "idébanken är inte tillgänglig" only if there never was a successful poll.
+
 ## Remote control and status (PI-08)
 
 - A small HTTP server embedded in the main Rust binary (same process as the renderer — no separate service), reachable over the home LAN. Plain HTTP for v1; add TLS/VPN only if ever exposed beyond the LAN.
@@ -77,15 +87,15 @@ DEFAULT_STATIONS = [
 
 ## GitHub Pages playground
 
-- A browser preview of the dashboard renderer itself (not the PI-08 control client): the same rendering crate compiled to `wasm32` instead of the Pi's native ARM64 target, with the data-fetching layer swapped for browser `fetch` (live SL departures/deviations and Open-Meteo weather, both keyless and polled through the shared parsers; a failed fetch leaves the panel stale/unavailable rather than showing mock data) and static fixtures for standings and the calendar, which need credentials. No remote-control panel.
-- Because standings and the calendar always use fixtures, the playground cycles them through fresh/stale/unavailable every 4 minutes to demo those states; weather and departures only do this when live fetch is unavailable (i.e. outside a browser).
+- A browser preview of the dashboard renderer itself (not the PI-08 control client): the same rendering crate compiled to `wasm32` instead of the Pi's native ARM64 target, with the data-fetching layer swapped for browser `fetch` (live SL departures/deviations and Open-Meteo weather, both keyless and polled through the shared parsers; a failed fetch leaves the panel stale/unavailable rather than showing mock data) and static fixtures for standings, the calendar and the ideas sheet, which need credentials. No remote-control panel.
+- Because standings, the calendar and the ideas always use fixtures, the playground cycles them through fresh/stale/unavailable every 4 minutes to demo those states; weather and departures only do this when live fetch is unavailable (i.e. outside a browser).
 - Purpose: iterate on layout, animation and color in a browser without the physical Pi.
 - Own GitHub Actions workflow, auto-deploying to GitHub Pages on every push to `main`. Independent of the Pi release pipeline (PI-06) — never touches credentials: only keyless public endpoints are fetched live, everything else stays fixture data.
 
 ## Configuration and delivery
 
-- Version `board.toml` in the repo. It defines: station filters and walking times, coordinates, time zone, competitions (each optionally with a followed team), display windows, an optional calendar and panel rotation.
-- Provision all provider credentials (SL API key if required, football-provider API keys, the Google service-account key for the calendar) separately on the Pi — never in the repo.
+- Version `board.toml` in the repo. It defines: station filters and walking times, coordinates, time zone, competitions (each optionally with a followed team), display windows, an optional calendar, an optional ideas sheet and panel rotation.
+- Provision all provider credentials (SL API key if required, football-provider API keys, the Google service-account key for the calendar and the ideas sheet) separately on the Pi — never in the repo.
 - Default display windows: 06:00–09:00 and 16:00–22:30 on weekdays, 08:00–23:00 on weekends.
 - Evaluate display windows in local civil time, including daylight-saving transitions.
 

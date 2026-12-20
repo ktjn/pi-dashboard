@@ -16,6 +16,7 @@ struct RawBoardConfig {
     #[serde(default)]
     display_windows: Vec<RawDisplayWindow>,
     calendar: Option<RawCalendar>,
+    ideas: Option<RawIdeas>,
     panel_rotation: Option<RawPanelRotation>,
     touch: Option<RawTouch>,
 }
@@ -66,6 +67,13 @@ struct RawDisplayWindow {
 #[serde(deny_unknown_fields)]
 struct RawCalendar {
     calendar_id: String,
+    credential_ref: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIdeas {
+    spreadsheet_id: String,
     credential_ref: String,
 }
 
@@ -274,6 +282,14 @@ pub struct CalendarConfig {
     pub credential_ref: String,
 }
 
+/// A Google Sheet ("Idébank") shared with the same kind of service account
+/// as the calendar, read for the daily ideas panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdeasConfig {
+    pub spreadsheet_id: String,
+    pub credential_ref: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelRotation {
     pub interval_seconds: u32,
@@ -289,6 +305,7 @@ pub struct BoardConfig {
     pub competitions: Vec<Competition>,
     pub display_windows: Vec<DisplayWindow>,
     pub calendar: Option<CalendarConfig>,
+    pub ideas: Option<IdeasConfig>,
     pub panel_rotation: Option<PanelRotation>,
     pub touch: Option<TouchConfig>,
 }
@@ -324,6 +341,31 @@ fn parse_time(field: &str, value: &str) -> Result<Time, BoardConfigError> {
     Time::parse(value, &format).map_err(|_| {
         BoardConfigError::Invalid(format!("{field}: '{value}' is not a valid HH:MM time"))
     })
+}
+
+/// Must be settable as a POSIX environment variable name (it's read via
+/// std::env::var): a value like "google-service-account" looks plausible
+/// but can't actually be exported via a shell or a systemd EnvironmentFile,
+/// so std::env::var would always fail with a confusing "not set" error at
+/// runtime.
+fn validate_credential_ref(field: &str, value: &str) -> Result<String, BoardConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(BoardConfigError::Invalid(format!(
+            "{field}: must not be blank"
+        )));
+    }
+    let is_valid_env_var_name = value
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !is_valid_env_var_name {
+        return Err(BoardConfigError::Invalid(format!(
+            "{field}: '{value}' is not a valid environment variable name"
+        )));
+    }
+    Ok(value.to_string())
 }
 
 fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
@@ -486,32 +528,36 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
                     "calendar.calendar_id: must not be blank".to_string(),
                 ));
             }
-            let credential_ref = calendar.credential_ref.trim();
-            if credential_ref.is_empty() {
-                return Err(BoardConfigError::Invalid(
-                    "calendar.credential_ref: must not be blank".to_string(),
-                ));
-            }
-            // Must be settable as a POSIX environment variable name (it's
-            // read via std::env::var): a value like "google-service-account"
-            // looks plausible but can't actually be exported via a shell or
-            // a systemd EnvironmentFile, so std::env::var would always fail
-            // with a confusing "not set" error at runtime.
-            let is_valid_env_var_name = credential_ref
-                .chars()
-                .next()
-                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-                && credential_ref
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !is_valid_env_var_name {
-                return Err(BoardConfigError::Invalid(format!(
-                    "calendar.credential_ref: '{credential_ref}' is not a valid environment variable name"
-                )));
-            }
+            let credential_ref =
+                validate_credential_ref("calendar.credential_ref", &calendar.credential_ref)?;
             Some(CalendarConfig {
                 calendar_id: calendar.calendar_id.trim().to_string(),
-                credential_ref: calendar.credential_ref.trim().to_string(),
+                credential_ref,
+            })
+        }
+        None => None,
+    };
+
+    let ideas = match raw.ideas {
+        Some(ideas) => {
+            let spreadsheet_id = ideas.spreadsheet_id.trim();
+            // Goes into the Sheets API URL path: only the characters Google
+            // uses in ids, so a pasted URL is rejected instead of mangled.
+            if spreadsheet_id.is_empty()
+                || !spreadsheet_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(BoardConfigError::Invalid(format!(
+                    "ideas.spreadsheet_id: '{spreadsheet_id}' is not a spreadsheet id (the part of the sheet's URL between /d/ and /edit)"
+                )));
+            }
+            Some(IdeasConfig {
+                spreadsheet_id: spreadsheet_id.to_string(),
+                credential_ref: validate_credential_ref(
+                    "ideas.credential_ref",
+                    &ideas.credential_ref,
+                )?,
             })
         }
         None => None,
@@ -572,6 +618,7 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
         competitions,
         display_windows,
         calendar,
+        ideas,
         panel_rotation,
         touch,
     })
