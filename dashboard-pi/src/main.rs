@@ -1,5 +1,6 @@
 use dashboard_core::board_config::{
-    BoardConfig, CalendarConfig, FootballProvider, active_competition_indices, load_board_config,
+    BoardConfig, CalendarConfig, FootballProvider, IdeasConfig, active_competition_indices,
+    load_board_config,
 };
 use dashboard_core::calendar::{CALENDAR_PANEL_ID, CalendarSource, CalendarStore};
 use dashboard_core::clock::local_clock;
@@ -9,12 +10,15 @@ use dashboard_core::departures::{
     RawDeparture, RawDeviation, parse_sl_departures_response, parse_sl_deviations_response,
 };
 use dashboard_core::flat::{
-    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, Viewport, local_civil_now,
+    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, IdeasPanelView, Viewport, local_civil_now,
     render_flat_dashboard, use_night_palette,
 };
+use dashboard_core::ideas::{
+    IDEAS_PANEL_ID, IdeasPanelState, IdeasSource, IdeasStore, daily_picks, day_weather,
+};
 use dashboard_core::render::{
-    StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
-    hit_test,
+    StandingsRenderContext, StationHeaderMeta, StationLayoutInput, add_idea_hit_regions,
+    compute_dashboard_layout, hit_test,
 };
 use dashboard_core::schedule::{
     DisplayPowerControl, DisplayState, OverrideState, active_override_power,
@@ -42,6 +46,7 @@ use dashboard_core::weather::{
 };
 use dashboard_pi::cache::DashboardCache;
 use dashboard_pi::google_calendar::{CALENDAR_POLL_INTERVAL, GoogleCalendarSource};
+use dashboard_pi::google_sheets::{GoogleSheetsIdeasSource, IDEAS_POLL_INTERVAL};
 use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, percent_encode_path_segment, read_bounded_text};
 use dashboard_pi::power::WakeSignal;
 use dashboard_pi::{atomic_fs, cache, power, remote_control, update_agent};
@@ -91,6 +96,7 @@ struct CachePersister {
     departures_board: Arc<Mutex<DeparturesBoard>>,
     standings_board: Arc<Mutex<StandingsBoard>>,
     calendar_store: Arc<Mutex<CalendarStore>>,
+    ideas_store: Arc<Mutex<IdeasStore>>,
 }
 
 impl CachePersister {
@@ -116,12 +122,18 @@ impl CachePersister {
             .lock()
             .expect("calendar store mutex poisoned")
             .export_snapshot();
+        let ideas = self
+            .ideas_store
+            .lock()
+            .expect("ideas store mutex poisoned")
+            .export_snapshot();
 
         let snapshot = DashboardCache {
             weather,
             departures,
             standings,
             calendar,
+            ideas,
         };
         if let Err(error) = cache::save_cache_atomic(&self.path, &snapshot) {
             eprintln!("dashboard cache save failed: {error}");
@@ -192,6 +204,7 @@ fn dispatch_touch_effects(
     departures_wakes: &HashMap<u32, WakeSignal>,
     standings_wakes: &HashMap<String, WakeSignal>,
     calendar_wake: &WakeSignal,
+    ideas_wake: &WakeSignal,
 ) {
     for effect in effects {
         match effect {
@@ -210,6 +223,8 @@ fn dispatch_touch_effects(
                     }
                 } else if provider == CALENDAR_PANEL_ID {
                     calendar_wake.notify();
+                } else if provider == IDEAS_PANEL_ID {
+                    ideas_wake.notify();
                 } else if provider == "standings" {
                     for signal in standings_wakes.values() {
                         signal.notify();
@@ -245,6 +260,33 @@ fn spawn_calendar_poll_thread(
                 Err(error) => eprintln!("calendar fetch failed: {error}"),
             }
             wake_signal.wait_timeout(CALENDAR_POLL_INTERVAL);
+        }
+    });
+}
+
+fn spawn_ideas_poll_thread(
+    ideas: IdeasConfig,
+    store: Arc<Mutex<IdeasStore>>,
+    cache_persister: CachePersister,
+    wake_signal: WakeSignal,
+) {
+    std::thread::spawn(move || {
+        let mut source = GoogleSheetsIdeasSource::new(ideas.credential_ref.clone());
+        loop {
+            match source.fetch_ideas(&ideas.spreadsheet_id) {
+                Ok(bank) => {
+                    if bank.skipped_rows > 0 {
+                        eprintln!("ideas sheet: {} rows could not be read", bank.skipped_rows);
+                    }
+                    store
+                        .lock()
+                        .expect("ideas store mutex poisoned")
+                        .record_success(bank, OffsetDateTime::now_utc());
+                    cache_persister.save();
+                }
+                Err(error) => eprintln!("ideas fetch failed: {error}"),
+            }
+            wake_signal.wait_timeout(IDEAS_POLL_INTERVAL);
         }
     });
 }
@@ -928,6 +970,7 @@ async fn main() {
     let departures_board = Arc::new(Mutex::new(DeparturesBoard::new()));
     let standings_board = Arc::new(Mutex::new(StandingsBoard::new()));
     let calendar_store = Arc::new(Mutex::new(CalendarStore::new()));
+    let ideas_store = Arc::new(Mutex::new(IdeasStore::new()));
 
     let cache_path = power::env_path(DASHBOARD_CACHE_PATH_ENV_VAR, DEFAULT_DASHBOARD_CACHE_PATH);
     if let Some(cached) = cache::load_cache(&cache_path) {
@@ -949,6 +992,10 @@ async fn main() {
             .lock()
             .expect("calendar store mutex poisoned")
             .restore_snapshot(cached.calendar);
+        ideas_store
+            .lock()
+            .expect("ideas store mutex poisoned")
+            .restore_snapshot(cached.ideas);
     }
 
     let cache_persister = CachePersister {
@@ -958,6 +1005,7 @@ async fn main() {
         departures_board: Arc::clone(&departures_board),
         standings_board: Arc::clone(&standings_board),
         calendar_store: Arc::clone(&calendar_store),
+        ideas_store: Arc::clone(&ideas_store),
     };
 
     let power_wake = WakeSignal::new();
@@ -973,6 +1021,16 @@ async fn main() {
         .map(|competition| (competition.id.clone(), WakeSignal::new()))
         .collect();
     let calendar_wake = WakeSignal::new();
+    let ideas_wake = WakeSignal::new();
+
+    if let Some(ideas) = board_config.ideas.clone() {
+        spawn_ideas_poll_thread(
+            ideas,
+            Arc::clone(&ideas_store),
+            cache_persister.clone(),
+            ideas_wake.clone(),
+        );
+    }
 
     if let Some(calendar) = board_config.calendar.clone() {
         spawn_calendar_poll_thread(
@@ -1053,6 +1111,10 @@ async fn main() {
                     .calendar
                     .is_some()
                     .then(|| Arc::clone(&calendar_store)),
+                ideas_store: board_config
+                    .ideas
+                    .is_some()
+                    .then(|| Arc::clone(&ideas_store)),
                 started_at: std::time::Instant::now(),
             });
         }
@@ -1122,6 +1184,7 @@ async fn main() {
                     &departures_wakes,
                     &standings_wakes,
                     &calendar_wake,
+                    &ideas_wake,
                 );
                 power_on = effective_display_power(display_state, &current_touch, now_utc);
             }
@@ -1184,6 +1247,9 @@ async fn main() {
                 if board_config.calendar.is_some() {
                     active_ids.push(CALENDAR_PANEL_ID);
                 }
+                if board_config.ideas.is_some() {
+                    active_ids.push(IDEAS_PANEL_ID);
+                }
                 let standings_rotation = StandingsRotation::new(
                     active_ids.iter().map(|id| id.to_string()).collect(),
                     rotation_interval_seconds,
@@ -1212,6 +1278,36 @@ async fn main() {
                     .expect("calendar store mutex poisoned")
                     .state(now_utc);
 
+                let ideas_state = if board_config.ideas.is_some() {
+                    ideas_store
+                        .lock()
+                        .expect("ideas store mutex poisoned")
+                        .state(now_utc)
+                } else {
+                    IdeasPanelState::Unavailable
+                };
+                let (ideas_bank, ideas_stale_age) = match &ideas_state {
+                    IdeasPanelState::Fresh(bank) => (Some(bank), None),
+                    IdeasPanelState::Stale { bank, age } => (Some(bank), Some(*age)),
+                    IdeasPanelState::Unavailable => (None, None),
+                };
+                let ideas_weather = day_weather(&weather_state, &clock);
+                let ideas_picks = ideas_bank
+                    .zip(Date::new(clock.year, clock.month as i8, clock.day as i8).ok())
+                    .map(|(bank, date)| daily_picks(bank, date, &ideas_weather));
+                let idea_titles: Vec<&str> = ideas_picks
+                    .iter()
+                    .flatten()
+                    .map(|idea| idea.title.as_str())
+                    .collect();
+                let bottom_panel_is_stale = |id: &str, standings: &StandingsPanelState| {
+                    if id == IDEAS_PANEL_ID {
+                        ideas_stale_age.is_some()
+                    } else {
+                        matches!(standings, StandingsPanelState::Stale { .. })
+                    }
+                };
+
                 let station_inputs: Vec<StationLayoutInput<'_>> = board_config
                     .stations
                     .iter()
@@ -1228,11 +1324,21 @@ async fn main() {
                     matches!(weather_state, WeatherPanelState::Stale { .. }),
                     &station_inputs,
                     current_touch.expanded_departure.as_deref(),
-                    matches!(standings_state, StandingsPanelState::Stale { .. }),
+                    bottom_panel_is_stale(active_competition_id, &standings_state),
                     active_ids.len(),
                     active_index,
                     active_competition_id,
                 );
+                if active_competition_id == IDEAS_PANEL_ID {
+                    add_idea_hit_regions(
+                        &mut layout,
+                        DESIGN_WIDTH,
+                        &idea_titles,
+                        current_touch.expanded_idea.as_deref(),
+                        active_ids.len(),
+                        active_index,
+                    );
+                }
 
                 if !frame_taps.is_empty() {
                     let mut touched = false;
@@ -1254,6 +1360,7 @@ async fn main() {
                                 &departures_wakes,
                                 &standings_wakes,
                                 &calendar_wake,
+                                &ideas_wake,
                             );
                             touched = true;
                         }
@@ -1275,11 +1382,21 @@ async fn main() {
                             matches!(weather_state, WeatherPanelState::Stale { .. }),
                             &station_inputs,
                             current_touch.expanded_departure.as_deref(),
-                            matches!(standings_state, StandingsPanelState::Stale { .. }),
+                            bottom_panel_is_stale(active_competition_id, &standings_state),
                             active_ids.len(),
                             active_index,
                             active_competition_id,
                         );
+                        if active_competition_id == IDEAS_PANEL_ID {
+                            add_idea_hit_regions(
+                                &mut layout,
+                                DESIGN_WIDTH,
+                                &idea_titles,
+                                current_touch.expanded_idea.as_deref(),
+                                active_ids.len(),
+                                active_index,
+                            );
+                        }
                     }
                 }
 
@@ -1320,6 +1437,14 @@ async fn main() {
                                 state: &calendar_state,
                                 now: now_utc,
                                 time_zone: &board_config.time_zone,
+                            },
+                        ),
+                        ideas: (active_competition_id == IDEAS_PANEL_ID).then_some(
+                            IdeasPanelView {
+                                picks: ideas_picks.as_deref(),
+                                expanded: current_touch.expanded_idea.as_deref(),
+                                stale_age: ideas_stale_age,
+                                skipped_rows: ideas_bank.map_or(0, |bank| bank.skipped_rows),
                             },
                         ),
                         viewport,
@@ -1469,6 +1594,9 @@ mod tests {
         let h_dep2 = std::thread::spawn(move || d2.wait_timeout(StdDuration::from_millis(80)));
         let h_standings = std::thread::spawn(move || sw.wait_timeout(StdDuration::from_secs(2)));
         let h_calendar = std::thread::spawn(move || cw.wait_timeout(StdDuration::from_secs(2)));
+        let ideas_wake = WakeSignal::new();
+        let iw = ideas_wake.clone();
+        let h_ideas = std::thread::spawn(move || iw.wait_timeout(StdDuration::from_secs(2)));
 
         std::thread::sleep(StdDuration::from_millis(20));
 
@@ -1487,18 +1615,23 @@ mod tests {
                 TouchEffect::RequestPanelRefetch {
                     provider: CALENDAR_PANEL_ID.to_string(),
                 },
+                TouchEffect::RequestPanelRefetch {
+                    provider: IDEAS_PANEL_ID.to_string(),
+                },
             ],
             &power_wake,
             &weather_wake,
             &departures_wakes,
             &standings_wakes,
             &calendar_wake,
+            &ideas_wake,
         );
 
         assert!(h_power.join().expect("thread must not panic"));
         assert!(h_weather.join().expect("thread must not panic"));
         assert!(h_dep1.join().expect("thread must not panic"));
         assert!(h_calendar.join().expect("thread must not panic"));
+        assert!(h_ideas.join().expect("thread must not panic"));
         assert!(!h_dep2.join().expect("thread must not panic"));
         assert!(h_standings.join().expect("thread must not panic"));
     }
@@ -1528,6 +1661,7 @@ mod tests {
             &weather_wake,
             &departures_wakes,
             &standings_wakes,
+            &WakeSignal::new(),
             &WakeSignal::new(),
         );
 

@@ -3,6 +3,7 @@ use crate::calendar::CALENDAR_PANEL_ID;
 use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::departures::{Departure, DeparturesPanelState};
+use crate::ideas::IDEAS_PANEL_ID;
 use crate::standings::StandingsPanelState;
 use crate::touch::TouchTarget;
 use crate::weather::WeatherPanelState;
@@ -927,8 +928,10 @@ pub fn compute_dashboard_layout(
                     height: STANDINGS_HEADER_HEIGHT,
                 },
                 target: TouchTarget::StalePanel {
-                    provider: if active_competition_id == CALENDAR_PANEL_ID {
-                        CALENDAR_PANEL_ID.to_string()
+                    provider: if active_competition_id == CALENDAR_PANEL_ID
+                        || active_competition_id == IDEAS_PANEL_ID
+                    {
+                        active_competition_id.to_string()
                     } else {
                         format!("standings:{active_competition_id}")
                     },
@@ -963,6 +966,63 @@ pub fn compute_dashboard_layout(
         standings_top,
         hit_regions,
     }
+}
+
+/// Height of one collapsed pick in the ideas panel (title + subtitle).
+pub const IDEA_ROW_HEIGHT: f32 = 120.0;
+/// Height of the pick whose details are shown. Two collapsed rows plus
+/// this fit in the standings body.
+pub const IDEA_EXPANDED_ROW_HEIGHT: f32 = 300.0;
+const _: () = assert!(IDEA_ROW_HEIGHT * 2.0 + IDEA_EXPANDED_ROW_HEIGHT <= STANDINGS_BODY_HEIGHT);
+const _: () = assert!(IDEA_ROW_HEIGHT >= MIN_TOUCH_TARGET_PX);
+
+/// `(top, height)` of each pick in the ideas panel whose header starts at
+/// `panel_top`, in display order.
+pub fn idea_row_spans(panel_top: f32, titles: &[&str], expanded: Option<&str>) -> Vec<(f32, f32)> {
+    let mut y = panel_top + STANDINGS_HEADER_HEIGHT;
+    titles
+        .iter()
+        .map(|title| {
+            let height = if expanded == Some(*title) {
+                IDEA_EXPANDED_ROW_HEIGHT
+            } else {
+                IDEA_ROW_HEIGHT
+            };
+            let span = (y, height);
+            y += height;
+            span
+        })
+        .collect()
+}
+
+/// Makes each pick of the ideas panel its own tap target, ahead of the
+/// panel-wide "next panel" target, so a tap on a pick opens its details and
+/// a tap on the header or below the picks still advances the rotation.
+pub fn add_idea_hit_regions(
+    layout: &mut DashboardLayout,
+    screen_width: f32,
+    titles: &[&str],
+    expanded: Option<&str>,
+    panel_count: usize,
+    current_index: usize,
+) {
+    let rows = idea_row_spans(layout.standings_top, titles, expanded)
+        .into_iter()
+        .zip(titles)
+        .map(|((y, height), title)| DashboardHitRegion {
+            rect: HitRect {
+                x: 0.0,
+                y,
+                width: screen_width,
+                height,
+            },
+            target: TouchTarget::IdeaRow {
+                title: (*title).to_string(),
+                panel_count,
+                current_index,
+            },
+        });
+    layout.hit_regions.splice(0..0, rows);
 }
 
 pub fn hit_test(layout: &DashboardLayout, x: f32, y: f32) -> Option<TouchTarget> {
@@ -2379,5 +2439,51 @@ mod tests {
         let card = compute_station_layout(9325, &state, 0.0, Some(&id));
         assert!(card.rows[0].expanded.is_some());
         assert!(card.disruption.is_none());
+    }
+
+    #[test]
+    fn idea_rows_are_tap_targets_and_the_rest_of_the_panel_still_advances_the_rotation() {
+        use crate::touch::TouchTarget;
+
+        let (duvbo, sundbyberg) = sample_station_states();
+        let stations = [
+            StationLayoutInput {
+                site_id: 9324,
+                state: &duvbo,
+            },
+            StationLayoutInput {
+                site_id: 9325,
+                state: &sundbyberg,
+            },
+        ];
+        let mut layout =
+            compute_dashboard_layout(1200.0, false, &stations, None, false, 3, 2, "ideas");
+        let titles = ["Bio", "Pulka", "Museum"];
+        add_idea_hit_regions(&mut layout, 1200.0, &titles, Some("Pulka"), 3, 2);
+
+        let spans = idea_row_spans(layout.standings_top, &titles, Some("Pulka"));
+        assert_eq!(spans[1].1, IDEA_EXPANDED_ROW_HEIGHT);
+        assert_eq!(spans[2].0, spans[1].0 + IDEA_EXPANDED_ROW_HEIGHT);
+
+        for (title, (y, height)) in titles.iter().zip(&spans) {
+            assert_eq!(
+                hit_test(&layout, 600.0, y + height / 2.0),
+                Some(TouchTarget::IdeaRow {
+                    title: title.to_string(),
+                    panel_count: 3,
+                    current_index: 2,
+                })
+            );
+        }
+        let football = Some(TouchTarget::FootballPanel {
+            panel_count: 3,
+            current_index: 2,
+        });
+        assert_eq!(
+            hit_test(&layout, 600.0, layout.standings_top + 20.0),
+            football
+        );
+        let below = spans[2].0 + spans[2].1 + 10.0;
+        assert_eq!(hit_test(&layout, 600.0, below), football);
     }
 }

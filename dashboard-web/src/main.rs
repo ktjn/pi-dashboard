@@ -10,12 +10,16 @@ use dashboard_core::departures::{
     parse_sl_departures_response, parse_sl_deviations_response,
 };
 use dashboard_core::flat::{
-    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, Viewport, local_civil_now,
+    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, IdeasPanelView, Viewport, local_civil_now,
     render_flat_dashboard, use_night_palette,
 };
+use dashboard_core::ideas::{
+    IDEAS_PANEL_ID, IDEAS_STALE_AFTER, IdeaBank, IdeasPanelState, IdeasStore, daily_picks,
+    day_weather, parse_sheets_batch_get,
+};
 use dashboard_core::render::{
-    StandingsRenderContext, StationHeaderMeta, StationLayoutInput, compute_dashboard_layout,
-    hit_test,
+    StandingsRenderContext, StationHeaderMeta, StationLayoutInput, add_idea_hit_regions,
+    compute_dashboard_layout, hit_test,
 };
 use dashboard_core::standings::{
     FixtureStandingsSource, STANDINGS_STALE_AFTER, StandingsBoard, StandingsPanelState,
@@ -263,6 +267,7 @@ fn refresh_fixture_weather(store: &mut WeatherSnapshotStore, observed_at: time::
                 Some(10),
                 Some(5),
             ],
+            daytime_temp_c: Some((2.0, 5.0)),
         }),
         humidity_pct: Some(82),
         observed_at,
@@ -344,6 +349,12 @@ fn refresh_fixture_standings_for_competition(
     true
 }
 
+/// A slice of the real Idébank, in the shape the Sheets API returns it.
+fn fixture_idea_bank() -> IdeaBank {
+    parse_sheets_batch_get(include_str!("../fixtures/ideas.json"))
+        .expect("ideas fixture must parse")
+}
+
 fn fixture_calendar_events(now: time::OffsetDateTime) -> Vec<CalendarEvent> {
     // "In 3 days" means 3 days from today in the board's own time zone, not
     // from a UTC day boundary - near midnight in Stockholm (UTC+1/+2) those
@@ -390,6 +401,7 @@ fn refresh_fixture_standings(board: &mut StandingsBoard, now: time::OffsetDateTi
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_panel_refetch(
     provider: &str,
     now_utc: time::OffsetDateTime,
@@ -397,6 +409,7 @@ fn apply_panel_refetch(
     departures_board: &mut DeparturesBoard,
     standings_board: &mut StandingsBoard,
     calendar_store: &mut CalendarStore,
+    ideas_store: &mut IdeasStore,
     live_poller: &mut live::Poller,
 ) -> bool {
     if live::AVAILABLE {
@@ -424,6 +437,10 @@ fn apply_panel_refetch(
     // since it needs credentials the playground never has.
     if provider == CALENDAR_PANEL_ID {
         calendar_store.record_success(fixture_calendar_events(now_utc), now_utc);
+        return true;
+    }
+    if provider == IDEAS_PANEL_ID {
+        ideas_store.record_success(fixture_idea_bank(), now_utc);
         return true;
     }
     if let Some(competition_id) = provider.strip_prefix("standings:") {
@@ -485,6 +502,7 @@ async fn main() {
 
     let all_competition_ids = [ALLSVENSKAN_ID, SERIE_A_ID];
     let mut calendar_store = CalendarStore::new();
+    let mut ideas_store = IdeasStore::new();
 
     let touch_config = TouchConfig {
         enabled: true,
@@ -534,6 +552,7 @@ async fn main() {
                     }
                     standings_board = StandingsBoard::new();
                     calendar_store = CalendarStore::new();
+                    ideas_store = IdeasStore::new();
                 }
                 DemoPhase::Fresh => {
                     if !live::AVAILABLE {
@@ -545,6 +564,7 @@ async fn main() {
                     refresh_fixture_standings(&mut standings_board, now_utc);
                     last_standings_refresh = now_utc;
                     calendar_store.record_success(fixture_calendar_events(now_utc), now_utc);
+                    ideas_store.record_success(fixture_idea_bank(), now_utc);
                 }
                 DemoPhase::Stale => {
                     if !live::AVAILABLE {
@@ -564,6 +584,10 @@ async fn main() {
                     calendar_store.record_success(
                         fixture_calendar_events(now_utc),
                         now_utc - CALENDAR_STALE_AFTER - Duration::minutes(5),
+                    );
+                    ideas_store.record_success(
+                        fixture_idea_bank(),
+                        now_utc - IDEAS_STALE_AFTER - Duration::minutes(5),
                     );
                 }
             }
@@ -637,6 +661,7 @@ async fn main() {
             .filter(|id| playground_season(id).is_none_or(|season| season.is_active_on(today)))
             .collect();
         competition_ids.push(CALENDAR_PANEL_ID);
+        competition_ids.push(IDEAS_PANEL_ID);
         let standings_rotation = StandingsRotation::new(
             competition_ids.iter().map(|id| id.to_string()).collect(),
             STANDINGS_ROTATION_INTERVAL_SECONDS,
@@ -661,6 +686,26 @@ async fn main() {
             .unwrap_or("");
         let mut standings_state = standings_board.competition_state(active_competition_id, now_utc);
         let calendar_state = calendar_store.state(now_utc);
+        let ideas_state = ideas_store.state(now_utc);
+        let (ideas_bank, ideas_stale_age) = match &ideas_state {
+            IdeasPanelState::Fresh(bank) => (Some(bank), None),
+            IdeasPanelState::Stale { bank, age } => (Some(bank), Some(*age)),
+            IdeasPanelState::Unavailable => (None, None),
+        };
+        let ideas_weather = day_weather(&weather_state, &clock);
+        let ideas_picks = ideas_bank.map(|bank| daily_picks(bank, today, &ideas_weather));
+        let idea_titles: Vec<&str> = ideas_picks
+            .iter()
+            .flatten()
+            .map(|idea| idea.title.as_str())
+            .collect();
+        let bottom_panel_is_stale = |id: &str, standings: &StandingsPanelState| {
+            if id == IDEAS_PANEL_ID {
+                ideas_stale_age.is_some()
+            } else {
+                matches!(standings, StandingsPanelState::Stale { .. })
+            }
+        };
 
         let layout_inputs: Vec<StationLayoutInput<'_>> = stations
             .iter()
@@ -676,11 +721,21 @@ async fn main() {
             matches!(weather_state, WeatherPanelState::Stale { .. }),
             &layout_inputs,
             touch_state.expanded_departure.as_deref(),
-            matches!(standings_state, StandingsPanelState::Stale { .. }),
+            bottom_panel_is_stale(active_competition_id, &standings_state),
             competition_ids.len(),
             active_competition_index,
             active_competition_id,
         );
+        if active_competition_id == IDEAS_PANEL_ID {
+            add_idea_hit_regions(
+                &mut layout,
+                screen_width,
+                &idea_titles,
+                touch_state.expanded_idea.as_deref(),
+                competition_ids.len(),
+                active_competition_index,
+            );
+        }
 
         let mut state_updated = false;
         for (tap_x, tap_y) in taps {
@@ -705,6 +760,7 @@ async fn main() {
                             &mut departures_board,
                             &mut standings_board,
                             &mut calendar_store,
+                            &mut ideas_store,
                             &mut live_poller,
                         );
                     }
@@ -743,11 +799,21 @@ async fn main() {
                 matches!(weather_state, WeatherPanelState::Stale { .. }),
                 &updated_inputs,
                 touch_state.expanded_departure.as_deref(),
-                matches!(standings_state, StandingsPanelState::Stale { .. }),
+                bottom_panel_is_stale(active_competition_id, &standings_state),
                 competition_ids.len(),
                 active_competition_index,
                 active_competition_id,
             );
+            if active_competition_id == IDEAS_PANEL_ID {
+                add_idea_hit_regions(
+                    &mut layout,
+                    screen_width,
+                    &idea_titles,
+                    touch_state.expanded_idea.as_deref(),
+                    competition_ids.len(),
+                    active_competition_index,
+                );
+            }
         }
 
         let station_meta: Vec<StationHeaderMeta<'_>> = stations
@@ -788,6 +854,12 @@ async fn main() {
                         time_zone: STOCKHOLM_TZ,
                     },
                 ),
+                ideas: (active_competition_id == IDEAS_PANEL_ID).then_some(IdeasPanelView {
+                    picks: ideas_picks.as_deref(),
+                    expanded: touch_state.expanded_idea.as_deref(),
+                    stale_age: ideas_stale_age,
+                    skipped_rows: ideas_bank.map_or(0, |bank| bank.skipped_rows),
+                }),
                 viewport,
             },
             &theme,
@@ -1066,6 +1138,7 @@ mod tests {
         let mut departures_board = DeparturesBoard::new();
         let mut standings_board = StandingsBoard::new();
         let mut calendar_store = CalendarStore::new();
+        let mut ideas_store = IdeasStore::new();
         let mut live_poller = live::Poller::new(Vec::new());
 
         refresh_fixture_weather(
@@ -1095,6 +1168,7 @@ mod tests {
             &mut departures_board,
             &mut standings_board,
             &mut calendar_store,
+            &mut ideas_store,
             &mut live_poller,
         ));
         assert!(matches!(
@@ -1113,6 +1187,7 @@ mod tests {
             &mut departures_board,
             &mut standings_board,
             &mut calendar_store,
+            &mut ideas_store,
             &mut live_poller,
         ));
         assert!(matches!(
@@ -1135,6 +1210,7 @@ mod tests {
             &mut departures_board,
             &mut standings_board,
             &mut calendar_store,
+            &mut ideas_store,
             &mut live_poller,
         ));
         assert!(matches!(
@@ -1157,6 +1233,7 @@ mod tests {
             &mut departures_board,
             &mut standings_board,
             &mut calendar_store,
+            &mut ideas_store,
             &mut live_poller,
         ));
         assert!(matches!(
@@ -1175,6 +1252,7 @@ mod tests {
             &mut departures_board,
             &mut standings_board,
             &mut calendar_store,
+            &mut ideas_store,
             &mut live_poller,
         ));
         assert!(matches!(
@@ -1190,6 +1268,7 @@ mod tests {
             &mut departures_board,
             &mut standings_board,
             &mut calendar_store,
+            &mut ideas_store,
             &mut live_poller,
         ));
         assert!(matches!(
@@ -1204,7 +1283,38 @@ mod tests {
             &mut departures_board,
             &mut standings_board,
             &mut calendar_store,
+            &mut ideas_store,
             &mut live_poller,
         ));
+    }
+
+    #[test]
+    fn the_ideas_fixture_parses_and_yields_three_picks_every_day_of_the_year() {
+        let bank = fixture_idea_bank();
+        assert!(bank.ideas.len() >= 30);
+        assert_eq!(bank.skipped_rows, 0);
+        let mut day = Date::new(2026, 1, 1).expect("valid date");
+        for _ in 0..365 {
+            let picks = daily_picks(&bank, day, &Default::default());
+            assert_eq!(picks.len(), 3, "{day}");
+            day = day.tomorrow().expect("next day");
+        }
+    }
+
+    #[test]
+    fn the_ideas_panel_refetch_reloads_the_fixture() {
+        let now = time::macros::datetime!(2026-12-20 12:00:00 UTC);
+        let mut ideas_store = IdeasStore::new();
+        assert!(apply_panel_refetch(
+            IDEAS_PANEL_ID,
+            now,
+            &mut WeatherSnapshotStore::new(),
+            &mut DeparturesBoard::new(),
+            &mut StandingsBoard::new(),
+            &mut CalendarStore::new(),
+            &mut ideas_store,
+            &mut live::Poller::new(Vec::new()),
+        ));
+        assert!(matches!(ideas_store.state(now), IdeasPanelState::Fresh(_)));
     }
 }

@@ -70,6 +70,14 @@ end = "23:00"
 # calendar_id = "<id>@group.calendar.google.com"
 # credential_ref = "GOOGLE_SERVICE_ACCOUNT"
 
+# Shared Google Sheet with activity ideas ("Idébank – saker att göra"),
+# shown as "Idéer idag" next to the league tables. Share the sheet with the
+# same service account's email as Viewer and uncomment. Uses the
+# spreadsheets.readonly scope.
+# [ideas]
+# spreadsheet_id = "1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w"
+# credential_ref = "GOOGLE_SERVICE_ACCOUNT"
+
 [panel_rotation]
 interval_seconds = 15
 panels = ["football"]

@@ -72,7 +72,16 @@ pub struct DayRain {
     /// Precipitation probability per local hour of `date` (index = hour of
     /// day); `None` for an hour the response had no usable value for.
     pub hourly_pct: [Option<u8>; 24],
+    /// Lowest and highest hourly 2 m temperature over the local daytime
+    /// hours ([`DAYTIME_HOURS`]) of `date`; `None` when none of those hours
+    /// had a value.
+    pub daytime_temp_c: Option<(f64, f64)>,
 }
+
+/// Local hours (inclusive) whose temperatures make up
+/// [`DayRain::daytime_temp_c`]: when a day's activities happen, so a cold
+/// night does not rule out a mild afternoon.
+pub const DAYTIME_HOURS: std::ops::RangeInclusive<u8> = 10..=18;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WeatherReading {
@@ -203,6 +212,10 @@ pub struct WeatherCacheSnapshot {
     pub precip_kind: PrecipKind,
     #[serde(default)]
     pub day_rain_kind: PrecipKind,
+    #[serde(default)]
+    pub day_temp_min_c: Option<f64>,
+    #[serde(default)]
+    pub day_temp_max_c: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -249,6 +262,14 @@ impl WeatherSnapshotStore {
             day_rain_kind: reading
                 .day_rain
                 .map_or_else(PrecipKind::default, |day| day.kind),
+            day_temp_min_c: reading
+                .day_rain
+                .and_then(|day| day.daytime_temp_c)
+                .map(|(min, _)| min),
+            day_temp_max_c: reading
+                .day_rain
+                .and_then(|day| day.daytime_temp_c)
+                .map(|(_, max)| max),
         })
     }
 
@@ -263,6 +284,7 @@ impl WeatherSnapshotStore {
                         max_probability_pct,
                         kind: snapshot.day_rain_kind,
                         hourly_pct: snapshot.day_rain_hourly_pct,
+                        daytime_temp_c: snapshot.day_temp_min_c.zip(snapshot.day_temp_max_c),
                     })
                 });
             self.last_successful = Some(WeatherReading {
@@ -421,6 +443,28 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
     // Probability-weighted vote over today's precipitating hours, so a
     // likely snowy afternoon outweighs an unlikely wet morning.
     let (mut rain_weight, mut snow_weight) = (0u32, 0u32);
+    let mut daytime_temp_c: Option<(f64, f64)> = None;
+    for (index, time) in parsed.hourly.time.iter().enumerate() {
+        let Ok(local) = parse_open_meteo_local(time) else {
+            continue;
+        };
+        if local.date() != today || !DAYTIME_HOURS.contains(&local.hour()) {
+            continue;
+        }
+        if let Some(temp) = parsed
+            .hourly
+            .temperature_2m
+            .get(index)
+            .copied()
+            .flatten()
+            .filter(|temp| temp.is_finite())
+        {
+            daytime_temp_c = Some(match daytime_temp_c {
+                Some((min, max)) => (min.min(temp), max.max(temp)),
+                None => (temp, temp),
+            });
+        }
+    }
     for (index, (time, probability)) in parsed
         .hourly
         .time
@@ -466,6 +510,7 @@ pub fn parse_open_meteo_response(json: &str) -> Result<WeatherReading, WeatherFe
                     max_probability_pct: pct,
                     kind: today_kind,
                     hourly_pct: today_hourly_pct,
+                    daytime_temp_c,
                 })
             })
     });

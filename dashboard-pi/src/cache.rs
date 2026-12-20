@@ -1,6 +1,7 @@
 use crate::atomic_fs;
 use dashboard_core::calendar::CalendarCacheSnapshot;
 use dashboard_core::departures::DeparturesCacheSnapshot;
+use dashboard_core::ideas::IdeasCacheSnapshot;
 use dashboard_core::standings::StandingsCacheSnapshot;
 use dashboard_core::weather::WeatherCacheSnapshot;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,9 @@ pub struct DashboardCache {
     /// Absent in caches written before the calendar panel existed.
     #[serde(default)]
     pub calendar: CalendarCacheSnapshot,
+    /// Absent in caches written before the ideas panel existed.
+    #[serde(default)]
+    pub ideas: IdeasCacheSnapshot,
 }
 
 pub fn save_cache_atomic(path: &Path, cache: &DashboardCache) -> io::Result<()> {
@@ -175,6 +179,7 @@ mod tests {
             departures: departures.export_snapshot(),
             standings: standings.export_snapshot(),
             calendar: calendar.export_snapshot(),
+            ideas: Default::default(),
         };
 
         save_cache_atomic(&path, &original).expect("cache save must succeed");
@@ -194,13 +199,16 @@ mod tests {
             departures: departures.export_snapshot(),
             standings: standings.export_snapshot(),
             calendar: Default::default(),
+            ideas: Default::default(),
         };
         let mut json: serde_json::Value = serde_json::to_value(&cache).expect("serializes");
         json.as_object_mut().expect("object").remove("calendar");
+        json.as_object_mut().expect("object").remove("ideas");
         std::fs::write(&path, serde_json::to_vec(&json).expect("serializes")).expect("writes");
 
         let loaded = load_cache(&path).expect("legacy cache must load");
         assert_eq!(loaded.calendar, Default::default());
+        assert_eq!(loaded.ideas, Default::default());
 
         let _ = std::fs::remove_file(&path);
     }
@@ -216,6 +224,7 @@ mod tests {
             departures: departures.export_snapshot(),
             standings: standings.export_snapshot(),
             calendar: calendar.export_snapshot(),
+            ideas: Default::default(),
         };
         save_cache_atomic(&path, &cache).expect("cache save must succeed");
 

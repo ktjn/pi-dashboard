@@ -65,6 +65,15 @@ Depends on: Phase 3.
 
 Exit criteria: events of a shared test calendar appear in the panel and in `status`; revoking the credential leaves the last events visible and marked stale.
 
+## Phase 4b — Ideas panel (PI-14)
+Depends on: Phase 4 (service-account auth, rotation slot).
+
+1. Shared service-account token flow (`dashboard-pi/src/google_auth.rs`) used by both the calendar and a Sheets `values:batchGet` client.
+2. Parse the Idébank tabs by header name, pick three ideas per local date from season, date window, weekday, snow/ice conditions, last-done and the day's rain peak and 10–18 temperature range; cache the last sheet.
+3. Ideas panel in the rotation; tapping a pick shows its details and pauses the rotation.
+
+Exit criteria: with the sheet shared with the service account, the panel shows three ideas that match the day's forecast and the same three all day; revoking access leaves them visible and marked stale; `status` reports `ideas=`.
+
 ## Phase 5 — Remote control & status (PI-08)
 Depends on: Phase 3 (state machine + override file already exist), Phase 1 (HTTP server scaffolding can start earlier in parallel if useful, but wiring to real state needs Phase 3).
 

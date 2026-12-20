@@ -8,6 +8,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use dashboard_core::calendar::CalendarPanelState;
 use dashboard_core::departures::DeparturesPanelState;
+use dashboard_core::ideas::IdeasPanelState;
 use dashboard_core::schedule::{
     DisplayState, OverridePower, OverrideState, active_override_power, is_within_display_window,
     next_window_boundary, reconcile, resolved_power,
@@ -164,6 +165,8 @@ pub struct RemoteControlState {
     pub standings_board: Arc<Mutex<dashboard_core::standings::StandingsBoard>>,
     /// `None` when no calendar is configured.
     pub calendar_store: Option<Arc<Mutex<dashboard_core::calendar::CalendarStore>>>,
+    /// `None` when no ideas sheet is configured.
+    pub ideas_store: Option<Arc<Mutex<dashboard_core::ideas::IdeasStore>>>,
     pub started_at: Instant,
 }
 
@@ -480,6 +483,17 @@ fn build_status_report(
             matches!(calendar, CalendarPanelState::Stale { .. }),
         ));
     }
+    if let Some(store) = &state.ideas_store {
+        let ideas = store
+            .lock()
+            .expect("ideas store mutex poisoned")
+            .state(now_utc);
+        labels.push(panel_freshness_label(
+            "ideas",
+            matches!(ideas, IdeasPanelState::Fresh(_)),
+            matches!(ideas, IdeasPanelState::Stale { .. }),
+        ));
+    }
     let panel_freshness = labels.join(",");
 
     StatusReport {
@@ -559,6 +573,7 @@ mod tests {
             departures_board: Arc::new(Mutex::new(DeparturesBoard::new())),
             standings_board: Arc::new(Mutex::new(StandingsBoard::new())),
             calendar_store: None,
+            ideas_store: None,
             started_at: Instant::now(),
         }
     }
@@ -1005,6 +1020,28 @@ mod tests {
         let report: StatusReport =
             serde_json::from_slice(&bytes).expect("response must be a valid status-report");
         assert!(report.panel_freshness.contains("calendar=unavailable"));
+        assert!(!report.panel_freshness.contains("ideas="));
+    }
+
+    #[tokio::test]
+    async fn status_reports_ideas_freshness_only_when_an_ideas_sheet_is_configured() {
+        let override_path = unique_override_path("status-ideas");
+        let mut state = test_state(override_path, "secret-token");
+        state.ideas_store = Some(Arc::new(Mutex::new(
+            dashboard_core::ideas::IdeasStore::new(),
+        )));
+        let router = remote_control_router(state);
+        let request = Request::builder()
+            .method("GET")
+            .uri("/status")
+            .header("authorization", "Bearer secret-token")
+            .body(Body::empty())
+            .expect("request must build");
+        let response = router.oneshot(request).await.expect("router must respond");
+        let bytes = body_bytes(response).await;
+        let report: StatusReport =
+            serde_json::from_slice(&bytes).expect("response must be a valid status-report");
+        assert!(report.panel_freshness.contains("ideas=unavailable"));
     }
 
     #[tokio::test]
