@@ -1,0 +1,11 @@
+[Unit]
+Description=Check GitHub for a new Pi Dashboard release every 30 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=30min
+RandomizedDelaySec=2min
+Unit=pi-dashboard-update.service
+
+[Install]
+WantedBy=timers.target

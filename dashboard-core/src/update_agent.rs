@@ -40,6 +40,11 @@ impl UpdateAgentState {
 pub enum UpdateAgentStatus {
     Idle,
     Staged,
+    /// The candidate has been swapped in and the dashboard restarted, but
+    /// its health check has not resolved yet. Persisted before the restart
+    /// so an agent interrupted mid-activation (power loss, killed run)
+    /// resumes the health check instead of trusting an unverified version.
+    Activating,
     RolledBack,
 }
 
@@ -159,34 +164,18 @@ fn normalize_version(version: &str) -> &str {
     version.strip_prefix('v').unwrap_or(version)
 }
 
-fn same_version(left: &str, right: &str) -> bool {
+/// Compares release versions ignoring an optional leading `v`, so the tag
+/// `v0.2.0` and a version stamped as `0.2.0` are the same release.
+pub fn same_version(left: &str, right: &str) -> bool {
     normalize_version(left) == normalize_version(right)
 }
 
-/// `None` if `version` isn't a plain `MAJOR.MINOR.PATCH` (optionally
-/// `v`-prefixed) string -- the only shape `ci.yml`'s tags actually use.
-fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = normalize_version(version).split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
-}
-
-/// True only when both parse as semver and `candidate` is strictly greater.
-/// If either fails to parse, this can't rule a downgrade out, so it
-/// returns `false` (not a confirmed downgrade) rather than erring on a
-/// version format this project doesn't actually use.
-fn is_confirmed_downgrade(candidate: &str, current: &str) -> bool {
-    match (parse_semver(candidate), parse_semver(current)) {
-        (Some(candidate), Some(current)) => candidate < current,
-        _ => false,
-    }
-}
-
+/// The agent follows GitHub's "latest" release exactly rather than only
+/// moving forward: deleting a bad release (or marking an older one latest)
+/// on GitHub rolls the Pi back to it on the next poll. Any release whose
+/// version differs from the running one is therefore a candidate,
+/// including an older one, unless it is the candidate that is already
+/// staged, being activated, or that failed its health check.
 pub fn evaluate_candidate(
     state: &UpdateAgentState,
     release: ReleaseAssets,
@@ -202,16 +191,13 @@ pub fn evaluate_candidate(
     // "latest" retargeted) to something older than what's already
     // running. Without this, that would be staged and activated as if it
     // were a legitimate update.
-    if is_confirmed_downgrade(&release.version, &state.current_version) {
-        return (next, PollEffect::NoAction);
-    }
     let same_as_candidate = state
         .candidate_version
         .as_deref()
         .is_some_and(|candidate| same_version(candidate, &release.version));
     if matches!(
         state.status,
-        UpdateAgentStatus::RolledBack | UpdateAgentStatus::Staged
+        UpdateAgentStatus::RolledBack | UpdateAgentStatus::Staged | UpdateAgentStatus::Activating
     ) && same_as_candidate
     {
         return (next, PollEffect::NoAction);
@@ -291,6 +277,17 @@ pub fn decide_activation(state: &UpdateAgentState, schedule_awake: bool) -> Acti
     } else {
         ActivationDecision::DeferUntilWake
     }
+}
+
+/// Marks a staged candidate as swapped in and awaiting its health check.
+/// Only a `Staged` candidate can begin activation; any other state is
+/// returned unchanged.
+pub fn begin_activation(state: &UpdateAgentState) -> UpdateAgentState {
+    let mut next = state.clone();
+    if state.status == UpdateAgentStatus::Staged {
+        next.status = UpdateAgentStatus::Activating;
+    }
+    next
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

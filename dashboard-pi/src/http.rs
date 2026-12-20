@@ -15,6 +15,16 @@ pub const MAX_API_RESPONSE_BYTES: u64 = 1024 * 1024;
 /// Reads at most `max_bytes` of UTF-8 text from `reader`. Errs (rather than
 /// silently truncating) if the body is larger, malformed as UTF-8, or the
 /// underlying read fails.
+/// Installs rustls' ring crypto provider for the process. rustls 0.23.48
+/// deprecated it for lacking post-quantum key exchange; moving to aws-lc-rs
+/// is a separate change (it needs a C/CMake toolchain in the cross image).
+#[allow(deprecated)]
+pub fn install_ring_crypto_provider() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("failed to install rustls ring crypto provider");
+}
+
 pub fn read_bounded_text(reader: impl Read, max_bytes: u64) -> Result<String, String> {
     let mut bytes = Vec::new();
     let limit = max_bytes.saturating_add(1);

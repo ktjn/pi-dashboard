@@ -1,0 +1,4 @@
+# Passes the release tag into the cross build container so `dashboard-pi`'s
+# `option_env!("PI_DASHBOARD_VERSION")` stamps it into the binaries.
+[build.env]
+passthrough = ["PI_DASHBOARD_VERSION"]

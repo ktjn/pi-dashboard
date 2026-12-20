@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pi Dashboard
+Comment=Starts the dashboard's systemd user service when the desktop session starts
+# labwc does not necessarily reach graphical-session.target, so the
+# session's XDG autostart starts the unit explicitly.
+Exec=systemctl --user start pi-dashboard.service pi-dashboard-power.timer
+Terminal=false
+NoDisplay=true

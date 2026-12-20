@@ -270,6 +270,14 @@ pub struct IdeasPanelView<'a> {
     pub skipped_rows: usize,
 }
 
+/// The running version, shown small in the daylight strip; `warn` when the
+/// last update was rolled back and the text says so.
+#[derive(Debug, Clone, Copy)]
+pub struct VersionLabel<'a> {
+    pub text: &'a str,
+    pub warn: bool,
+}
+
 pub struct FlatDashboardFrame<'a> {
     pub clock: &'a LocalClock,
     pub weather: &'a WeatherPanelState,
@@ -285,6 +293,7 @@ pub struct FlatDashboardFrame<'a> {
     pub calendar: Option<CalendarPanelView<'a>>,
     /// When set, the rotating bottom panel shows today's ideas.
     pub ideas: Option<IdeasPanelView<'a>>,
+    pub version: Option<VersionLabel<'a>>,
     pub viewport: Viewport,
 }
 
@@ -311,6 +320,9 @@ pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
             colors,
             theme,
         );
+    }
+    if let Some(version) = frame.version {
+        draw_version_label(version, frame.layout.daylight_top, screen_w, colors, theme);
     }
     if let Some(standings) = &frame.standings {
         match (&frame.calendar, &frame.ideas) {
@@ -952,6 +964,34 @@ fn draw_secondary_row(
         let x = dest_x + text_width(&destination, theme.sans, 38) + 24.0;
         draw_text(&following, x, mid + 11.0, theme.sans, 30, colors.muted);
     }
+}
+
+/// Centered under the daylight bar, between the sunrise and sunset labels:
+/// readable up close, quiet from across the room.
+fn draw_version_label(
+    version: VersionLabel<'_>,
+    daylight_top: f32,
+    screen_w: f32,
+    colors: &GlancePalette,
+    theme: &Theme,
+) {
+    let size = 22;
+    let max_width = screen_w / 2.0;
+    let text = fit_text(version.text, max_width, theme.sans, size);
+    let width = text_width(&text, theme.sans, size);
+    let color = if version.warn {
+        colors.warn
+    } else {
+        colors.muted
+    };
+    draw_text(
+        &text,
+        (screen_w - width) / 2.0,
+        daylight_top + 120.0,
+        theme.sans,
+        size,
+        color,
+    );
 }
 
 fn draw_daylight(

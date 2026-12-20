@@ -1,7 +1,7 @@
 use dashboard_core::update_agent::{
     ActivationDecision, DigestOutcome, HealthCheckEffect, PollEffect, ReleaseAssets,
-    UpdateAgentState, UpdateAgentStatus, apply_health_check_result, decide_activation,
-    evaluate_candidate, parse_github_latest_release, parse_sha256sum_digest,
+    UpdateAgentState, UpdateAgentStatus, apply_health_check_result, begin_activation,
+    decide_activation, evaluate_candidate, parse_github_latest_release, parse_sha256sum_digest,
 };
 use time::macros::datetime;
 
@@ -287,19 +287,43 @@ fn a_failing_health_check_rolls_back_to_the_last_known_good_version() {
 }
 
 #[test]
-fn evaluate_candidate_refuses_a_confirmed_downgrade() {
+fn an_older_latest_release_is_a_candidate_so_deleting_a_bad_release_rolls_back() {
     let now = datetime!(2026-11-27 10:00:00 UTC);
     let state = UpdateAgentState::starting_at("v2.0.0");
 
     let (next, effect) = evaluate_candidate(&state, release("v1.9.0"), now);
-    assert_eq!(effect, PollEffect::NoAction);
-    assert_eq!(next.candidate_version, None);
+    assert!(matches!(
+        effect,
+        PollEffect::DownloadRequested { ref version, .. } if version == "v1.9.0"
+    ));
+    assert_eq!(next.candidate_version.as_deref(), Some("v1.9.0"));
+}
 
-    // A non-semver tag can't be confirmed as older, so it's still treated
-    // as a candidate (the existing, lenient behavior for a version shape
-    // this project doesn't actually produce).
-    let (_, effect) = evaluate_candidate(&state, release("nightly"), now);
-    assert_ne!(effect, PollEffect::NoAction);
+#[test]
+fn an_activating_candidate_is_not_redownloaded() {
+    let now = datetime!(2026-11-27 10:00:00 UTC);
+    let staged = UpdateAgentState {
+        candidate_version: Some("v1.1.0".to_string()),
+        candidate_digest: Some("a".repeat(64)),
+        status: UpdateAgentStatus::Staged,
+        ..UpdateAgentState::starting_at("v1.0.0")
+    };
+    let activating = begin_activation(&staged);
+    assert_eq!(activating.status, UpdateAgentStatus::Activating);
+    assert_eq!(
+        decide_activation(&activating, true),
+        ActivationDecision::NotReady
+    );
+
+    let (next, effect) = evaluate_candidate(&activating, release("v1.1.0"), now);
+    assert_eq!(effect, PollEffect::NoAction);
+    assert_eq!(next.status, UpdateAgentStatus::Activating);
+}
+
+#[test]
+fn begin_activation_leaves_a_state_without_a_staged_candidate_unchanged() {
+    let idle = UpdateAgentState::starting_at("v1.0.0");
+    assert_eq!(begin_activation(&idle), idle);
 }
 
 #[test]
