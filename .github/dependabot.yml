@@ -4,13 +4,25 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
 
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      cargo:
+        patterns:
+          - "*"
 
   - package-ecosystem: "pip"
     directory: "/system-spec/reference-implementation"
     schedule:
       interval: "weekly"
+    groups:
+      pip:
+        patterns:
+          - "*"
