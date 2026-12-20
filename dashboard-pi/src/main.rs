@@ -10,8 +10,8 @@ use dashboard_core::departures::{
     RawDeparture, RawDeviation, parse_sl_departures_response, parse_sl_deviations_response,
 };
 use dashboard_core::flat::{
-    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, IdeasPanelView, Viewport, local_civil_now,
-    render_flat_dashboard, use_night_palette,
+    CalendarPanelView, DESIGN_WIDTH, FlatDashboardFrame, IdeasPanelView, VersionLabel, Viewport,
+    local_civil_now, render_flat_dashboard, use_night_palette,
 };
 use dashboard_core::ideas::{
     IDEAS_PANEL_ID, IdeasPanelState, IdeasSource, IdeasStore, daily_picks, day_weather,
@@ -35,11 +35,6 @@ use dashboard_core::touch::{
     DisplayContext, TouchConfig, TouchEffect, TouchMode, TouchState, TouchTarget, apply_touch,
     revert_idle,
 };
-use dashboard_core::update_agent::{
-    ActivationDecision, DigestOutcome, PollEffect, ReleaseAssets, UpdateAgentState,
-    decide_activation, evaluate_candidate, parse_github_latest_release, parse_sha256sum_digest,
-    stage_if_digest_matches,
-};
 use dashboard_core::weather::{
     WeatherFetchError, WeatherPanelState, WeatherReading, WeatherSnapshotStore, WeatherSource,
     parse_open_meteo_response,
@@ -49,7 +44,9 @@ use dashboard_pi::google_sheets::{GoogleSheetsIdeasSource, IDEAS_POLL_INTERVAL};
 use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, percent_encode_path_segment, read_bounded_text};
 use dashboard_pi::ical::{CALENDAR_POLL_INTERVAL, IcalCalendarSource};
 use dashboard_pi::power::WakeSignal;
-use dashboard_pi::{atomic_fs, cache, power, remote_control, update_agent};
+use dashboard_pi::update_agent::read_persisted_state;
+use dashboard_pi::version::VERSION;
+use dashboard_pi::{atomic_fs, cache, power, remote_control};
 use jiff::civil::Date;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -81,12 +78,10 @@ const DEFAULT_DASHBOARD_CACHE_PATH: &str = "dashboard-cache.json";
 const REMOTE_CONTROL_TOKEN_ENV_VAR: &str = "REMOTE_CONTROL_TOKEN";
 const REMOTE_CONTROL_BIND_ADDRESS_ENV_VAR: &str = "REMOTE_CONTROL_BIND_ADDRESS";
 const REMOTE_CONTROL_BIND_ADDRESS_DEFAULT: &str = "0.0.0.0:8080";
-const UPDATE_AGENT_POLL_INTERVAL: StdDuration = StdDuration::from_secs(30 * 60);
-const UPDATE_AGENT_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(30);
-const UPDATE_AGENT_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/ktjn/pi-dashboard/releases/latest";
-const STAGED_VERSION_FILE_PATH: &str = "staged-version.txt";
-const STAGING_DIR_PATH: &str = "staging";
+const HEALTH_FILE_PATH_ENV_VAR: &str = "HEALTH_FILE_PATH";
+const DEFAULT_HEALTH_FILE_PATH: &str = "health.txt";
+const UPDATE_STATE_PATH_ENV_VAR: &str = "UPDATE_STATE_PATH";
+const DEFAULT_UPDATE_STATE_PATH: &str = "update-state.json";
 
 #[derive(Clone)]
 struct CachePersister {
@@ -332,6 +327,17 @@ impl WeatherSource for OpenMeteoWeatherSource {
     }
 }
 
+/// Tells the update agent this build started and presented a frame, by
+/// writing its version to the health file the agent waits for.
+fn report_first_frame(health_path: &Path) {
+    if let Err(error) = atomic_fs::write_bytes_atomic(health_path, VERSION.as_bytes()) {
+        eprintln!(
+            "could not write health file {}: {error}",
+            health_path.display()
+        );
+    }
+}
+
 fn spawn_weather_refresh_thread(
     mut source: OpenMeteoWeatherSource,
     store: Arc<Mutex<WeatherSnapshotStore>>,
@@ -351,169 +357,6 @@ fn spawn_weather_refresh_thread(
                 Err(error) => eprintln!("weather fetch failed: {error}"),
             }
             wake_signal.wait_timeout(WEATHER_REFRESH_INTERVAL);
-        }
-    });
-}
-
-/// Activates an already-staged candidate if the schedule says awake and it
-/// hasn't already been handed off. Deliberately independent of whether a
-/// GitHub poll for a *new* release just happened or succeeded: a candidate
-/// staged on an earlier, successful poll must still be able to activate on
-/// wake even if GitHub is unreachable on this particular cycle.
-fn try_activate_staged_candidate(
-    state: &UpdateAgentState,
-    handed_off_version: &mut Option<String>,
-    schedule_awake: bool,
-    staged_version_path: &Path,
-) {
-    if decide_activation(state, schedule_awake) == ActivationDecision::ActivateNow
-        && let Some(version) = state.candidate_version.as_deref()
-        && handed_off_version.as_deref() != Some(version)
-    {
-        match atomic_fs::write_bytes_atomic(staged_version_path, version.as_bytes()) {
-            Ok(()) => {
-                *handed_off_version = Some(version.to_string());
-                eprintln!("update agent: staged {version} for activation");
-            }
-            Err(error) => eprintln!("update agent: failed to write staged-version file: {error}"),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_update_release<F>(
-    state: &UpdateAgentState,
-    handed_off_version: &mut Option<String>,
-    release: ReleaseAssets,
-    now_utc: OffsetDateTime,
-    schedule_awake: bool,
-    staging_dir: &Path,
-    staged_version_path: &Path,
-    mut fetch_release_artifacts: F,
-) -> Result<UpdateAgentState, String>
-where
-    F: FnMut(&str, &str) -> Result<(String, Vec<u8>), String>,
-{
-    let (mut next, effect) = evaluate_candidate(state, release, now_utc);
-    if let PollEffect::DownloadRequested {
-        bundle_url,
-        digest_url,
-        ..
-    } = effect
-    {
-        let (published_digest, bundle_bytes) = fetch_release_artifacts(&digest_url, &bundle_url)?;
-        let downloaded_digest = update_agent::sha256_hex(&bundle_bytes);
-
-        let (staged, outcome) =
-            stage_if_digest_matches(&next, &published_digest, &downloaded_digest);
-        next = staged;
-        if outcome == DigestOutcome::Mismatch {
-            eprintln!("update agent: digest mismatch for candidate, dropping it");
-            return Ok(next);
-        }
-
-        if let Some(version) = next.candidate_version.as_deref() {
-            update_agent::stage_bundle_atomic(staging_dir, version, &bundle_bytes)
-                .map_err(|error| error.to_string())?;
-        }
-        *handed_off_version = None;
-    }
-
-    try_activate_staged_candidate(
-        &next,
-        handed_off_version,
-        schedule_awake,
-        staged_version_path,
-    );
-    Ok(next)
-}
-
-fn poll_update_agent_once(
-    client: &reqwest::blocking::Client,
-    state: &UpdateAgentState,
-    handed_off_version: &mut Option<String>,
-    schedule_awake: bool,
-) -> Result<UpdateAgentState, String> {
-    let latest_release_response = client
-        .get(UPDATE_AGENT_LATEST_RELEASE_URL)
-        .header("User-Agent", "pi-dashboard-update-agent")
-        .send()
-        .map_err(|error| error.to_string())?
-        .error_for_status()
-        .map_err(|error| error.to_string())?;
-    let latest_release_json = read_bounded_text(latest_release_response, MAX_API_RESPONSE_BYTES)?;
-    let release =
-        parse_github_latest_release(&latest_release_json).map_err(|error| error.to_string())?;
-
-    process_update_release(
-        state,
-        handed_off_version,
-        release,
-        OffsetDateTime::now_utc(),
-        schedule_awake,
-        Path::new(STAGING_DIR_PATH),
-        Path::new(STAGED_VERSION_FILE_PATH),
-        |digest_url, bundle_url| {
-            let digest_response = client
-                .get(digest_url)
-                .header("User-Agent", "pi-dashboard-update-agent")
-                .send()
-                .map_err(|error| error.to_string())?
-                .error_for_status()
-                .map_err(|error| error.to_string())?;
-            let published_digest_raw = read_bounded_text(digest_response, MAX_API_RESPONSE_BYTES)?;
-            let published_digest =
-                parse_sha256sum_digest(&published_digest_raw).map_err(|error| error.to_string())?;
-
-            let bundle_response = client
-                .get(bundle_url)
-                .header("User-Agent", "pi-dashboard-update-agent")
-                .send()
-                .map_err(|error| error.to_string())?
-                .error_for_status()
-                .map_err(|error| error.to_string())?;
-            let bundle_bytes =
-                update_agent::read_bounded_bytes(bundle_response, update_agent::MAX_BUNDLE_BYTES)
-                    .map_err(|error| error.to_string())?;
-            Ok((published_digest, bundle_bytes))
-        },
-    )
-}
-
-fn spawn_update_agent_thread(
-    time_zone: String,
-    display_windows: Vec<dashboard_core::board_config::DisplayWindow>,
-) {
-    std::thread::spawn(move || {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(UPDATE_AGENT_HTTP_TIMEOUT)
-            .build()
-            .expect("reqwest client must build");
-        let mut state = UpdateAgentState::starting_at(env!("CARGO_PKG_VERSION"));
-        let mut handed_off_version: Option<String> = None;
-        loop {
-            let now_utc = OffsetDateTime::now_utc();
-            let schedule_awake =
-                is_within_display_window(&display_windows, &time_zone, now_utc).unwrap_or(true);
-            match poll_update_agent_once(&client, &state, &mut handed_off_version, schedule_awake) {
-                Ok(next) => state = next,
-                Err(error) => {
-                    eprintln!("update agent: poll failed: {error}");
-                    // The poll itself (fetching the latest release from
-                    // GitHub) failed, but a candidate staged on an earlier,
-                    // successful poll must still be able to activate on
-                    // wake -- it shouldn't wait out another full poll
-                    // interval just because GitHub happened to be
-                    // unreachable this cycle.
-                    try_activate_staged_candidate(
-                        &state,
-                        &mut handed_off_version,
-                        schedule_awake,
-                        Path::new(STAGED_VERSION_FILE_PATH),
-                    );
-                }
-            }
-            std::thread::sleep(UPDATE_AGENT_POLL_INTERVAL);
         }
     });
 }
@@ -937,9 +780,7 @@ fn window_conf() -> macroquad::window::Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("failed to install rustls ring crypto provider");
+    dashboard_pi::http::install_ring_crypto_provider();
 
     let board_config_path = power::env_path(BOARD_CONFIG_PATH_ENV_VAR, DEFAULT_BOARD_CONFIG_PATH);
     let override_path = Arc::new(power::env_path(
@@ -1079,11 +920,6 @@ async fn main() {
         cache_persister,
     );
 
-    spawn_update_agent_thread(
-        board_config.time_zone.clone(),
-        board_config.display_windows.clone(),
-    );
-
     let rotation_interval_seconds = board_config
         .panel_rotation
         .as_ref()
@@ -1139,7 +975,25 @@ async fn main() {
     let mut daylight_date: Option<Date> = None;
     let mut daylight = None;
 
+    let health_path = power::env_path(HEALTH_FILE_PATH_ENV_VAR, DEFAULT_HEALTH_FILE_PATH);
+    let rollback_notice = read_persisted_state(&power::env_path(
+        UPDATE_STATE_PATH_ENV_VAR,
+        DEFAULT_UPDATE_STATE_PATH,
+    ))
+    .and_then(|state| state.rollback_notice());
+    let version_text = match &rollback_notice {
+        Some(notice) => format!("{VERSION} · {notice}"),
+        None => VERSION.to_string(),
+    };
+    let mut presented_frames: u64 = 0;
+
     loop {
+        // The update agent's health check: written once the first frame
+        // has been presented (the previous iteration's next_frame returned).
+        if presented_frames == 1 {
+            report_first_frame(&health_path);
+        }
+        presented_frames = presented_frames.saturating_add(1);
         let now_utc = OffsetDateTime::now_utc();
         let mut frame_taps = collect_frame_taps();
 
@@ -1453,6 +1307,10 @@ async fn main() {
                                 skipped_rows: ideas_bank.map_or(0, |bank| bank.skipped_rows),
                             },
                         ),
+                        version: Some(VersionLabel {
+                            text: &version_text,
+                            warn: rollback_notice.is_some(),
+                        }),
                         viewport,
                     },
                     &theme,
@@ -1673,146 +1531,6 @@ mod tests {
 
         assert!(h1.join().expect("thread must not panic"));
         assert!(h2.join().expect("thread must not panic"));
-    }
-
-    #[test]
-    fn deferred_staged_candidate_activates_when_standby_ends_without_redownload() {
-        let test_dir = std::env::temp_dir().join(format!(
-            "pi-dashboard-update-deferred-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&test_dir);
-        let staging_dir = test_dir.join("staging");
-        let staged_version_path = test_dir.join("staged-version.txt");
-
-        let bundle_bytes = b"release-v2-archive-bytes".to_vec();
-        let digest = update_agent::sha256_hex(&bundle_bytes);
-        let release = ReleaseAssets {
-            version: "v2.0.0".to_string(),
-            bundle_url: "https://example.invalid/v2.0.0.tar.gz".to_string(),
-            digest_url: "https://example.invalid/v2.0.0.tar.gz.sha256".to_string(),
-        };
-        let now = OffsetDateTime::from_unix_timestamp(1_795_600_800).expect("valid timestamp");
-
-        let state = UpdateAgentState::starting_at("0.1.0");
-        let mut handed_off_version = None;
-        let mut download_calls = 0usize;
-
-        let staged_during_standby = process_update_release(
-            &state,
-            &mut handed_off_version,
-            release.clone(),
-            now,
-            false,
-            &staging_dir,
-            &staged_version_path,
-            |_, _| {
-                download_calls += 1;
-                Ok((digest.clone(), bundle_bytes.clone()))
-            },
-        )
-        .expect("staging during standby must succeed");
-
-        assert_eq!(download_calls, 1);
-        assert_eq!(
-            staged_during_standby.status,
-            dashboard_core::update_agent::UpdateAgentStatus::Staged
-        );
-        assert!(!staged_version_path.exists());
-        assert_eq!(handed_off_version, None);
-
-        let activated_after_wake = process_update_release(
-            &staged_during_standby,
-            &mut handed_off_version,
-            release.clone(),
-            now + time::Duration::minutes(30),
-            true,
-            &staging_dir,
-            &staged_version_path,
-            |_, _| {
-                download_calls += 1;
-                Ok((digest.clone(), bundle_bytes.clone()))
-            },
-        )
-        .expect("deferred activation after wake must succeed");
-
-        assert_eq!(download_calls, 1);
-        assert_eq!(
-            std::fs::read_to_string(&staged_version_path).expect("staged version file must exist"),
-            "v2.0.0"
-        );
-        assert_eq!(handed_off_version.as_deref(), Some("v2.0.0"));
-
-        std::fs::remove_file(&staged_version_path).expect("cleanup must succeed");
-        let _ = process_update_release(
-            &activated_after_wake,
-            &mut handed_off_version,
-            release,
-            now + time::Duration::minutes(60),
-            true,
-            &staging_dir,
-            &staged_version_path,
-            |_, _| {
-                download_calls += 1;
-                Ok((digest.clone(), bundle_bytes.clone()))
-            },
-        )
-        .expect("subsequent poll must succeed");
-
-        assert_eq!(download_calls, 1);
-        assert!(!staged_version_path.exists());
-
-        let _ = std::fs::remove_dir_all(&test_dir);
-    }
-
-    #[test]
-    fn a_staged_candidate_activates_on_wake_even_when_the_github_poll_is_failing() {
-        // Reproduces the bug: activation used to be reachable only through
-        // process_update_release, which bails out via `?` as soon as the
-        // GitHub poll itself fails -- so a candidate staged on an earlier,
-        // successful poll could never activate while GitHub happened to be
-        // unreachable at wake. try_activate_staged_candidate must not
-        // depend on that poll succeeding (or running at all).
-        let test_dir = std::env::temp_dir().join(format!(
-            "pi-dashboard-update-github-offline-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&test_dir);
-        let staged_version_path = test_dir.join("staged-version.txt");
-        std::fs::create_dir_all(&test_dir).expect("test dir must be created");
-
-        let mut staged_state = UpdateAgentState::starting_at("0.1.0");
-        staged_state.status = dashboard_core::update_agent::UpdateAgentStatus::Staged;
-        staged_state.candidate_version = Some("v2.0.0".to_string());
-        let mut handed_off_version = None;
-
-        // Standby: the poll "failing" here means try_activate_staged_candidate
-        // is simply never reached for this cycle -- it must not activate.
-        try_activate_staged_candidate(
-            &staged_state,
-            &mut handed_off_version,
-            false,
-            &staged_version_path,
-        );
-        assert!(!staged_version_path.exists());
-        assert_eq!(handed_off_version, None);
-
-        // Wake, with no successful GitHub poll in between: this is the
-        // exact call spawn_update_agent_thread now makes from its Err
-        // branch, independent of poll_update_agent_once ever succeeding.
-        try_activate_staged_candidate(
-            &staged_state,
-            &mut handed_off_version,
-            true,
-            &staged_version_path,
-        );
-        assert_eq!(
-            std::fs::read_to_string(&staged_version_path).expect("staged version file must exist"),
-            "v2.0.0"
-        );
-        assert_eq!(handed_off_version.as_deref(), Some("v2.0.0"));
-
-        let _ = std::fs::remove_dir_all(&test_dir);
     }
 
     #[test]

@@ -6,3 +6,4 @@ pub mod ical;
 pub mod power;
 pub mod remote_control;
 pub mod update_agent;
+pub mod version;

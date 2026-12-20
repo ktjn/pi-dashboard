@@ -863,6 +863,7 @@ async fn main() {
                     stale_age: ideas_stale_age,
                     skipped_rows: ideas_bank.map_or(0, |bank| bank.skipped_rows),
                 }),
+                version: None,
                 viewport,
             },
             &theme,

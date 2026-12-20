@@ -10,8 +10,9 @@ Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=%t
 Environment=DISPLAY_POWER_BACKEND=wlr-randr
 Environment=DISPLAY_OUTPUT=DSI-1
+Environment=BOARD_CONFIG_PATH=%h/pi-dashboard/current/board.toml
 EnvironmentFile=-%h/.config/pi-dashboard/env
-ExecStart=%h/pi-dashboard/dashboard-pi
+ExecStart=%h/pi-dashboard/current/dashboard-pi
 Restart=on-failure
 RestartSec=5
 

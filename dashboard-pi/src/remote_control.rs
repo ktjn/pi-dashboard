@@ -500,7 +500,7 @@ fn build_status_report(
         state: state_label.to_string(),
         panel_freshness,
         uptime_s: state.started_at.elapsed().as_secs(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: crate::version::VERSION.to_string(),
     }
 }
 
@@ -1117,18 +1117,6 @@ mod tests {
     #[tokio::test]
     async fn status_version_reflects_running_binary_not_staged_candidate() {
         let override_path = unique_override_path("status-version-not-staged");
-        let suffix = UNIQUE_SUFFIX.fetch_add(1, Ordering::Relaxed);
-        let staging_dir = std::env::temp_dir().join(format!(
-            "pi-dashboard-status-version-staging-{}-{suffix}",
-            std::process::id()
-        ));
-        let staged_version_path = staging_dir.join("staged-version.txt");
-
-        crate::update_agent::stage_bundle_atomic(&staging_dir, "v9.9.9", b"candidate-bundle")
-            .expect("staging bundle must succeed");
-        crate::atomic_fs::write_bytes_atomic(&staged_version_path, b"v9.9.9")
-            .expect("staged version file must write");
-
         let fixed_now = wednesday_midday_utc();
         let state = test_state_with_clock(
             override_path,
@@ -1148,10 +1136,10 @@ mod tests {
         let report: StatusReport = serde_json::from_slice(&body_bytes(response).await)
             .expect("response must be a valid status-report");
 
-        let _ = std::fs::remove_dir_all(&staging_dir);
-
-        assert_eq!(report.version, env!("CARGO_PKG_VERSION"));
-        assert_ne!(report.version, "v9.9.9");
+        // The version is compiled into the running binary; staged or
+        // rolled-back candidates live only in the update agent's state file.
+        assert_eq!(report.version, crate::version::VERSION);
+        assert!(report.version.ends_with("-dev") || report.version.starts_with('v'));
     }
 
     #[tokio::test]

@@ -1,0 +1,110 @@
+name: Release
+
+# Two ways to cut a release; both build the same aarch64 bundle:
+# - Actions > Release > Run workflow, entering a version such as v0.2.0
+#   (tags the selected branch's head and publishes it), or
+# - pushing a v* tag.
+# The Pi's update agent installs GitHub's "latest" release, so a release
+# marked pre-release (or a draft) is never picked up automatically.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag, e.g. v0.2.0"
+        required: true
+        type: string
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve and validate the release tag
+        id: tag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_VERSION"
+          else
+            tag="$REF_NAME"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "release tag '$tag' must look like v1.2.3" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && gh api "repos/$REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "tag $tag already exists" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # dtolnay/rust-toolchain has no way to read rust-toolchain.toml
+      # itself (its `toolchain:` input must be set explicitly), so the
+      # version is read here instead of duplicating it as a literal.
+      - name: Read Rust toolchain version from rust-toolchain.toml
+        id: toolchain-version
+        run: |
+          version="$(grep -m1 '^channel' rust-toolchain.toml | sed -E 's/channel = "([^"]+)"/\1/')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Pinned to a commit, not @master: the action has no version tags, so
+      # a floating ref would let an upstream change run unreviewed in CI.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-11-15
+        with:
+          toolchain: ${{ steps.toolchain-version.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo run -p dashboard-core --bin validate_board_config -- board.toml
+
+      - run: cargo install cross --version 0.2.5 --locked
+
+      # PI_DASHBOARD_VERSION reaches the build container through Cross.toml.
+      - name: Cross-compile the Pi binaries
+        env:
+          PI_DASHBOARD_VERSION: ${{ steps.tag.outputs.tag }}
+        run: cross build --release --target aarch64-unknown-linux-gnu -p dashboard-pi --bins
+
+      - name: Build release bundle
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          release_dir=target/aarch64-unknown-linux-gnu/release
+          mkdir -p bundle
+          cp "$release_dir/dashboard-pi" "$release_dir/reconcile_power" "$release_dir/update_agent" bundle/
+          grep -aqF "$TAG" bundle/dashboard-pi || { echo "version $TAG not stamped into dashboard-pi" >&2; exit 1; }
+          cp board.toml deploy/install.sh bundle/
+          cp -r deploy/systemd bundle/systemd
+          cp -r deploy/autostart bundle/autostart
+          archive="pi-dashboard-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+          tar -czf "$archive" -C bundle .
+          sha256sum "$archive" > "$archive.sha256"
+          echo "ARCHIVE_PATH=$archive" >> "$GITHUB_ENV"
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            ${{ env.ARCHIVE_PATH }}
+            ${{ env.ARCHIVE_PATH }}.sha256
