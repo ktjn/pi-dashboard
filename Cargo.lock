@@ -1864,9 +1864,9 @@ dependencies = [
 
 [[package]]
 name = "solar-positioning"
-version = "0.7.2"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98fbe317619504652607ac80f0ab3107afcec5a04bfaa35c5f592dbb17bddcf6"
+checksum = "595a21771fd3b30fdbfab716fe06c2854e3ba382216d879e2f9f3a4adde03210"
 
 [[package]]
 name = "spki"
