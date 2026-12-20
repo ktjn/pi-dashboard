@@ -6,7 +6,8 @@
 use std::io::Read;
 
 /// Every provider this crate calls (SL, football-data.org, Highlightly,
-/// Open-Meteo, GitHub, Google Calendar) returns a small JSON/text document;
+/// Open-Meteo, GitHub, the ideas sheet's CSV) returns a small JSON/text
+/// document (the calendar's iCal feed has its own, larger cap);
 /// a generous uniform cap closes off unbounded-memory growth from a
 /// misbehaving or malicious response without needing per-provider tuning.
 pub const MAX_API_RESPONSE_BYTES: u64 = 1024 * 1024;
@@ -71,5 +72,22 @@ mod tests {
         let data = [0xff, 0xfe, 0xfd];
         let error = read_bounded_text(&data[..], 10).expect_err("must reject invalid utf-8");
         assert!(!error.is_empty());
+    }
+
+    #[test]
+    fn percent_encode_path_segment_preserves_unreserved_and_encodes_reserved_chars() {
+        assert_eq!(percent_encode_path_segment("primary"), "primary");
+        assert_eq!(
+            percent_encode_path_segment("abc-123_456.789~"),
+            "abc-123_456.789~"
+        );
+        assert_eq!(
+            percent_encode_path_segment("en.swedish#holiday@group.v.calendar.google.com"),
+            "en.swedish%23holiday%40group.v.calendar.google.com"
+        );
+        assert_eq!(
+            percent_encode_path_segment("a/b c%20#?"),
+            "a%2Fb%20c%2520%23%3F"
+        );
     }
 }

@@ -15,7 +15,7 @@ use dashboard_core::flat::{
 };
 use dashboard_core::ideas::{
     IDEAS_PANEL_ID, IDEAS_STALE_AFTER, IdeaBank, IdeasPanelState, IdeasStore, daily_picks,
-    day_weather, parse_sheets_batch_get,
+    day_weather, parse_idea_sheets,
 };
 use dashboard_core::render::{
     StandingsRenderContext, StationHeaderMeta, StationLayoutInput, add_idea_hit_regions,
@@ -349,10 +349,13 @@ fn refresh_fixture_standings_for_competition(
     true
 }
 
-/// A slice of the real Idébank, in the shape the Sheets API returns it.
+/// A slice of the real Idébank, as the sheet's CSV export returns it.
 fn fixture_idea_bank() -> IdeaBank {
-    parse_sheets_batch_get(include_str!("../fixtures/ideas.json"))
-        .expect("ideas fixture must parse")
+    parse_idea_sheets(
+        include_str!("../fixtures/ideas.csv"),
+        Some(include_str!("../fixtures/ideas-conditions.csv")),
+    )
+    .expect("ideas fixture must parse")
 }
 
 fn fixture_calendar_events(now: time::OffsetDateTime) -> Vec<CalendarEvent> {
