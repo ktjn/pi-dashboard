@@ -175,7 +175,7 @@ pub struct RemoteControlState {
 /// caller force that much buffering before `authorize` ever runs.
 const CONTROL_BODY_LIMIT_BYTES: usize = 4 * 1024;
 const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(5);
-/// Generic 500 body: the real cause is logged server-side via `eprintln!`
+/// Generic 500 body: the real cause is logged server-side via `log_error!`
 /// instead, so a client never sees internal details like a filesystem path
 /// or an I/O error message.
 const INTERNAL_ERROR_BODY: &str = "internal error";
@@ -274,12 +274,12 @@ async fn control_handler(
             match join_result {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => {
-                    eprintln!("override file clear failed: {error}");
+                    crate::log_error!("override file clear failed: {error}");
                     return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
                         .into_response();
                 }
                 Err(error) => {
-                    eprintln!("override file clear task failed: {error}");
+                    crate::log_error!("override file clear task failed: {error}");
                     return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
                         .into_response();
                 }
@@ -295,7 +295,7 @@ async fn control_handler(
                 match next_window_boundary(&state.display_windows, &state.time_zone, now_utc) {
                     Ok(expires_at) => expires_at,
                     Err(error) => {
-                        eprintln!("next window boundary computation failed: {error}");
+                        crate::log_error!("next window boundary computation failed: {error}");
                         return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
                             .into_response();
                     }
@@ -315,12 +315,12 @@ async fn control_handler(
             match join_result {
                 Ok(Ok(updated)) => Some(updated),
                 Ok(Err(error)) => {
-                    eprintln!("override file write failed: {error}");
+                    crate::log_error!("override file write failed: {error}");
                     return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
                         .into_response();
                 }
                 Err(error) => {
-                    eprintln!("override file write task failed: {error}");
+                    crate::log_error!("override file write task failed: {error}");
                     return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
                         .into_response();
                 }
@@ -353,7 +353,7 @@ async fn status_handler(State(state): State<RemoteControlState>, headers: Header
         match tokio::task::spawn_blocking(move || read_override_state(&override_path)).await {
             Ok(override_state) => override_state,
             Err(error) => {
-                eprintln!("override file read task failed: {error}");
+                crate::log_error!("override file read task failed: {error}");
                 return (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response();
             }
         };

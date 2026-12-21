@@ -135,7 +135,9 @@ pub fn resolve_power_backend_choice(
         "wlr-randr" => PowerBackendChoice::WlrRandr { output },
         "null" => PowerBackendChoice::Logging,
         other => {
-            eprintln!("unknown DISPLAY_POWER_BACKEND '{other}'; falling back to logging backend");
+            crate::log_warn!(
+                "unknown DISPLAY_POWER_BACKEND '{other}'; falling back to logging backend"
+            );
             PowerBackendChoice::Logging
         }
     }

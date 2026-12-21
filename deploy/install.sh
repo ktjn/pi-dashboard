@@ -15,6 +15,12 @@ readonly ROOT="${HOME}/pi-dashboard"
 readonly CONFIG_DIR="${HOME}/.config/pi-dashboard"
 readonly UNIT_DIR="${HOME}/.config/systemd/user"
 readonly AUTOSTART_DIR="${HOME}/.config/autostart"
+# The telemetry collector (otelcol-contrib), pinned with the SHA-256 of its
+# linux_arm64 tarball as published beside it (.sha256) on GitHub.
+readonly OTELCOL_VERSION="0.167.0"
+readonly OTELCOL_SHA256="2d5c09d39b8bfb3d5d86c6d5646388ffbd59c08262129e1efa0e24a969ee14ad"
+readonly OTELCOL_URL="https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTELCOL_VERSION}/otelcol-contrib_${OTELCOL_VERSION}_linux_arm64.tar.gz"
+readonly OTELCOL_DIR="${ROOT}/otelcol"
 
 die() { echo "install: $*" >&2; exit 1; }
 
@@ -92,9 +98,53 @@ ENV
 fi
 chmod 600 "$CONFIG_DIR/env"
 
+# The collector lives outside releases/, so updates and rollbacks keep it.
+install_collector() {
+  if [ "$(uname -m)" != "aarch64" ]; then
+    echo "Not an arm64 Pi: skipping the telemetry collector."
+    return
+  fi
+  if [ "$(cat "$OTELCOL_DIR/VERSION" 2>/dev/null)" = "$OTELCOL_VERSION" ]; then
+    return
+  fi
+  echo "Installing telemetry collector ${OTELCOL_VERSION}…"
+  curl -fsSL --proto '=https' "$OTELCOL_URL" -o "$work/otelcol.tar.gz" \
+    || die "could not download the telemetry collector"
+  local actual
+  actual="$(sha256sum "$work/otelcol.tar.gz" | awk '{ print $1 }')"
+  [ "$actual" = "$OTELCOL_SHA256" ] \
+    || die "telemetry collector digest mismatch: expected $OTELCOL_SHA256, got $actual"
+  local partial="${OTELCOL_DIR}.partial"
+  rm -rf "$partial" && mkdir -p "$partial"
+  tar --no-same-owner -xzf "$work/otelcol.tar.gz" -C "$partial" otelcol-contrib
+  echo "$OTELCOL_VERSION" > "$partial/VERSION"
+  rm -rf "$OTELCOL_DIR"
+  mv "$partial" "$OTELCOL_DIR"
+}
+install_collector
+
+if [ ! -e "$CONFIG_DIR/telemetry.env" ]; then
+  (umask 077 && cat > "$CONFIG_DIR/telemetry.env.example" <<'ENV'
+# Telemetry to Observable; never commit this. Copy to telemetry.env, fill in,
+# then: systemctl --user restart pi-dashboard-otelcol
+# Only the collector reads this file; the dashboard never sees the key.
+OBSERVABLE_OTLP_ENDPOINT=http://127.0.0.1:4318
+OBSERVABLE_API_KEY=
+ENV
+  )
+  echo "Telemetry is off until $CONFIG_DIR/telemetry.env exists (template: telemetry.env.example)."
+else
+  chmod 600 "$CONFIG_DIR/telemetry.env"
+fi
+if ! id -nG | tr ' ' '\n' | grep -qxE 'adm|systemd-journal'; then
+  echo "Note: add $(id -un) to the adm group for kernel warnings in telemetry: sudo usermod -aG adm $(id -un)"
+fi
+
 systemctl --user daemon-reload
-systemctl --user enable pi-dashboard.service pi-dashboard-power.timer pi-dashboard-update.timer
+systemctl --user enable pi-dashboard.service pi-dashboard-power.timer pi-dashboard-update.timer \
+  pi-dashboard-otelcol.service
 systemctl --user start pi-dashboard-update.timer
+systemctl --user restart pi-dashboard-otelcol.service
 if [ -n "${WAYLAND_DISPLAY:-}" ]; then
   systemctl --user restart pi-dashboard.service
   systemctl --user start pi-dashboard-power.timer
@@ -103,5 +153,5 @@ else
 fi
 
 echo "Installed ${tag} in $ROOT."
-echo "Logs:    journalctl --user -u pi-dashboard -u pi-dashboard-update -f"
+echo "Logs:    journalctl --user -u pi-dashboard -u pi-dashboard-update -u pi-dashboard-otelcol -f"
 echo "Updates: checked every 30 min; state in $ROOT/update-state.json"

@@ -5,5 +5,6 @@ pub mod http;
 pub mod ical;
 pub mod power;
 pub mod remote_control;
+pub mod telemetry;
 pub mod update_agent;
 pub mod version;

@@ -73,7 +73,7 @@ impl CalendarSource for IcalCalendarSource {
         let body = read_bounded_text(response, MAX_ICAL_RESPONSE_BYTES).map_err(missing)?;
         let parsed = parse_ical(&body, &self.time_zone, OffsetDateTime::now_utc())?;
         if parsed.skipped > 0 {
-            eprintln!(
+            crate::log_warn!(
                 "calendar: {} events could not be read and were left out",
                 parsed.skipped
             );

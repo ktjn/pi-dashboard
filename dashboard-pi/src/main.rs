@@ -44,6 +44,7 @@ use dashboard_pi::google_sheets::{GoogleSheetsIdeasSource, IDEAS_POLL_INTERVAL};
 use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, percent_encode_path_segment, read_bounded_text};
 use dashboard_pi::ical::{CALENDAR_POLL_INTERVAL, IcalCalendarSource};
 use dashboard_pi::power::WakeSignal;
+use dashboard_pi::telemetry::{self, observe_poll};
 use dashboard_pi::update_agent::read_persisted_state;
 use dashboard_pi::version::VERSION;
 use dashboard_pi::{atomic_fs, cache, power, remote_control};
@@ -131,7 +132,7 @@ impl CachePersister {
             ideas,
         };
         if let Err(error) = cache::save_cache_atomic(&self.path, &snapshot) {
-            eprintln!("dashboard cache save failed: {error}");
+            dashboard_pi::log_warn!("dashboard cache save failed: {error}");
         }
     }
 }
@@ -176,12 +177,12 @@ fn sync_touch_wake_file(previous_mode: TouchMode, next: &TouchState, touch_wake_
             && let Some(until) = next.wake_until
             && let Err(error) = power::write_touch_wake_until_atomic(touch_wake_path, until)
         {
-            eprintln!("touch-wake file write failed: {error}");
+            dashboard_pi::log_warn!("touch-wake file write failed: {error}");
         }
     } else if previous_mode == TouchMode::Wake
         && let Err(error) = power::clear_touch_wake_file(touch_wake_path)
     {
-        eprintln!("touch-wake file clear failed: {error}");
+        dashboard_pi::log_warn!("touch-wake file clear failed: {error}");
     }
 }
 
@@ -244,7 +245,9 @@ fn spawn_calendar_poll_thread(
     std::thread::spawn(move || {
         let mut source = IcalCalendarSource::new(time_zone);
         loop {
-            match source.fetch_events(&calendar.ical_url_ref) {
+            match observe_poll("calendar", None, || {
+                source.fetch_events(&calendar.ical_url_ref)
+            }) {
                 Ok(events) => {
                     store
                         .lock()
@@ -254,7 +257,7 @@ fn spawn_calendar_poll_thread(
                 }
                 // Never log event content or the address; the error text
                 // carries neither.
-                Err(error) => eprintln!("calendar fetch failed: {error}"),
+                Err(error) => dashboard_pi::log_warn!("calendar fetch failed: {error}"),
             }
             wake_signal.wait_timeout(CALENDAR_POLL_INTERVAL);
         }
@@ -270,10 +273,13 @@ fn spawn_ideas_poll_thread(
     std::thread::spawn(move || {
         let mut source = GoogleSheetsIdeasSource::new();
         loop {
-            match source.fetch_ideas(&ideas.spreadsheet_id) {
+            match observe_poll("ideas", None, || source.fetch_ideas(&ideas.spreadsheet_id)) {
                 Ok(bank) => {
                     if bank.skipped_rows > 0 {
-                        eprintln!("ideas sheet: {} rows could not be read", bank.skipped_rows);
+                        dashboard_pi::log_warn!(
+                            "ideas sheet: {} rows could not be read",
+                            bank.skipped_rows
+                        );
                     }
                     store
                         .lock()
@@ -281,7 +287,7 @@ fn spawn_ideas_poll_thread(
                         .record_success(bank, OffsetDateTime::now_utc());
                     cache_persister.save();
                 }
-                Err(error) => eprintln!("ideas fetch failed: {error}"),
+                Err(error) => dashboard_pi::log_warn!("ideas fetch failed: {error}"),
             }
             wake_signal.wait_timeout(IDEAS_POLL_INTERVAL);
         }
@@ -331,7 +337,7 @@ impl WeatherSource for OpenMeteoWeatherSource {
 /// writing its version to the health file the agent waits for.
 fn report_first_frame(health_path: &Path) {
     if let Err(error) = atomic_fs::write_bytes_atomic(health_path, VERSION.as_bytes()) {
-        eprintln!(
+        dashboard_pi::log_error!(
             "could not write health file {}: {error}",
             health_path.display()
         );
@@ -346,7 +352,7 @@ fn spawn_weather_refresh_thread(
 ) {
     std::thread::spawn(move || {
         loop {
-            match source.fetch() {
+            match observe_poll("weather", None, || source.fetch()) {
                 Ok(reading) => {
                     {
                         let mut guard = store.lock().expect("weather store mutex poisoned");
@@ -354,7 +360,7 @@ fn spawn_weather_refresh_thread(
                     }
                     cache_persister.save();
                 }
-                Err(error) => eprintln!("weather fetch failed: {error}"),
+                Err(error) => dashboard_pi::log_warn!("weather fetch failed: {error}"),
             }
             wake_signal.wait_timeout(WEATHER_REFRESH_INTERVAL);
         }
@@ -445,7 +451,9 @@ fn spawn_departures_refresh_threads(
         let mut source = SlDeparturesSource::new(time_zone.clone());
         std::thread::spawn(move || {
             loop {
-                match source.fetch_departures(site_id) {
+                match observe_poll("departures", Some(&site_id.to_string()), || {
+                    source.fetch_departures(site_id)
+                }) {
                     Ok(departures) => {
                         {
                             let mut guard = board.lock().expect("departures board mutex poisoned");
@@ -457,7 +465,9 @@ fn spawn_departures_refresh_threads(
                         }
                         persister.save();
                     }
-                    Err(error) => eprintln!("departures fetch failed for site {site_id}: {error}"),
+                    Err(error) => dashboard_pi::log_warn!(
+                        "departures fetch failed for site {site_id}: {error}"
+                    ),
                 }
                 wake_signal.wait_timeout(DEPARTURES_REFRESH_INTERVAL);
             }
@@ -470,7 +480,9 @@ fn spawn_departures_refresh_threads(
         let mut source = SlDeviationsSource::new();
         std::thread::spawn(move || {
             loop {
-                match source.fetch_deviations(site_id) {
+                match observe_poll("deviations", Some(&site_id.to_string()), || {
+                    source.fetch_deviations(site_id)
+                }) {
                     Ok(deviations) => {
                         {
                             let mut guard = board.lock().expect("departures board mutex poisoned");
@@ -482,7 +494,9 @@ fn spawn_departures_refresh_threads(
                         }
                         persister.save();
                     }
-                    Err(error) => eprintln!("deviations fetch failed for site {site_id}: {error}"),
+                    Err(error) => dashboard_pi::log_warn!(
+                        "deviations fetch failed for site {site_id}: {error}"
+                    ),
                 }
                 std::thread::sleep(DEVIATIONS_REFRESH_INTERVAL);
             }
@@ -639,7 +653,9 @@ fn spawn_standings_refresh_threads(
                 FootballProvider::Highlightly => Box::new(HighlightlyStandingsSource::new()),
             };
             loop {
-                match source.fetch_standings(&provider_request_id) {
+                match observe_poll("standings", Some(&competition_id), || {
+                    source.fetch_standings(&provider_request_id)
+                }) {
                     Ok(rows) => {
                         {
                             let mut guard = board.lock().expect("standings board mutex poisoned");
@@ -648,7 +664,7 @@ fn spawn_standings_refresh_threads(
                         persister.save();
                     }
                     Err(error) => {
-                        eprintln!(
+                        dashboard_pi::log_warn!(
                             "standings fetch failed for competition {competition_id}: {error}"
                         )
                     }
@@ -691,7 +707,7 @@ fn spawn_display_power_reconciliation_thread(
                     let power_on = effective_display_power(state, &touch_snapshot, now_utc);
                     if last_power != Some(power_on) {
                         if let Err(error) = power_control.set_power(power_on) {
-                            eprintln!("display power control failed: {error}");
+                            dashboard_pi::log_error!("display power control failed: {error}");
                         } else {
                             if should_refresh_departures_on_wake(
                                 last_power == Some(false),
@@ -701,10 +717,11 @@ fn spawn_display_power_reconciliation_thread(
                                 notify_all_departures(&departures_wakes);
                             }
                             last_power = Some(power_on);
+                            telemetry::record_display_power(power_on);
                         }
                     }
                 }
-                Err(error) => eprintln!("display-window evaluation failed: {error}"),
+                Err(error) => dashboard_pi::log_error!("display-window evaluation failed: {error}"),
             }
 
             power_wake.wait_timeout(DISPLAY_POWER_RECONCILE_INTERVAL);
@@ -733,7 +750,7 @@ fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
         {
             Ok(runtime) => runtime,
             Err(error) => {
-                eprintln!("remote-control server runtime failed to start: {error}");
+                dashboard_pi::log_error!("remote-control server runtime failed to start: {error}");
                 return;
             }
         };
@@ -742,11 +759,11 @@ fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
             match tokio::net::TcpListener::bind(&bind_address).await {
                 Ok(listener) => {
                     if let Err(error) = axum::serve(listener, router).await {
-                        eprintln!("remote-control server failed: {error}");
+                        dashboard_pi::log_error!("remote-control server failed: {error}");
                     }
                 }
                 Err(error) => {
-                    eprintln!("remote-control server failed to bind: {error}");
+                    dashboard_pi::log_error!("remote-control server failed to bind: {error}");
                 }
             }
         });
@@ -781,6 +798,10 @@ fn window_conf() -> macroquad::window::Conf {
 #[macroquad::main(window_conf)]
 async fn main() {
     dashboard_pi::http::install_ring_crypto_provider();
+    // Kept for the process lifetime: the dashboard runs until it's killed,
+    // and its last minute of telemetry is not worth delaying a restart for.
+    let _telemetry = telemetry::init("pi-dashboard");
+    telemetry::register_pi_sensors();
 
     let board_config_path = power::env_path(BOARD_CONFIG_PATH_ENV_VAR, DEFAULT_BOARD_CONFIG_PATH);
     let override_path = Arc::new(power::env_path(
@@ -794,7 +815,7 @@ async fn main() {
     let board_config = match load_board_config(&board_config_path) {
         Ok(board_config) => board_config,
         Err(error) => {
-            eprintln!("{error}");
+            dashboard_pi::log_error!("{error}");
             std::process::exit(1);
         }
     };
@@ -961,7 +982,9 @@ async fn main() {
             });
         }
         None => {
-            eprintln!("{REMOTE_CONTROL_TOKEN_ENV_VAR} is not set: remote-control server disabled")
+            dashboard_pi::log_warn!(
+                "{REMOTE_CONTROL_TOKEN_ENV_VAR} is not set: remote-control server disabled"
+            )
         }
     }
 
@@ -1014,7 +1037,7 @@ async fn main() {
             &board_config.time_zone,
             now_utc,
         )
-        .inspect_err(|error| eprintln!("display-window evaluation failed: {error}"))
+        .inspect_err(|error| dashboard_pi::log_error!("display-window evaluation failed: {error}"))
         .unwrap_or(true);
         let override_state = *override_cache
             .lock()
@@ -1077,12 +1100,16 @@ async fn main() {
                                 board_config.longitude,
                                 today,
                             )
-                            .inspect_err(|error| eprintln!("daylight computation failed: {error}"))
+                            .inspect_err(|error| {
+                                dashboard_pi::log_error!("daylight computation failed: {error}")
+                            })
                             .ok();
                             daylight_date = Some(today);
                         }
                     }
-                    Err(error) => eprintln!("local date computation failed: {error}"),
+                    Err(error) => {
+                        dashboard_pi::log_error!("local date computation failed: {error}")
+                    }
                 }
 
                 let station_states: Vec<DeparturesPanelState> = {
@@ -1316,7 +1343,7 @@ async fn main() {
                     &theme,
                 );
             }
-            Err(error) => eprintln!("clock computation failed: {error}"),
+            Err(error) => dashboard_pi::log_error!("clock computation failed: {error}"),
         }
 
         macroquad::window::next_frame().await;
