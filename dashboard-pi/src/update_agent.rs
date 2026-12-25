@@ -17,10 +17,9 @@
 use crate::atomic_fs;
 use dashboard_core::lang::Language;
 use dashboard_core::update_agent::{
-    ActivationDecision, DigestOutcome, HealthCheckEffect, PollEffect, ReleaseAssets,
-    UpdateAgentState, UpdateAgentStatus, apply_health_check_result, begin_activation,
-    decide_activation, evaluate_candidate, parse_sha256sum_digest, same_version,
-    stage_if_digest_matches,
+    DigestOutcome, HealthCheckEffect, PollEffect, ReleaseAssets, UpdateAgentState,
+    UpdateAgentStatus, apply_health_check_result, begin_activation, evaluate_candidate,
+    parse_sha256sum_digest, same_version, stage_if_digest_matches,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -376,7 +375,6 @@ pub trait UpdateHost {
     fn now(&self) -> OffsetDateTime;
     fn latest_release(&mut self, etag: Option<&str>) -> Result<LatestRelease, String>;
     fn download(&mut self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
-    fn schedule_awake(&self) -> bool;
     fn restart_dashboard(&mut self) -> Result<(), String>;
     /// Waits until the dashboard reports `version` healthy, or gives up.
     fn wait_for_health(&mut self, health_path: &Path, version: &str) -> bool;
@@ -389,7 +387,6 @@ pub enum RunOutcome {
     PollFailed(String),
     DownloadFailed(String),
     DigestMismatch,
-    StagedDeferred { version: String },
     Activated { version: String },
     RolledBack { failed: String, kept: String },
 }
@@ -407,7 +404,7 @@ impl RunOutcome {
     /// release is a warning, rolling one back an error.
     pub fn severity(&self) -> OutcomeSeverity {
         match self {
-            RunOutcome::UpToDate | RunOutcome::StagedDeferred { .. } => OutcomeSeverity::Info,
+            RunOutcome::UpToDate => OutcomeSeverity::Info,
             RunOutcome::PollFailed(_)
             | RunOutcome::DownloadFailed(_)
             | RunOutcome::DigestMismatch
@@ -423,7 +420,6 @@ impl RunOutcome {
             RunOutcome::PollFailed(_) => "poll_failed",
             RunOutcome::DownloadFailed(_) => "download_failed",
             RunOutcome::DigestMismatch => "digest_mismatch",
-            RunOutcome::StagedDeferred { .. } => "staged_deferred",
             RunOutcome::Activated { .. } => "activated",
             RunOutcome::RolledBack { .. } => "rolled_back",
         }
@@ -437,9 +433,6 @@ impl RunOutcome {
             RunOutcome::PollFailed(error) => format!("release check failed: {error}"),
             RunOutcome::DownloadFailed(error) => format!("download failed: {error}"),
             RunOutcome::DigestMismatch => "downloaded bundle failed its digest check".to_string(),
-            RunOutcome::StagedDeferred { version } => {
-                format!("{version} staged; activation waits for the next scheduled wake")
-            }
             RunOutcome::Activated { version } => {
                 format!("activated {version}, replacing {running}")
             }
@@ -552,8 +545,8 @@ fn activate(
 }
 
 /// One timer tick: resume an interrupted activation, poll GitHub, download
-/// and verify a new candidate, and activate it while the screen is
-/// scheduled on. Persists state after every step that changes it.
+/// and verify a new candidate, and activate it at once, whether or not the
+/// screen is scheduled on. Persists state after every step that changes it.
 pub fn run_once(
     layout: &InstallLayout,
     host: &mut impl UpdateHost,
@@ -613,17 +606,12 @@ pub fn run_once(
     }
     save_state(layout, &state, etag.clone())?;
 
-    match decide_activation(&state, host.schedule_awake()) {
-        ActivationDecision::ActivateNow => {
-            let (next, activation) = activate(layout, host, &state, etag.clone())?;
-            save_state(layout, &next, etag)?;
-            Ok(activation)
-        }
-        ActivationDecision::DeferUntilWake => Ok(RunOutcome::StagedDeferred {
-            version: state.candidate_version.clone().unwrap_or_default(),
-        }),
-        ActivationDecision::NotReady => Ok(outcome),
+    if state.status != UpdateAgentStatus::Staged {
+        return Ok(outcome);
     }
+    let (next, activation) = activate(layout, host, &state, etag.clone())?;
+    save_state(layout, &next, etag)?;
+    Ok(activation)
 }
 
 #[cfg(test)]
@@ -680,11 +668,23 @@ mod tests {
         }
     }
 
+    /// The state left by a run that downloaded `version` but ended before
+    /// activating it.
+    fn stage(layout: &InstallLayout, version: &str) {
+        unpack_release(layout, version, &bundle(version)).unwrap();
+        let staged = UpdateAgentState {
+            candidate_version: Some(version.to_string()),
+            candidate_digest: Some("a".repeat(64)),
+            status: UpdateAgentStatus::Staged,
+            ..UpdateAgentState::starting_at("v1.0.0")
+        };
+        save_state(layout, &staged, Some(format!("\"etag-{version}\""))).unwrap();
+    }
+
     struct FakeHost {
         latest: Result<LatestRelease, String>,
         bundle: Vec<u8>,
         published_digest: String,
-        awake: bool,
         healthy_versions: Vec<String>,
         restarts: Vec<Option<String>>,
         downloads: usize,
@@ -702,7 +702,6 @@ mod tests {
                 }),
                 published_digest: sha256_hex(&bundle),
                 bundle,
-                awake: true,
                 healthy_versions: Vec::new(),
                 restarts: Vec::new(),
                 downloads: 0,
@@ -727,9 +726,6 @@ mod tests {
             } else {
                 Ok(self.bundle.clone())
             }
-        }
-        fn schedule_awake(&self) -> bool {
-            self.awake
         }
         fn restart_dashboard(&mut self) -> Result<(), String> {
             let running = linked_version(&self.root.join("current"));
@@ -945,38 +941,24 @@ mod tests {
     }
 
     #[test]
-    fn during_standby_a_verified_release_waits_and_activates_on_wake_without_redownload() {
-        let root = temp_root("standby");
+    fn a_release_staged_by_an_earlier_run_activates_without_redownload() {
+        let root = temp_root("staged-earlier");
         let layout = InstallLayout::new(&root);
         install(&layout, "v1.0.0");
+        stage(&layout, "v1.1.0");
         let mut host = FakeHost::new(&root, "v1.1.0");
-        host.healthy_versions.push("v1.1.0".to_string());
-        host.awake = false;
-
-        let outcome = run_once(&layout, &mut host).unwrap();
-        assert_eq!(
-            outcome,
-            RunOutcome::StagedDeferred {
-                version: "v1.1.0".to_string()
-            }
-        );
-        assert!(host.restarts.is_empty());
-        assert_eq!(
-            linked_version(&layout.current_link()).as_deref(),
-            Some("v1.0.0")
-        );
-
-        host.awake = true;
         host.latest = Ok(LatestRelease::NotModified);
-        let downloads = host.downloads;
+        host.healthy_versions.push("v1.1.0".to_string());
+
         let outcome = run_once(&layout, &mut host).unwrap();
+
         assert_eq!(
             outcome,
             RunOutcome::Activated {
                 version: "v1.1.0".to_string()
             }
         );
-        assert_eq!(host.downloads, downloads);
+        assert_eq!(host.downloads, 0);
         assert_eq!(host.seen_etag.as_deref(), Some("\"etag-v1.1.0\""));
     }
 
@@ -994,15 +976,8 @@ mod tests {
         assert!(host.restarts.is_empty());
         assert_eq!(persisted(&layout).current_version, "v1.0.0");
 
-        // Staged on an earlier tick, then GitHub goes away before wake.
-        host.latest = Ok(LatestRelease::Release {
-            assets: assets("v1.1.0"),
-            etag: None,
-        });
-        host.awake = false;
-        run_once(&layout, &mut host).unwrap();
-        host.awake = true;
-        host.latest = Err("network down".to_string());
+        // A run that ended between staging and activating.
+        stage(&layout, "v1.1.0");
         host.healthy_versions.push("v1.1.0".to_string());
         let outcome = run_once(&layout, &mut host).unwrap();
         assert_eq!(

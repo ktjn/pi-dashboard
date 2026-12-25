@@ -4,7 +4,6 @@ Description=Pi Dashboard Update Agent (GitHub Releases)
 [Service]
 Type=oneshot
 WorkingDirectory=%h/pi-dashboard
-Environment=BOARD_CONFIG_PATH=%h/pi-dashboard/current/board.toml
 # No EnvironmentFile: the agent needs none of the dashboard's credentials,
 # only the read-only token for this private repository's releases.
 Environment=GITHUB_TOKEN_PATH=%h/.config/pi-dashboard/github-token
