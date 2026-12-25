@@ -1,8 +1,6 @@
 //! One update-agent tick, run by `pi-dashboard-update.timer`. See
 //! `dashboard_pi::update_agent` for the install layout and the steps.
 
-use dashboard_core::board_config::load_board_config;
-use dashboard_core::schedule::is_within_display_window;
 use dashboard_core::update_agent::parse_github_latest_release;
 use dashboard_pi::github_token::{describe_github_status, read_github_token};
 use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, read_bounded_text};
@@ -29,7 +27,6 @@ const COLLECTOR_UNIT: &str = "pi-dashboard-otelcol.service";
 
 struct SystemHost {
     client: reqwest::blocking::Client,
-    board_config_path: PathBuf,
     token_path: PathBuf,
 }
 
@@ -92,24 +89,6 @@ impl UpdateHost for SystemHost {
         read_bounded_bytes(require_success(response)?, max_bytes).map_err(|error| error.to_string())
     }
 
-    fn schedule_awake(&self) -> bool {
-        // An unreadable config can't say the screen is off, and the
-        // dashboard itself would refuse to start on it anyway; treat it as
-        // awake so a release that fixes it can still be activated.
-        match load_board_config(&self.board_config_path) {
-            Ok(config) => is_within_display_window(
-                &config.display_windows,
-                &config.time_zone,
-                OffsetDateTime::now_utc(),
-            )
-            .unwrap_or(true),
-            Err(error) => {
-                log_warn!("update agent: {error}; treating the schedule as awake");
-                true
-            }
-        }
-    }
-
     fn restart_dashboard(&mut self) -> Result<(), String> {
         let status = Command::new("systemctl")
             .args(["--user", "restart", DASHBOARD_UNIT])
@@ -148,7 +127,6 @@ fn main() {
         .expect("reqwest client must build");
     let mut host = SystemHost {
         client,
-        board_config_path: env_path("BOARD_CONFIG_PATH", "current/board.toml"),
         token_path: env_path("GITHUB_TOKEN_PATH", "github-token"),
     };
 
@@ -207,7 +185,7 @@ fn describe_run<E: std::fmt::Display>(
         Ok(outcome) => {
             let mut attributes = vec![KeyValue::new("update.outcome", outcome.kind())];
             match outcome {
-                RunOutcome::Activated { version } | RunOutcome::StagedDeferred { version } => {
+                RunOutcome::Activated { version } => {
                     attributes.push(KeyValue::new("update.version", version.clone()));
                 }
                 RunOutcome::RolledBack { failed, kept } => {

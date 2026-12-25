@@ -333,9 +333,9 @@ impl WeatherSource for OpenMeteoWeatherSource {
     }
 }
 
-/// Tells the update agent this build started and presented a frame, by
-/// writing its version to the health file the agent waits for.
-fn report_first_frame(health_path: &Path) {
+/// Tells the update agent this build started, by writing its version to the
+/// health file the agent waits for.
+fn report_healthy(health_path: &Path) {
     if let Err(error) = atomic_fs::write_bytes_atomic(health_path, VERSION.as_bytes()) {
         dashboard_pi::log_error!(
             "could not write health file {}: {error}",
@@ -1011,12 +1011,14 @@ async fn main() {
         None => VERSION.to_string(),
     };
     let mut presented_frames: u64 = 0;
+    let mut health_reported = false;
 
     loop {
         // The update agent's health check: written once the first frame
         // has been presented (the previous iteration's next_frame returned).
-        if presented_frames == 1 {
-            report_first_frame(&health_path);
+        if presented_frames == 1 && !health_reported {
+            report_healthy(&health_path);
+            health_reported = true;
         }
         presented_frames = presented_frames.saturating_add(1);
         let now_utc = OffsetDateTime::now_utc();
@@ -1074,6 +1076,13 @@ async fn main() {
                 power_on = effective_display_power(display_state, &current_touch, now_utc);
             }
             if !power_on {
+                // A switched-off output may never present a frame, and a
+                // release activated meanwhile must not be rolled back for
+                // that; reaching this loop is as far as it can be checked.
+                if !health_reported {
+                    report_healthy(&health_path);
+                    health_reported = true;
+                }
                 macroquad::window::clear_background(macroquad::color::BLACK);
                 // next_frame() alone relies on vsync to throttle the loop;
                 // without it (e.g. a software-rendered or headless backend)

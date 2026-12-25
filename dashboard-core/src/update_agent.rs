@@ -258,29 +258,6 @@ pub fn stage_if_digest_matches(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActivationDecision {
-    ActivateNow,
-    DeferUntilWake,
-    NotReady,
-}
-
-/// `req-update-activation-func`: a staged candidate activates immediately
-/// while the schedule is awake, or defers until the next wake during
-/// scheduled standby. `schedule_awake` is a single already-resolved
-/// snapshot (the same `is_within_display_window` result `schedule.rs`'s
-/// `reconcile` takes), not re-read here.
-pub fn decide_activation(state: &UpdateAgentState, schedule_awake: bool) -> ActivationDecision {
-    if state.status != UpdateAgentStatus::Staged {
-        return ActivationDecision::NotReady;
-    }
-    if schedule_awake {
-        ActivationDecision::ActivateNow
-    } else {
-        ActivationDecision::DeferUntilWake
-    }
-}
-
 /// Marks a staged candidate as swapped in and awaiting its health check.
 /// Only a `Staged` candidate can begin activation; any other state is
 /// returned unchanged.

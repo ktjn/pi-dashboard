@@ -1,7 +1,7 @@
 use dashboard_core::update_agent::{
-    ActivationDecision, DigestOutcome, HealthCheckEffect, PollEffect, ReleaseAssets,
-    UpdateAgentState, UpdateAgentStatus, apply_health_check_result, begin_activation,
-    decide_activation, evaluate_candidate, parse_github_latest_release, parse_sha256sum_digest,
+    DigestOutcome, HealthCheckEffect, PollEffect, ReleaseAssets, UpdateAgentState,
+    UpdateAgentStatus, apply_health_check_result, begin_activation, evaluate_candidate,
+    parse_github_latest_release, parse_sha256sum_digest,
 };
 use time::macros::datetime;
 
@@ -210,41 +210,6 @@ fn a_matching_digest_with_no_candidate_version_is_never_staged() {
 }
 
 #[test]
-fn a_staged_candidate_activates_immediately_while_the_schedule_is_awake() {
-    let state = UpdateAgentState {
-        status: UpdateAgentStatus::Staged,
-        candidate_version: Some("v1.1.0".to_string()),
-        ..UpdateAgentState::starting_at("v1.0.0")
-    };
-    assert_eq!(
-        decide_activation(&state, true),
-        ActivationDecision::ActivateNow
-    );
-}
-
-#[test]
-fn a_staged_candidate_defers_activation_during_scheduled_standby() {
-    let state = UpdateAgentState {
-        status: UpdateAgentStatus::Staged,
-        candidate_version: Some("v1.1.0".to_string()),
-        ..UpdateAgentState::starting_at("v1.0.0")
-    };
-    assert_eq!(
-        decide_activation(&state, false),
-        ActivationDecision::DeferUntilWake
-    );
-}
-
-#[test]
-fn activation_is_not_ready_without_a_staged_candidate() {
-    let state = UpdateAgentState::starting_at("v1.0.0");
-    assert_eq!(
-        decide_activation(&state, true),
-        ActivationDecision::NotReady
-    );
-}
-
-#[test]
 fn a_passing_health_check_promotes_the_candidate_to_current_and_last_known_good() {
     let state = UpdateAgentState {
         status: UpdateAgentStatus::Staged,
@@ -310,11 +275,6 @@ fn an_activating_candidate_is_not_redownloaded() {
     };
     let activating = begin_activation(&staged);
     assert_eq!(activating.status, UpdateAgentStatus::Activating);
-    assert_eq!(
-        decide_activation(&activating, true),
-        ActivationDecision::NotReady
-    );
-
     let (next, effect) = evaluate_candidate(&activating, release("v1.1.0"), now);
     assert_eq!(effect, PollEffect::NoAction);
     assert_eq!(next.status, UpdateAgentStatus::Activating);
