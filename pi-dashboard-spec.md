@@ -96,7 +96,7 @@ DEFAULT_STATIONS = [
 ## Configuration and delivery
 
 - Version `board.toml` in the repo. It defines: station filters and walking times, coordinates, time zone, competitions (each optionally with a followed team), display windows, an optional calendar, an optional ideas sheet and panel rotation.
-- Provision all provider credentials (SL API key if required, football-provider API keys, the calendar's secret iCal address) separately on the Pi — never in the repo.
+- Provision all provider credentials (SL API key if required, football-provider API keys, the calendar's secret iCal address) separately on the Pi — never in the repo. `deploy/install.sh --configure`, or one flag per setting (`--football-key`, `--highlightly-key`, `--calendar-url`, `--control-token`), asks for them without showing them, checks their format and tries them against their service, and writes them to `~/.config/pi-dashboard/env` (mode 600). A value the service refuses is not saved; one that can't be tried right now is saved and reported as not verified. Other lines in the file are kept, and nothing is installed.
 - Default display windows: 06:00–09:00 and 16:00–22:30 on weekdays, 08:00–23:00 on weekends.
 - Evaluate display windows in local civil time, including daylight-saving transitions.
 

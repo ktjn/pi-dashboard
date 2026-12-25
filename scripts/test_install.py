@@ -22,10 +22,11 @@ BASH = shutil.which("bash")
 BUNDLE = f"pi-dashboard-{TAG}-aarch64-unknown-linux-gnu.tar.gz"
 TOOLS = (
     "awk bash cat chmod grep install ln mkdir mktemp mv python3 rm sh"
-    " sha256sum tar tr gzip"
+    " sed sha256sum tar tr gzip"
 ).split()
 
 TOKEN = "github_pat_11TEST_token"
+REFUSED_KEY = "refused-key-0123456789"
 API = "https://api.github.com/repos/ktjn/pi-dashboard"
 
 # Answers from $STUB_DIR/responses/<URL with / as _>; 401 without the token.
@@ -33,6 +34,8 @@ CURL = """#!/bin/bash
 echo "$*" >> "$STUB_DIR/curl.log"
 while [ $# -gt 0 ]; do
   case "$1" in
+    -K) url="$(sed -n 's/^url = "\\(.*\\)"$/\\1/p' "$2")"; shift ;;
+    --max-time|--max-filesize) shift ;;
     -H) case "$2" in @*) auth="$(cat "${2#@}")" ;; esac; shift ;;
     -o) out=$2; shift ;;
     -w|--proto) shift ;;
@@ -41,6 +44,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ -e "$STUB_DIR/offline" ]; then printf 000; exit 6; fi
+case "$url" in
+  https://api.github.com/*) ;;
+  *)
+    printf '%s|%s\n' "$url" "$auth" >> "$STUB_DIR/sent.log"
+    [ "${auth#*: }" != "$REFUSED_KEY" ] || { printf 403; exit; }
+    auth="Authorization: Bearer $VALID_TOKEN" ;;
+esac
 [ "$auth" = "Authorization: Bearer $VALID_TOKEN" ] || { printf 401; exit; }
 body="$STUB_DIR/responses/${url//[\\/]/_}"
 [ -e "$body" ] || { printf 404; exit; }
@@ -67,7 +78,7 @@ def bundle_bytes() -> bytes:
     return buffer.getvalue()
 
 
-class InstallTest(unittest.TestCase):
+class InstallerCase(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -118,6 +129,7 @@ class InstallTest(unittest.TestCase):
             "HOME": str(self.home),
             "STUB_DIR": str(self.stubs),
             "VALID_TOKEN": TOKEN,
+            "REFUSED_KEY": REFUSED_KEY,
         }
         return subprocess.run(
             [BASH, ROOT / "deploy/install.sh", *args],
@@ -134,6 +146,8 @@ class InstallTest(unittest.TestCase):
         self.assertIn(message, result.stderr)
         self.assertFalse((self.home / "pi-dashboard/current").exists())
 
+
+class InstallTest(InstallerCase):
     def test_first_install_stores_the_token_privately(self) -> None:
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -181,6 +195,138 @@ class InstallTest(unittest.TestCase):
     def test_refuses_a_bundle_that_does_not_match_its_digest(self) -> None:
         self.respond("/releases/assets/2", f"{'0' * 64}  {BUNDLE}\n".encode())
         self.assert_refused("digest mismatch")
+
+
+FOOTBALL_URL = "https://api.football-data.org/v4/competitions/SA/standings"
+HIGHLIGHTLY_URL = (
+    "https://soccer.highlightly.net/leagues?leagueName=Allsvenskan&countryCode=SE"
+)
+ICAL_URL = "https://calendar.example/ical/a%40b/private-1/basic.ics"
+KEY = "good-key-0123456789"
+
+
+class ConfigureTest(InstallerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.stub("systemctl", '#!/bin/sh\necho "$*" >> "$STUB_DIR/systemctl.log"\n')
+        self.env_file = self.home / ".config/pi-dashboard/env"
+        self.answer(FOOTBALL_URL, b"{}")
+        self.answer(ICAL_URL, b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\n")
+        self.answer(HIGHLIGHTLY_URL, b'{"data": [{"id": 4242, "name": "Allsvenskan"}]}')
+
+    def answer(self, url: str, body: bytes) -> None:
+        (self.stubs / "responses" / url.replace("/", "_")).write_bytes(body)
+
+    def write_env(self, text: str) -> None:
+        self.env_file.parent.mkdir(parents=True)
+        self.env_file.write_text(text)
+
+    def write_board(self, text: str) -> None:
+        board = self.home / "pi-dashboard/current/board.toml"
+        board.parent.mkdir(parents=True)
+        board.write_text(text)
+
+    def log(self, name: str) -> str:
+        path = self.stubs / name
+        return path.read_text() if path.exists() else ""
+
+    def test_settings_are_stored_privately_and_other_lines_kept(self) -> None:
+        self.write_env(
+            "# mine\n# HIGHLIGHTLY_API_KEY=\nOTHER=1\nCALENDAR_ICAL_URL=old\n"
+        )
+        secrets = [KEY, f"{KEY}-2", ICAL_URL, "control-password-1"]
+        result = self.install("--configure", typed="\n".join(secrets))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            self.env_file.read_text(),
+            f"# mine\nOTHER=1\nFOOTBALL_DATA_ORG_API_KEY={KEY}\n"
+            f"HIGHLIGHTLY_API_KEY={KEY}-2\nCALENDAR_ICAL_URL={ICAL_URL}\n"
+            "REMOTE_CONTROL_TOKEN=control-password-1\n",
+        )
+        self.assertEqual(self.env_file.stat().st_mode & 0o777, 0o600)
+        sent = self.log("sent.log")
+        self.assertIn(f"{FOOTBALL_URL}|X-Auth-Token: {KEY}\n", sent)
+        self.assertIn(f"{HIGHLIGHTLY_URL}|x-rapidapi-key: {KEY}-2\n", sent)
+        for secret in secrets:
+            self.assertNotIn(secret, result.stdout + result.stderr)
+            self.assertNotIn(secret, self.log("curl.log"))
+        self.assertIn("try-restart pi-dashboard.service", self.log("systemctl.log"))
+        self.assertFalse((self.home / "pi-dashboard/current").exists())
+
+    def test_enter_keeps_and_rechecks_the_stored_value(self) -> None:
+        self.write_env(f"FOOTBALL_DATA_ORG_API_KEY={KEY}\n")
+        result = self.install("--football-key", typed="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Unchanged: works", result.stdout)
+        self.assertEqual(
+            self.env_file.read_text(), f"FOOTBALL_DATA_ORG_API_KEY={KEY}\n"
+        )
+        self.assertEqual(self.log("systemctl.log"), "")
+
+    def test_a_refused_key_keeps_the_stored_one(self) -> None:
+        self.write_env(f"FOOTBALL_DATA_ORG_API_KEY={KEY}\n")
+        result = self.install("--football-key", typed=REFUSED_KEY)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NOT SAVED: football-data.org refused it", result.stdout)
+        self.assertEqual(
+            self.env_file.read_text(), f"FOOTBALL_DATA_ORG_API_KEY={KEY}\n"
+        )
+
+    def test_malformed_values_are_not_sent_or_saved(self) -> None:
+        for flag, value in (
+            ("--football-key", "short"),
+            ("--calendar-url", "http://calendar.example/basic.ics"),
+            ("--calendar-url", 'https://calendar.example/"x'),
+            ("--control-token", "has spaces in the middle"),
+        ):
+            with self.subTest(flag=flag, value=value):
+                result = self.install(flag, typed=value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("NOT SAVED", result.stdout)
+        self.assertEqual(self.log("sent.log"), "")
+        self.assertFalse(self.env_file.exists())
+
+    def test_a_calendar_page_that_is_not_a_feed_is_refused(self) -> None:
+        self.answer(ICAL_URL, b"<html>sign in</html>")
+        result = self.install("--calendar-url", typed=ICAL_URL)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not an iCal feed", result.stdout)
+        self.assertFalse(self.env_file.exists())
+
+    def test_a_key_that_cannot_be_tried_is_saved_as_unverified(self) -> None:
+        (self.stubs / "offline").touch()
+        result = self.install("--football-key", typed=KEY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("not verified", result.stdout)
+        self.assertIn(KEY, self.env_file.read_text())
+
+    def test_a_wrong_allsvenskan_id_and_unshared_sheet_are_reported(self) -> None:
+        self.write_board(
+            'highlightly_league_id = 113\n[ideas]\nspreadsheet_id = "abc"\n'
+        )
+        self.answer(
+            "https://docs.google.com/spreadsheets/d/abc/gviz/tq?tqx=out:csv",
+            b"<!DOCTYPE html><html>sign in</html>",
+        )
+        result = self.install("--highlightly-key", typed=KEY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("league 4242 there and board.toml says 113", result.stdout)
+        self.assertIn("Ideas sheet: not readable", result.stdout)
+
+    def test_a_control_password_can_be_made(self) -> None:
+        result = self.install("--control-token", typed="new")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(
+            self.env_file.read_text(), r"^REMOTE_CONTROL_TOKEN=[0-9a-f]{32}\n$"
+        )
+
+    def test_a_value_on_the_command_line_is_refused_without_repeating_it(self) -> None:
+        for args in ((f"--football-key={KEY}",), ("--football-key", KEY)):
+            with self.subTest(args=args):
+                result = self.install(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(KEY, result.stdout + result.stderr)
+        self.assertFalse(self.env_file.exists())
 
 
 if __name__ == "__main__":
