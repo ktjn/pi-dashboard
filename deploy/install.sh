@@ -193,7 +193,7 @@ else
   chmod 600 "$CONFIG_DIR/telemetry.env"
 fi
 if ! id -nG | tr ' ' '\n' | grep -qxE 'adm|systemd-journal'; then
-  echo "Note: add $(id -un) to the adm group for kernel warnings in telemetry: sudo usermod -aG adm $(id -un)"
+  echo "Note: add $(id -un) to the adm group to read the logs and for kernel warnings in telemetry: sudo usermod -aG adm $(id -un)"
 fi
 
 systemctl --user daemon-reload
@@ -209,5 +209,7 @@ else
 fi
 
 echo "Installed ${tag} in $ROOT."
-echo "Logs:    journalctl --user -u pi-dashboard -u pi-dashboard-update -u pi-dashboard-otelcol -f"
-echo "Updates: checked every 30 min; state in $ROOT/update-state.json"
+# Not `journalctl --user`: it needs a persistent journal, and Raspberry Pi OS
+# keeps the journal in memory.
+echo "Logs:    journalctl --user-unit pi-dashboard --user-unit pi-dashboard-update --user-unit pi-dashboard-otelcol -f"
+echo "Updates: checked every 5 min; state in $ROOT/update-state.json"

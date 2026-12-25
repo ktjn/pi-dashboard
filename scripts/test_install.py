@@ -144,6 +144,8 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.token_file.stat().st_mode & 0o777, 0o600)
         self.assertNotIn(TOKEN, result.stdout + result.stderr)
         self.assertNotIn(TOKEN, (self.stubs / "curl.log").read_text())
+        # `journalctl --user` shows nothing on Pi OS's in-memory journal.
+        self.assertIn("journalctl --user-unit pi-dashboard ", result.stdout)
 
     def test_reinstall_uses_the_stored_token_and_a_chosen_tag(self) -> None:
         self.assertEqual(self.install().returncode, 0)
