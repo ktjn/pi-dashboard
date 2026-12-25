@@ -3,6 +3,7 @@
 //! sheet's `Idéer` and `Förhållanden` tabs and picks [`DAILY_PICKS`] ideas
 //! per local day that fit the season, the date and today's forecast.
 use crate::clock::LocalClock;
+use crate::lang::Language;
 use crate::weather::{RAIN_TODAY_THRESHOLD_PCT, WeatherPanelState, todays_rain};
 use jiff::civil::{Date, Weekday};
 use serde::{Deserialize, Serialize};
@@ -27,16 +28,6 @@ pub enum Setting {
     Outdoor,
     Indoor,
     Either,
-}
-
-impl Setting {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Outdoor => "ute",
-            Self::Indoor => "inne",
-            Self::Either => "inne eller ute",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -676,11 +667,11 @@ impl IdeasStore {
 }
 
 /// Second line of a pick: duration and setting, e.g. `2 h · ute`.
-pub fn idea_subtitle(idea: &Idea) -> String {
+pub fn idea_subtitle(idea: &Idea, lang: Language) -> String {
     if idea.duration.is_empty() {
-        idea.setting.label().to_string()
+        lang.setting(idea.setting).to_string()
     } else {
-        format!("{} · {}", idea.duration, idea.setting.label())
+        format!("{} · {}", idea.duration, lang.setting(idea.setting))
     }
 }
 

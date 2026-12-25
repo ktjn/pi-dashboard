@@ -4,6 +4,7 @@ use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::departures::{Departure, DeparturesPanelState};
 use crate::ideas::IDEAS_PANEL_ID;
+use crate::lang::Language;
 use crate::standings::StandingsPanelState;
 use crate::touch::TouchTarget;
 use crate::weather::WeatherPanelState;
@@ -41,7 +42,7 @@ pub const STANDINGS_ROW_HEIGHT: f32 = 52.0;
 const STANDINGS_BODY_HEIGHT: f32 = 680.0;
 const MAX_INLINE_DISRUPTION_CHARS: usize = 40;
 
-pub fn format_local_date(clock: &LocalClock) -> String {
+pub fn format_local_date(clock: &LocalClock, lang: Language) -> String {
     let parsed = i8::try_from(clock.month)
         .ok()
         .zip(i8::try_from(clock.day).ok())
@@ -51,31 +52,12 @@ pub fn format_local_date(clock: &LocalClock) -> String {
         return format!("{:04}-{:02}-{:02}", clock.year, clock.month, clock.day);
     };
 
-    let weekday = match date.weekday() {
-        jiff::civil::Weekday::Monday => "Mon",
-        jiff::civil::Weekday::Tuesday => "Tue",
-        jiff::civil::Weekday::Wednesday => "Wed",
-        jiff::civil::Weekday::Thursday => "Thu",
-        jiff::civil::Weekday::Friday => "Fri",
-        jiff::civil::Weekday::Saturday => "Sat",
-        jiff::civil::Weekday::Sunday => "Sun",
-    };
-    let month = match date.month() {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => return format!("{:04}-{:02}-{:02}", clock.year, clock.month, clock.day),
-    };
-    format!("{weekday} {} {month}", date.day())
+    format!(
+        "{} {} {}",
+        lang.weekday_short(date.weekday()),
+        date.day(),
+        lang.month_short(date.month())
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,14 +122,14 @@ pub enum DaylightTrendDirection {
     Unchanged,
 }
 
-/// Day-over-day change in daylight length, e.g. "▲ 2m 13s".
+/// Day-over-day change in daylight length, e.g. "▲ 2 min 13 s".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaylightTrend {
     pub direction: DaylightTrendDirection,
     pub text: String,
 }
 
-pub fn format_daylight_trend(change: jiff::SignedDuration) -> DaylightTrend {
+pub fn format_daylight_trend(change: jiff::SignedDuration, lang: Language) -> DaylightTrend {
     let seconds = change.as_secs_f64().round() as i64;
     let magnitude = seconds.unsigned_abs();
     let (direction, arrow) = match seconds.signum() {
@@ -155,11 +137,7 @@ pub fn format_daylight_trend(change: jiff::SignedDuration) -> DaylightTrend {
         -1 => (DaylightTrendDirection::Shorter, "\u{25BC}"),
         _ => (DaylightTrendDirection::Unchanged, "\u{00B1}"),
     };
-    let amount = if magnitude >= 60 {
-        format!("{}m {:02}s", magnitude / 60, magnitude % 60)
-    } else {
-        format!("{magnitude}s")
-    };
+    let amount = lang.minutes_seconds(magnitude);
     DaylightTrend {
         direction,
         text: format!("{arrow} {amount}"),
@@ -170,10 +148,10 @@ fn format_hhmm(datetime: jiff::civil::DateTime) -> String {
     format!("{:02}:{:02}", datetime.hour(), datetime.minute())
 }
 
-pub fn format_daylight_strip(window: &DaylightWindow) -> DaylightStripDisplay {
+pub fn format_daylight_strip(window: &DaylightWindow, lang: Language) -> DaylightStripDisplay {
     let duration_text = match window.daylight_duration() {
-        Ok(span) => format!("{}h {:02}m daylight", span.get_hours(), span.get_minutes()),
-        Err(_) => "daylight duration unavailable".to_string(),
+        Ok(span) => lang.daylight_duration(span.get_hours(), span.get_minutes()),
+        Err(_) => lang.daylight_unavailable().to_string(),
     };
 
     DaylightStripDisplay {
@@ -182,7 +160,9 @@ pub fn format_daylight_strip(window: &DaylightWindow) -> DaylightStripDisplay {
         sunset_text: format_hhmm(window.sunset),
         civil_dusk_text: format_hhmm(window.civil_dusk),
         duration_text,
-        trend: window.change_since_yesterday.map(format_daylight_trend),
+        trend: window
+            .change_since_yesterday
+            .map(|change| format_daylight_trend(change, lang)),
     }
 }
 
@@ -195,7 +175,8 @@ pub struct DeparturesPanelDisplay {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedDepartureDetail {
     pub full_disruption: Option<String>,
-    pub upcoming: Vec<String>,
+    /// Countdowns in minutes of the next departures.
+    pub upcoming: Vec<i64>,
 }
 
 pub const MAX_DEPARTURES_PER_PANEL: usize = 6;
@@ -225,13 +206,13 @@ pub struct StationHeaderMeta<'a> {
     pub walk_time_min: u32,
 }
 
-fn format_countdown(countdown_min: i64) -> String {
+pub fn format_countdown(countdown_min: i64, lang: Language) -> String {
     if countdown_min < -1 {
-        "För sent".to_string()
+        lang.too_late().to_string()
     } else if countdown_min <= 0 {
-        "Gå nu".to_string()
+        lang.leave_now().to_string()
     } else {
-        format!("Gå om {countdown_min} min")
+        format!("{} {countdown_min} min", lang.leave_in())
     }
 }
 
@@ -244,7 +225,7 @@ fn truncate_inline_disruption(text: &str) -> String {
 }
 
 fn format_departure_line(departure: &Departure) -> String {
-    let countdown = format_countdown(departure.countdown_min);
+    let countdown = format_countdown(departure.countdown_min, Language::Swedish);
     let disruption = departure
         .disruption
         .as_deref()
@@ -306,7 +287,7 @@ pub fn format_expanded_departure_detail(
     let upcoming = upcoming_source
         .iter()
         .take(3)
-        .map(|departure| format_countdown(departure.countdown_min))
+        .map(|departure| departure.countdown_min)
         .collect();
 
     Some(ExpandedDepartureDetail {
@@ -381,23 +362,23 @@ pub struct HeroCountdown {
     pub unit: &'static str,
 }
 
-pub fn hero_countdown(countdown_min: i64) -> HeroCountdown {
+pub fn hero_countdown(countdown_min: i64, lang: Language) -> HeroCountdown {
     match classify_countdown_urgency(countdown_min) {
         CountdownUrgency::Comfortable => HeroCountdown {
-            lead: "Gå om",
+            lead: lang.leave_in(),
             value: countdown_min.to_string(),
             unit: "min",
         },
         _ => HeroCountdown {
             lead: "",
-            value: format_countdown(countdown_min),
+            value: format_countdown(countdown_min, lang),
             unit: "",
         },
     }
 }
 
 /// "sedan 3 · 11 · 19 min" for the countdowns after a group's first one.
-pub fn format_following_countdowns(following: &[i64]) -> Option<String> {
+pub fn format_following_countdowns(following: &[i64], lang: Language) -> Option<String> {
     if following.is_empty() {
         return None;
     }
@@ -406,7 +387,7 @@ pub fn format_following_countdowns(following: &[i64]) -> Option<String> {
         .take(MAX_FOLLOWING_COUNTDOWNS)
         .map(|countdown| (*countdown).max(0).to_string())
         .collect();
-    Some(format!("sedan {} min", values.join(" · ")))
+    Some(lang.then_in(&values.join(" · ")))
 }
 
 /// Departures of one line towards one destination, in time order.
@@ -478,7 +459,7 @@ pub struct ExpandedDetailLayout {
     pub y: f32,
     pub height: f32,
     pub disruption_lines: Vec<String>,
-    pub upcoming: Vec<String>,
+    pub upcoming: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -496,13 +477,21 @@ pub struct DisruptionLayout {
     pub lines: Vec<String>,
 }
 
+/// Why a station card has no departure rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyDepartures {
+    NoneScheduled,
+    FeedUnavailable,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StationCardLayout {
     pub top: f32,
     pub bottom: f32,
-    pub stale_note: Option<String>,
+    /// Age of the departures, only once they are stale.
+    pub stale_age_min: Option<i64>,
     pub rows: Vec<DepartureRowLayout>,
-    pub empty_status_text: Option<&'static str>,
+    pub empty: Option<EmptyDepartures>,
     pub disruption: Option<DisruptionLayout>,
 }
 
@@ -512,18 +501,23 @@ pub fn compute_station_layout(
     top: f32,
     expanded_departure: Option<&str>,
 ) -> StationCardLayout {
-    let (departures, stale_note, empty_status_text) = match state {
-        DeparturesPanelState::Fresh(departures) => (
-            departures.as_slice(),
-            None,
-            departures.is_empty().then_some("no departures"),
-        ),
+    let none_scheduled = |departures: &[Departure]| {
+        departures
+            .is_empty()
+            .then_some(EmptyDepartures::NoneScheduled)
+    };
+    let (departures, stale_age_min, empty) = match state {
+        DeparturesPanelState::Fresh(departures) => {
+            (departures.as_slice(), None, none_scheduled(departures))
+        }
         DeparturesPanelState::Stale { departures, age } => (
             departures.as_slice(),
-            Some(format!("updated {} min ago", age.whole_minutes())),
-            departures.is_empty().then_some("no departures"),
+            Some(age.whole_minutes()),
+            none_scheduled(departures),
         ),
-        DeparturesPanelState::Unavailable => (&[][..], None, Some("departures unavailable")),
+        DeparturesPanelState::Unavailable => {
+            (&[][..], None, Some(EmptyDepartures::FeedUnavailable))
+        }
     };
 
     let mut y = top + STATION_CARD_PADDING_Y + STATION_HEADER_HEIGHT;
@@ -595,9 +589,9 @@ pub fn compute_station_layout(
     StationCardLayout {
         top,
         bottom,
-        stale_note,
+        stale_age_min,
         rows,
-        empty_status_text,
+        empty,
         disruption,
     }
 }
@@ -1122,34 +1116,39 @@ mod tests {
             change_since_yesterday: None,
         };
 
-        let display = format_daylight_strip(&window);
+        let display = format_daylight_strip(&window, Language::Swedish);
 
         assert_eq!(display.civil_dawn_text, "01:58");
         assert_eq!(display.sunrise_text, "03:31");
         assert_eq!(display.sunset_text, "22:09");
         assert_eq!(display.civil_dusk_text, "23:41");
-        assert_eq!(display.duration_text, "18h 38m daylight");
+        assert_eq!(display.duration_text, "18 h 38 min dagsljus");
+        assert_eq!(
+            format_daylight_strip(&window, Language::English).duration_text,
+            "18h 38m daylight"
+        );
     }
 
     #[test]
     fn formats_daylight_trend_with_direction_and_whole_seconds() {
         use jiff::SignedDuration;
 
-        let trend = |millis| format_daylight_trend(SignedDuration::from_millis(millis));
+        let trend =
+            |millis| format_daylight_trend(SignedDuration::from_millis(millis), Language::Swedish);
 
         let longer = trend(133_400);
         assert_eq!(longer.direction, DaylightTrendDirection::Longer);
-        assert_eq!(longer.text, "\u{25B2} 2m 13s");
+        assert_eq!(longer.text, "\u{25B2} 2 min 13 s");
 
         let shorter = trend(-41_400);
         assert_eq!(shorter.direction, DaylightTrendDirection::Shorter);
-        assert_eq!(shorter.text, "\u{25BC} 41s");
+        assert_eq!(shorter.text, "\u{25BC} 41 s");
 
-        assert_eq!(trend(-60_000).text, "\u{25BC} 1m 00s");
+        assert_eq!(trend(-60_000).text, "\u{25BC} 1 min 00 s");
 
         let flat = trend(400);
         assert_eq!(flat.direction, DaylightTrendDirection::Unchanged);
-        assert_eq!(flat.text, "\u{00B1} 0s");
+        assert_eq!(flat.text, "\u{00B1} 0 s");
     }
 
     #[test]
@@ -1169,11 +1168,16 @@ mod tests {
             sunset_utc: sunset.in_tz("UTC").unwrap().timestamp(),
             change_since_yesterday: None,
         };
-        assert_eq!(format_daylight_strip(&window).trend, None);
+        assert_eq!(
+            format_daylight_strip(&window, Language::Swedish).trend,
+            None
+        );
 
         window.change_since_yesterday = Some(jiff::SignedDuration::from_secs(-41));
-        let trend = format_daylight_strip(&window).trend.expect("trend shown");
-        assert_eq!(trend.text, "\u{25BC} 41s");
+        let trend = format_daylight_strip(&window, Language::Swedish)
+            .trend
+            .expect("trend shown");
+        assert_eq!(trend.text, "\u{25BC} 41 s");
     }
 
     #[test]
@@ -1431,14 +1435,7 @@ mod tests {
         let detail = format_expanded_departure_detail(&state, "9324:10:Kungsträdgården")
             .expect("detail present");
         assert_eq!(detail.full_disruption, Some(long_disruption.to_string()));
-        assert_eq!(
-            detail.upcoming,
-            vec![
-                "Gå om 4 min".to_string(),
-                "Gå om 14 min".to_string(),
-                "Gå om 24 min".to_string(),
-            ]
-        );
+        assert_eq!(detail.upcoming, vec![4, 14, 24]);
     }
 
     #[test]
@@ -1474,10 +1471,7 @@ mod tests {
 
         let detail = format_expanded_departure_detail(&state, "9324:10:Kungsträdgården")
             .expect("detail present");
-        assert_eq!(
-            detail.upcoming,
-            vec!["Gå om 4 min".to_string(), "Gå om 14 min".to_string()]
-        );
+        assert_eq!(detail.upcoming, vec![4, 14]);
     }
 
     #[test]
@@ -1495,7 +1489,7 @@ mod tests {
 
         let detail = format_expanded_departure_detail(&state, "9324:10:Kungsträdgården")
             .expect("detail present");
-        assert_eq!(detail.upcoming, vec!["För sent".to_string()]);
+        assert_eq!(detail.upcoming, vec![-5]);
     }
 
     #[test]
@@ -1524,10 +1518,7 @@ mod tests {
         let fallback = format_expanded_departure_detail(&state, "9324:10:Other")
             .expect("fallback detail present");
         assert_eq!(fallback.full_disruption, None);
-        assert_eq!(
-            fallback.upcoming,
-            vec!["Gå nu".to_string(), "Gå om 6 min".to_string()]
-        );
+        assert_eq!(fallback.upcoming, vec![0, 6]);
 
         assert_eq!(
             format_expanded_departure_detail(&DeparturesPanelState::Unavailable, "9324:10:Other"),
@@ -2056,12 +2047,12 @@ mod tests {
     #[test]
     fn format_local_date_formats_weekday_day_and_short_month() {
         let cases = [
-            ((2026, 11, 28), "Sat 28 Nov"),
-            ((2026, 1, 5), "Mon 5 Jan"),
-            ((2024, 2, 29), "Thu 29 Feb"),
-            ((2026, 7, 1), "Wed 1 Jul"),
-            ((2026, 12, 31), "Thu 31 Dec"),
-            ((2026, 5, 10), "Sun 10 May"),
+            ((2026, 11, 28), "Lör 28 nov"),
+            ((2026, 1, 5), "Mån 5 jan"),
+            ((2024, 2, 29), "Tor 29 feb"),
+            ((2026, 7, 1), "Ons 1 jul"),
+            ((2026, 12, 31), "Tor 31 dec"),
+            ((2026, 5, 10), "Sön 10 maj"),
         ];
         for ((year, month, day), expected) in cases {
             let local = LocalClock {
@@ -2072,8 +2063,17 @@ mod tests {
                 minute: 0,
                 second: 0,
             };
-            assert_eq!(format_local_date(&local), expected);
+            assert_eq!(format_local_date(&local, Language::Swedish), expected);
         }
+        let may = LocalClock {
+            year: 2026,
+            month: 5,
+            day: 10,
+            hour: 12,
+            minute: 0,
+            second: 0,
+        };
+        assert_eq!(format_local_date(&may, Language::English), "Sun 10 May");
     }
 
     #[test]
@@ -2086,7 +2086,10 @@ mod tests {
             minute: 0,
             second: 0,
         };
-        assert_eq!(format_local_date(&invalid_month), "2026-13-01");
+        assert_eq!(
+            format_local_date(&invalid_month, Language::Swedish),
+            "2026-13-01"
+        );
 
         let invalid_day = LocalClock {
             year: 2026,
@@ -2096,7 +2099,10 @@ mod tests {
             minute: 0,
             second: 0,
         };
-        assert_eq!(format_local_date(&invalid_day), "2026-02-30");
+        assert_eq!(
+            format_local_date(&invalid_day, Language::Swedish),
+            "2026-02-30"
+        );
 
         let out_of_i8 = LocalClock {
             year: 2026,
@@ -2106,7 +2112,10 @@ mod tests {
             minute: 0,
             second: 0,
         };
-        assert_eq!(format_local_date(&out_of_i8), "2026-200-99");
+        assert_eq!(
+            format_local_date(&out_of_i8, Language::Swedish),
+            "2026-200-99"
+        );
     }
 
     #[test]
@@ -2213,23 +2222,25 @@ mod tests {
     #[test]
     fn hero_countdown_splits_number_from_lead_and_unit() {
         assert_eq!(
-            hero_countdown(4),
+            hero_countdown(4, Language::Swedish),
             HeroCountdown {
                 lead: "Gå om",
                 value: "4".to_string(),
                 unit: "min",
             }
         );
-        assert_eq!(hero_countdown(0).value, "Gå nu");
-        assert_eq!(hero_countdown(0).lead, "");
-        assert_eq!(hero_countdown(-5).value, "För sent");
+        assert_eq!(hero_countdown(0, Language::Swedish).value, "Gå nu");
+        assert_eq!(hero_countdown(0, Language::Swedish).lead, "");
+        assert_eq!(hero_countdown(-5, Language::Swedish).value, "För sent");
+        assert_eq!(hero_countdown(4, Language::English).lead, "Go in");
+        assert_eq!(hero_countdown(0, Language::English).value, "Go now");
     }
 
     #[test]
     fn following_countdowns_list_at_most_three_and_never_negative() {
-        assert_eq!(format_following_countdowns(&[]), None);
+        assert_eq!(format_following_countdowns(&[], Language::Swedish), None);
         assert_eq!(
-            format_following_countdowns(&[-1, 3, 11, 19]).as_deref(),
+            format_following_countdowns(&[-1, 3, 11, 19], Language::Swedish).as_deref(),
             Some("sedan 0 · 3 · 11 min")
         );
     }
@@ -2322,7 +2333,7 @@ mod tests {
             age: Duration::minutes(4),
         };
         let card = compute_station_layout(9325, &state, 0.0, None);
-        assert_eq!(card.stale_note.as_deref(), Some("updated 4 min ago"));
+        assert_eq!(card.stale_age_min, Some(4));
     }
     #[test]
     fn team_matching_is_whole_word_and_case_insensitive() {

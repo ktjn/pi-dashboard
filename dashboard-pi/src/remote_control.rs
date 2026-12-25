@@ -9,6 +9,7 @@ use axum::{Json, Router};
 use dashboard_core::calendar::CalendarPanelState;
 use dashboard_core::departures::DeparturesPanelState;
 use dashboard_core::ideas::IdeasPanelState;
+use dashboard_core::lang::Language;
 use dashboard_core::schedule::{
     DisplayState, OverridePower, OverrideState, active_override_power, is_within_display_window,
     next_window_boundary, reconcile, resolved_power,
@@ -140,6 +141,7 @@ pub fn read_override_state(path: &Path) -> Option<OverrideState> {
 
 #[derive(Clone)]
 pub struct RemoteControlState {
+    pub language: Language,
     pub expected_token: Arc<String>,
     pub override_path: Arc<PathBuf>,
     pub override_cache: Arc<Mutex<Option<OverrideState>>>,
@@ -202,9 +204,22 @@ pub fn remote_control_router(state: RemoteControlState) -> Router {
 /// path to get wrong. The page itself requires no token to load; it only
 /// sends one with each `/status`/`/control` call it makes from the
 /// browser, same as a user hitting those endpoints directly.
-async fn index_handler() -> Html<&'static str> {
-    Html(include_str!("../web/control.html"))
+///
+/// The page carries both languages and shows the one named by its `lang`
+/// attribute, which is Swedish in the file.
+async fn index_handler(State(state): State<RemoteControlState>) -> Html<String> {
+    Html(localized_control_page(state.language))
 }
+
+fn localized_control_page(language: Language) -> String {
+    include_str!("../web/control.html").replacen(
+        CONTROL_PAGE_LANG,
+        &format!("<html lang=\"{}\">", language.code()),
+        1,
+    )
+}
+
+const CONTROL_PAGE_LANG: &str = "<html lang=\"sv\">";
 
 /// Delegates to `subtle` rather than a hand-rolled accumulator: a
 /// branchless XOR-and-OR loop is the right shape for constant-time
@@ -558,6 +573,7 @@ mod tests {
         now: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
     ) -> RemoteControlState {
         RemoteControlState {
+            language: Language::Swedish,
             expected_token: Arc::new(expected_token.to_string()),
             override_path: Arc::new(override_path),
             override_cache: Arc::new(Mutex::new(None)),
@@ -1377,6 +1393,29 @@ mod tests {
         // must not overwrite the UI with a stale status report.
         assert!(html.contains("requestSeq"));
         assert!(html.contains("latestAppliedSeq"));
+    }
+
+    #[tokio::test]
+    async fn control_page_is_served_in_the_configured_language() {
+        for (language, expected) in [
+            (Language::Swedish, "<html lang=\"sv\">"),
+            (Language::English, "<html lang=\"en\">"),
+        ] {
+            let state = RemoteControlState {
+                language,
+                ..test_state(unique_override_path("page-language"), "secret-token")
+            };
+            let request = Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .expect("request must build");
+            let response = remote_control_router(state)
+                .oneshot(request)
+                .await
+                .expect("router must respond");
+            let page = String::from_utf8(body_bytes(response).await.to_vec()).expect("utf-8 page");
+            assert!(page.contains(expected), "{language:?}");
+        }
     }
 
     #[tokio::test]

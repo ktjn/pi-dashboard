@@ -7,17 +7,19 @@ use crate::calendar::{CalendarPanelState, MAX_CALENDAR_ROWS, upcoming_calendar_r
 use crate::clock::LocalClock;
 use crate::daylight::DaylightWindow;
 use crate::ideas::{Idea, idea_subtitle};
+use crate::lang::Language;
 use crate::render::{
     CountdownTone, DISRUPTION_LINE_HEIGHT, DashboardLayout, DaylightTrendDirection,
-    DepartureRowLayout, HEADER_HEIGHT, IDEA_EXPANDED_ROW_HEIGHT, IDEA_ROW_HEIGHT,
+    DepartureRowLayout, EmptyDepartures, HEADER_HEIGHT, IDEA_EXPANDED_ROW_HEIGHT, IDEA_ROW_HEIGHT,
     MAX_STANDINGS_ROWS_PER_PANEL, SCREEN_MARGIN_X, STANDINGS_COL_HEADER_HEIGHT,
     STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT, STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT,
     StandingsLine, StandingsRenderContext, StandingsZone, StationCardLayout, StationHeaderMeta,
-    classify_standings_zone, countdown_tone, format_daylight_strip, format_following_countdowns,
-    format_local_date, hero_countdown, idea_row_spans, select_standings_lines,
+    classify_standings_zone, countdown_tone, format_countdown, format_daylight_strip,
+    format_following_countdowns, format_local_date, hero_countdown, idea_row_spans,
+    select_standings_lines,
 };
 use crate::standings::{StandingsPanelState, StandingsRow};
-use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color, mode_label};
+use crate::theme::{GlancePalette, Theme, badge_text_color, glance_mode_color};
 use crate::weather::{
     RAIN_TODAY_THRESHOLD_PCT, RainOutlook, WeatherPanelState, rain_outlook, todays_rain,
 };
@@ -59,13 +61,10 @@ pub fn rain_bar_height(pct: Option<u8>, max_height: f32) -> f32 {
 
 /// Text of the rain-today badge; `None` when today's outlook is unknown
 /// (no data, feed unavailable, or a reading forecast for another day).
-pub fn format_rain_today(outlook: RainOutlook) -> Option<String> {
+pub fn format_rain_today(outlook: RainOutlook, lang: Language) -> Option<String> {
     match outlook {
-        RainOutlook::Wet(kind, pct) => Some(format!(
-            "{} TODAY · {pct}%",
-            kind.label().to_ascii_uppercase()
-        )),
-        RainOutlook::Dry(pct) => Some(format!("DRY TODAY · {pct}%")),
+        RainOutlook::Wet(kind, pct) => Some(lang.wet_today(pct, kind)),
+        RainOutlook::Dry(pct) => Some(lang.dry_today(pct)),
         RainOutlook::Unknown => None,
     }
 }
@@ -73,7 +72,7 @@ pub fn format_rain_today(outlook: RainOutlook) -> Option<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeatherHeaderText {
     pub temperature: Option<String>,
-    /// e.g. `82%`; `None` when the reading carried no humidity.
+    /// e.g. `82 %`; `None` when the reading carried no humidity.
     pub humidity: Option<String>,
     pub detail: String,
     pub age: Option<String>,
@@ -83,7 +82,7 @@ pub struct WeatherHeaderText {
 /// Header weather text. The age of the reading is always shown
 /// (`req-clock-weather-func`), muted while fresh and in the warning color
 /// once stale.
-pub fn format_weather_header(state: &WeatherPanelState) -> WeatherHeaderText {
+pub fn format_weather_header(state: &WeatherPanelState, lang: Language) -> WeatherHeaderText {
     match state {
         WeatherPanelState::Fresh { reading, age } | WeatherPanelState::Stale { reading, age } => {
             let stale = matches!(state, WeatherPanelState::Stale { .. });
@@ -91,16 +90,13 @@ pub fn format_weather_header(state: &WeatherPanelState) -> WeatherHeaderText {
             let temp = if temp == 0.0 { 0.0 } else { temp };
             WeatherHeaderText {
                 temperature: Some(format!("{temp:.0}°")),
-                humidity: reading.humidity_pct.map(|pct| format!("{pct}%")),
-                detail: format!(
-                    "{}% {} next hour",
-                    reading.precip_probability_pct,
-                    reading.precip_kind.label()
-                ),
+                humidity: reading.humidity_pct.map(|pct| lang.percent(pct)),
+                detail: lang
+                    .precipitation_next_hour(reading.precip_probability_pct, reading.precip_kind),
                 age: Some(if stale {
-                    format!("stale · {} min old", age.whole_minutes())
+                    lang.stale_reading(age.whole_minutes())
                 } else {
-                    format!("updated {} min ago", age.whole_minutes())
+                    lang.reading_age(age.whole_minutes())
                 }),
                 age_is_warning: stale,
             }
@@ -108,7 +104,7 @@ pub fn format_weather_header(state: &WeatherPanelState) -> WeatherHeaderText {
         WeatherPanelState::Unavailable => WeatherHeaderText {
             temperature: None,
             humidity: None,
-            detail: "weather unavailable".to_string(),
+            detail: lang.weather_unavailable().to_string(),
             age: None,
             age_is_warning: true,
         },
@@ -541,13 +537,19 @@ fn draw_header(
         184,
         colors.text,
     );
-    let date_text = format_local_date(clock);
+    let date_text = format_local_date(clock, theme.lang);
     draw_text(&date_text, left, 216.0, theme.sans, 40, colors.muted);
 
     // Solid amber for rain, a quiet surface pill for dry: rain is the one
     // that changes what you do, so only it should catch the eye.
+    let text = format_weather_header(weather, theme.lang);
+    let detail_w = text_width(&text.detail, theme.sans, 36);
+    let age_w = text
+        .age
+        .as_deref()
+        .map_or(0.0, |age| text_width(age, theme.sans, 30));
     let outlook = rain_outlook(weather, clock);
-    if let Some(label) = format_rain_today(outlook) {
+    if let Some(label) = format_rain_today(outlook, theme.lang) {
         let fill = match outlook {
             RainOutlook::Wet(..) => colors.now_fill,
             _ => colors.surface,
@@ -559,13 +561,13 @@ fn draw_header(
                 &day.hourly_pct,
                 clock.hour,
                 badge_x + badge_w + 24.0,
-                RAIN_STRIP_RIGHT,
+                // The weather lines on its right differ in length by language.
+                RAIN_STRIP_RIGHT.min(right - detail_w.max(age_w) - 16.0),
                 colors,
             );
         }
     }
 
-    let text = format_weather_header(weather);
     match &text.temperature {
         Some(temperature) => {
             draw_text_right(temperature, right, 128.0, theme.display, 132, colors.text);
@@ -582,7 +584,7 @@ fn draw_header(
                     colors.text,
                 );
                 draw_text_right(
-                    "humidity",
+                    theme.lang.humidity(),
                     humidity_right,
                     134.0,
                     theme.sans,
@@ -638,7 +640,7 @@ fn draw_station_card(
     let header_y = card.top + STATION_CARD_PADDING_Y;
     let header_mid = header_y + STATION_HEADER_HEIGHT / 2.0;
     let badge_w = draw_badge(
-        mode_label(meta.mode),
+        theme.lang.transit_mode(meta.mode),
         inner_x,
         header_mid - 20.0,
         40.0,
@@ -649,14 +651,15 @@ fn draw_station_card(
     // The stale pill's position is needed up front so the name/walk text
     // can be fit into whatever room is left before it, rather than drawn
     // blind and overlapping once the pill is added after.
-    let stale_pill = card.stale_note.as_ref().map(|note| {
+    let stale_pill = card.stale_age_min.map(|minutes| {
+        let note = theme.lang.updated_ago(minutes);
         let size = 28;
-        let pill_w = text_width(note, theme.sans, size) + 36.0;
+        let pill_w = text_width(&note, theme.sans, size) + 36.0;
         (note, inner_right - pill_w, pill_w, size)
     });
     let header_right_limit = stale_pill
         .as_ref()
-        .map(|&(_, pill_x, _, _)| pill_x - 16.0)
+        .map(|(_, pill_x, _, _)| pill_x - 16.0)
         .unwrap_or(inner_right);
 
     let name_x = inner_x + badge_w + 20.0;
@@ -669,7 +672,7 @@ fn draw_station_card(
         46,
         colors.text,
     );
-    let walk = format!("{} min walk", meta.walk_time_min);
+    let walk = theme.lang.walk_time(meta.walk_time_min);
     let walk_x = name_x + text_width(&name, theme.display, 46) + 20.0;
     let walk = fit_text(&walk, header_right_limit - walk_x, theme.sans, 32);
     draw_text(
@@ -692,7 +695,7 @@ fn draw_station_card(
             colors.surface,
         );
         draw_text(
-            note,
+            &note,
             pill_x + 18.0,
             header_mid + 10.0,
             theme.sans,
@@ -701,12 +704,11 @@ fn draw_station_card(
         );
     }
 
-    if let Some(status) = card.empty_status_text {
+    if let Some(empty) = card.empty {
         let baseline = header_y + STATION_HEADER_HEIGHT + 46.0;
-        let color = if status == "departures unavailable" {
-            colors.down
-        } else {
-            colors.muted
+        let (status, color) = match empty {
+            EmptyDepartures::NoneScheduled => (theme.lang.no_departures(), colors.muted),
+            EmptyDepartures::FeedUnavailable => (theme.lang.departures_unavailable(), colors.down),
         };
         draw_text(status, inner_x, baseline, theme.sans, 36, color);
     }
@@ -729,7 +731,12 @@ fn draw_station_card(
                 baseline += 40.0;
             }
             if !detail.upcoming.is_empty() {
-                let upcoming = format!("Nästa: {}", detail.upcoming.join(" · "));
+                let countdowns: Vec<String> = detail
+                    .upcoming
+                    .iter()
+                    .map(|countdown| format_countdown(*countdown, theme.lang))
+                    .collect();
+                let upcoming = theme.lang.upcoming(&countdowns.join(" · "));
                 let fitted = fit_text(&upcoming, detail_max_width, theme.sans, 30);
                 draw_text(&fitted, inner_x, baseline, theme.sans, 30, colors.text);
             }
@@ -807,7 +814,7 @@ fn draw_hero_row(
     theme: &Theme,
 ) {
     let tone = countdown_tone(row.group.countdown_min);
-    let hero = hero_countdown(row.group.countdown_min);
+    let hero = hero_countdown(row.group.countdown_min, theme.lang);
     let block_y = row.y + 4.0;
     let block_h = row.height - 8.0;
     let block_mid = block_y + block_h / 2.0;
@@ -893,7 +900,7 @@ fn draw_hero_row(
         44,
         colors.text,
     );
-    if let Some(following) = format_following_countdowns(&row.group.following) {
+    if let Some(following) = format_following_countdowns(&row.group.following, theme.lang) {
         draw_text(
             &following,
             text_x,
@@ -915,7 +922,7 @@ fn draw_secondary_row(
 ) {
     let mid = row.y + row.height / 2.0;
     let tone = countdown_tone(row.group.countdown_min);
-    let hero = hero_countdown(row.group.countdown_min);
+    let hero = hero_countdown(row.group.countdown_min, theme.lang);
     let countdown = if hero.lead.is_empty() {
         hero.value
     } else {
@@ -941,7 +948,7 @@ fn draw_secondary_row(
         theme,
     );
     let dest_x = inner_x + badge_w + 18.0;
-    let following = format_following_countdowns(&row.group.following);
+    let following = format_following_countdowns(&row.group.following, theme.lang);
     let following_w = following
         .as_deref()
         .map(|text| text_width(text, theme.sans, 30) + 24.0)
@@ -1007,11 +1014,11 @@ fn draw_daylight(
     let left = SCREEN_MARGIN_X + 16.0;
     let right = screen_w - SCREEN_MARGIN_X - 16.0;
     let width = right - left;
-    let text = format_daylight_strip(window);
+    let text = format_daylight_strip(window, theme.lang);
 
     let label = |name: &str, value: &str| format!("{name} {value}");
-    let sunrise = label("Sunrise", &text.sunrise_text);
-    let sunset = label("Sunset", &text.sunset_text);
+    let sunrise = label(theme.lang.sunrise(), &text.sunrise_text);
+    let sunset = label(theme.lang.sunset(), &text.sunset_text);
     let duration_w = text_width(&text.duration_text, theme.display, 34);
     let trend = text.trend.as_ref().map(|trend| {
         let color = match trend.direction {
@@ -1083,7 +1090,7 @@ fn draw_daylight(
     }
 
     draw_text(
-        &label("Dawn", &text.civil_dawn_text),
+        &label(theme.lang.dawn(), &text.civil_dawn_text),
         left,
         top + 40.0,
         theme.sans,
@@ -1091,7 +1098,7 @@ fn draw_daylight(
         colors.muted,
     );
     draw_text_right(
-        &label("Dusk", &text.civil_dusk_text),
+        &label(theme.lang.dusk(), &text.civil_dusk_text),
         right,
         top + 40.0,
         theme.sans,
@@ -1145,7 +1152,7 @@ fn draw_panel_header(
     let mut dot_x = right - dots_w - 8.0;
     if context.is_paused {
         draw_text_right(
-            "paused",
+            theme.lang.paused(),
             dot_x - 24.0,
             header_baseline - 2.0,
             theme.sans,
@@ -1201,13 +1208,13 @@ fn draw_calendar(
         CalendarPanelState::Fresh(events) => (events.as_slice(), None),
         CalendarPanelState::Stale { events, age } => (
             events.as_slice(),
-            Some(format!("updated {} min ago", age.whole_minutes())),
+            Some(theme.lang.updated_ago(age.whole_minutes())),
         ),
         CalendarPanelState::Unavailable => (&[][..], None),
     };
     draw_panel_header(
         context,
-        "Kalender",
+        theme.lang.calendar(),
         "",
         stale_note,
         top,
@@ -1221,7 +1228,7 @@ fn draw_calendar(
         // colors.down, distinct from the merely-empty "nothing scheduled"
         // case below.
         draw_text(
-            "calendar unavailable",
+            theme.lang.calendar_unavailable(),
             left,
             top + STANDINGS_HEADER_HEIGHT + 48.0,
             theme.sans,
@@ -1234,14 +1241,14 @@ fn draw_calendar(
     let visible = calendar_rows_that_fit(top, screen_h);
     if visible == 0 {
         // No vertical room for the list, not necessarily an empty
-        // calendar: drawing "inget på kalendern" here would misreport a
+        // calendar: drawing the empty-calendar text here would misreport a
         // too-short panel as having no upcoming events.
         return;
     }
-    let rows = upcoming_calendar_rows(events, view.now, view.time_zone, visible);
+    let rows = upcoming_calendar_rows(events, view.now, view.time_zone, visible, theme.lang);
     if rows.is_empty() {
         draw_text(
-            "inget på kalendern",
+            theme.lang.calendar_empty(),
             left,
             top + STANDINGS_HEADER_HEIGHT + 48.0,
             theme.sans,
@@ -1346,12 +1353,12 @@ fn draw_ideas(
     let right = screen_w - SCREEN_MARGIN_X - 16.0;
     let stale_note = view
         .stale_age
-        .map(|age| format!("uppdaterad {} min sedan", age.whole_minutes()));
+        .map(|age| theme.lang.updated_ago(age.whole_minutes()));
     let skipped_note =
-        (view.skipped_rows > 0).then(|| format!("{} rader kunde inte läsas", view.skipped_rows));
+        (view.skipped_rows > 0).then(|| theme.lang.unreadable_rows(view.skipped_rows));
     draw_panel_header(
         context,
-        "Idéer idag",
+        theme.lang.ideas_today(),
         "",
         stale_note.or(skipped_note),
         top,
@@ -1362,7 +1369,7 @@ fn draw_ideas(
 
     let Some(picks) = view.picks else {
         draw_text(
-            "idébanken är inte tillgänglig",
+            theme.lang.ideas_unavailable(),
             left,
             top + STANDINGS_HEADER_HEIGHT + 48.0,
             theme.sans,
@@ -1373,7 +1380,7 @@ fn draw_ideas(
     };
     if picks.is_empty() {
         draw_text(
-            "inga idéer passar idag",
+            theme.lang.ideas_empty(),
             left,
             top + STANDINGS_HEADER_HEIGHT + 48.0,
             theme.sans,
@@ -1406,7 +1413,7 @@ fn draw_ideas(
         let title = fit_text(&idea.title, right - left, theme.display, 42);
         draw_text(&title, left, row_top + 56.0, theme.display, 42, colors.text);
         draw_text(
-            &idea_subtitle(idea),
+            &idea_subtitle(idea, theme.lang),
             left,
             row_top + 98.0,
             theme.sans,
@@ -1418,7 +1425,7 @@ fn draw_ideas(
                 (row_top + IDEA_EXPANDED_ROW_HEIGHT).min(bottom) - (row_top + IDEA_ROW_HEIGHT);
             let max_lines = (room / IDEA_DETAIL_LINE_HEIGHT).floor().max(0.0) as usize;
             let details = if idea.details.is_empty() {
-                "inga detaljer i idébanken"
+                theme.lang.idea_without_details()
             } else {
                 idea.details.as_str()
             };
@@ -1459,9 +1466,7 @@ fn draw_standings(
         .map(|row| (row.competition.as_str(), row.season.as_str()))
         .unwrap_or((context.competition_label, ""));
     let stale_note = match state {
-        StandingsPanelState::Stale { age, .. } => {
-            Some(format!("updated {} min ago", age.whole_minutes()))
-        }
+        StandingsPanelState::Stale { age, .. } => Some(theme.lang.updated_ago(age.whole_minutes())),
         _ => None,
     };
     draw_panel_header(
@@ -1478,9 +1483,9 @@ fn draw_standings(
     if rows.is_empty() {
         let unavailable = matches!(state, StandingsPanelState::Unavailable);
         let status = if unavailable {
-            "standings unavailable"
+            theme.lang.standings_unavailable()
         } else {
-            "no standings"
+            theme.lang.no_standings()
         };
         // Matches draw_station_card: an actual fetch failure is drawn in
         // colors.down, distinct from the merely-empty case.
@@ -1513,11 +1518,26 @@ fn draw_standings(
     let col_gd = right - 120.0;
     let col_pts = right;
     let col_baseline = top + STANDINGS_HEADER_HEIGHT + 30.0;
+    let [team, played, goal_difference, points] = theme.lang.standings_columns();
     draw_text("#", col_pos, col_baseline, theme.sans, 26, colors.muted);
-    draw_text("Team", col_team, col_baseline, theme.sans, 26, colors.muted);
-    draw_text_right("P", col_played, col_baseline, theme.sans, 26, colors.muted);
-    draw_text_right("GD", col_gd, col_baseline, theme.sans, 26, colors.muted);
-    draw_text_right("Pts", col_pts, col_baseline, theme.sans, 26, colors.muted);
+    draw_text(team, col_team, col_baseline, theme.sans, 26, colors.muted);
+    draw_text_right(
+        played,
+        col_played,
+        col_baseline,
+        theme.sans,
+        26,
+        colors.muted,
+    );
+    draw_text_right(
+        goal_difference,
+        col_gd,
+        col_baseline,
+        theme.sans,
+        26,
+        colors.muted,
+    );
+    draw_text_right(points, col_pts, col_baseline, theme.sans, 26, colors.muted);
 
     let table_top = top + STANDINGS_HEADER_HEIGHT + STANDINGS_COL_HEADER_HEIGHT;
     let teams: Vec<&str> = rows.iter().map(|row| row.team.as_str()).collect();
@@ -1647,18 +1667,25 @@ mod tests {
     #[test]
     fn rain_today_badge_names_the_verdict_and_percentage() {
         assert_eq!(
-            format_rain_today(RainOutlook::Wet(PrecipKind::Rain, 70)).as_deref(),
-            Some("RAIN TODAY · 70%")
+            format_rain_today(RainOutlook::Wet(PrecipKind::Rain, 70), Language::Swedish).as_deref(),
+            Some("REGN IDAG · 70 %")
         );
         assert_eq!(
-            format_rain_today(RainOutlook::Wet(PrecipKind::Snow, 90)).as_deref(),
+            format_rain_today(RainOutlook::Wet(PrecipKind::Snow, 90), Language::Swedish).as_deref(),
+            Some("SNÖ IDAG · 90 %")
+        );
+        assert_eq!(
+            format_rain_today(RainOutlook::Dry(20), Language::Swedish).as_deref(),
+            Some("TORRT IDAG · 20 %")
+        );
+        assert_eq!(
+            format_rain_today(RainOutlook::Wet(PrecipKind::Snow, 90), Language::English).as_deref(),
             Some("SNOW TODAY · 90%")
         );
         assert_eq!(
-            format_rain_today(RainOutlook::Dry(20)).as_deref(),
-            Some("DRY TODAY · 20%")
+            format_rain_today(RainOutlook::Unknown, Language::Swedish),
+            None
         );
-        assert_eq!(format_rain_today(RainOutlook::Unknown), None);
     }
 
     #[test]
@@ -1671,58 +1698,70 @@ mod tests {
             age: Duration::minutes(1),
         };
         assert_eq!(
-            format_weather_header(&state(PrecipKind::Snow)).detail,
-            "45% snow next hour"
+            format_weather_header(&state(PrecipKind::Snow), Language::Swedish).detail,
+            "45 % snö inom 1 h"
         );
         assert_eq!(
-            format_weather_header(&state(PrecipKind::Rain)).detail,
-            "45% rain next hour"
+            format_weather_header(&state(PrecipKind::Rain), Language::Swedish).detail,
+            "45 % regn inom 1 h"
         );
     }
 
     #[test]
     fn weather_header_shows_humidity_only_when_the_reading_has_it() {
-        let with = format_weather_header(&WeatherPanelState::Fresh {
-            reading: WeatherReading {
-                humidity_pct: Some(82),
-                ..reading(3.0)
+        let with = format_weather_header(
+            &WeatherPanelState::Fresh {
+                reading: WeatherReading {
+                    humidity_pct: Some(82),
+                    ..reading(3.0)
+                },
+                age: Duration::minutes(1),
             },
-            age: Duration::minutes(1),
-        });
-        assert_eq!(with.humidity.as_deref(), Some("82%"));
-        let without = format_weather_header(&WeatherPanelState::Fresh {
-            reading: reading(3.0),
-            age: Duration::minutes(1),
-        });
+            Language::Swedish,
+        );
+        assert_eq!(with.humidity.as_deref(), Some("82 %"));
+        let without = format_weather_header(
+            &WeatherPanelState::Fresh {
+                reading: reading(3.0),
+                age: Duration::minutes(1),
+            },
+            Language::Swedish,
+        );
         assert_eq!(without.humidity, None);
         assert_eq!(
-            format_weather_header(&WeatherPanelState::Unavailable).humidity,
+            format_weather_header(&WeatherPanelState::Unavailable, Language::Swedish).humidity,
             None
         );
     }
 
     #[test]
     fn weather_header_always_identifies_reading_age() {
-        let fresh = format_weather_header(&WeatherPanelState::Fresh {
-            reading: reading(3.6),
-            age: Duration::minutes(3),
-        });
+        let fresh = format_weather_header(
+            &WeatherPanelState::Fresh {
+                reading: reading(3.6),
+                age: Duration::minutes(3),
+            },
+            Language::Swedish,
+        );
         assert_eq!(fresh.temperature.as_deref(), Some("4°"));
-        assert_eq!(fresh.detail, "45% rain next hour");
-        assert_eq!(fresh.age.as_deref(), Some("updated 3 min ago"));
+        assert_eq!(fresh.detail, "45 % regn inom 1 h");
+        assert_eq!(fresh.age.as_deref(), Some("hämtad för 3 min sedan"));
         assert!(!fresh.age_is_warning);
 
-        let stale = format_weather_header(&WeatherPanelState::Stale {
-            reading: reading(-0.4),
-            age: Duration::minutes(34),
-        });
+        let stale = format_weather_header(
+            &WeatherPanelState::Stale {
+                reading: reading(-0.4),
+                age: Duration::minutes(34),
+            },
+            Language::Swedish,
+        );
         assert_eq!(stale.temperature.as_deref(), Some("0°"));
-        assert_eq!(stale.age.as_deref(), Some("stale · 34 min old"));
+        assert_eq!(stale.age.as_deref(), Some("inaktuell · 34 min"));
         assert!(stale.age_is_warning);
 
-        let unavailable = format_weather_header(&WeatherPanelState::Unavailable);
+        let unavailable = format_weather_header(&WeatherPanelState::Unavailable, Language::Swedish);
         assert_eq!(unavailable.temperature, None);
-        assert_eq!(unavailable.detail, "weather unavailable");
+        assert_eq!(unavailable.detail, "vädret är inte tillgängligt");
     }
 
     fn window() -> DaylightWindow {

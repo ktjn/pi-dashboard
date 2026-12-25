@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="sv">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pi-dashboard control</title>
+<title data-text="title">pi-dashboard – styrning</title>
 <style>
   :root {
     --ink: #0e1420;
@@ -450,16 +450,16 @@
 <main class="shell">
   <header class="topbar">
     <div class="brand">
-      <span class="eyebrow">Display Telemetry</span>
-      <h1>pi-dashboard control</h1>
+      <span class="eyebrow" data-text="eyebrow">Skärmstatus</span>
+      <h1 data-text="title">pi-dashboard – styrning</h1>
     </div>
   </header>
 
   <section id="token-form" class="card token-card">
-    <label for="token-input">Control Bearer Token</label>
+    <label for="token-input" data-text="tokenLabel">Åtkomstnyckel</label>
     <div class="token-row">
-      <input id="token-input" type="password" autocomplete="off" placeholder="Enter control token">
-      <button id="save-token" type="button" class="btn-primary">Connect</button>
+      <input id="token-input" type="password" autocomplete="off" data-placeholder="tokenPlaceholder" placeholder="Ange åtkomstnyckel">
+      <button id="save-token" type="button" class="btn-primary" data-text="connect">Anslut</button>
     </div>
   </section>
 
@@ -468,40 +468,40 @@
       <div class="hero-top">
         <div class="state-display">
           <span id="state-dot" class="pulse-dot" aria-hidden="true"></span>
-          <span id="state-label" class="state-label">Connecting...</span>
+          <span id="state-label" class="state-label" data-text="connecting">Ansluter...</span>
         </div>
         <span id="hero-version" class="version-badge">--</span>
       </div>
       <div class="hero-meta">
         <div class="meta-block">
-          <span class="meta-key">Uptime</span>
+          <span class="meta-key" data-text="uptime">Drifttid</span>
           <span id="uptime-value" class="meta-value">--</span>
         </div>
         <div class="meta-block">
-          <span class="meta-key">Last Updated</span>
+          <span class="meta-key" data-text="lastUpdated">Senast uppdaterad</span>
           <span id="last-updated" class="meta-value">--</span>
         </div>
       </div>
     </section>
 
     <div class="section-heading">
-      <span class="section-title">Panel Freshness</span>
+      <span class="section-title" data-text="panelFreshness">Panelernas data</span>
     </div>
     <section id="freshness-grid" class="freshness-grid" aria-live="polite"></section>
 
     <div class="section-heading">
-      <span class="section-title">Display Controls</span>
+      <span class="section-title" data-text="displayControls">Styr skärmen</span>
     </div>
     <section class="card actions-card">
       <div class="action-grid">
-        <button type="button" class="btn-on" data-action="on">Turn On</button>
-        <button type="button" class="btn-off" data-action="off">Turn Off</button>
-        <button type="button" class="btn-clear" data-action="clear">Clear Override</button>
-        <button type="button" class="btn-muted" id="forget-token">Forget Token</button>
+        <button type="button" class="btn-on" data-action="on" data-text="turnOn">Slå på</button>
+        <button type="button" class="btn-off" data-action="off" data-text="turnOff">Stäng av</button>
+        <button type="button" class="btn-clear" data-action="clear" data-text="clearOverride">Följ schemat</button>
+        <button type="button" class="btn-muted" id="forget-token" data-text="forgetToken">Glöm nyckeln</button>
       </div>
       <div class="panel-footer">
-        <span id="action-feedback">Ready</span>
-        <span id="poll-indicator">Auto-refresh 5s</span>
+        <span id="action-feedback" data-text="ready">Redo</span>
+        <span id="poll-indicator" data-text="autoRefresh">Uppdateras var 5:e sekund</span>
       </div>
     </section>
   </div>
@@ -511,30 +511,122 @@
 
 <script>
 const STORAGE_KEY = "pi-dashboard-control-token";
+// The server sets <html lang> from board.toml's `language`. The markup holds
+// the Swedish texts, so the page is readable before this script runs.
+const TEXTS = {
+  sv: {
+    title: "pi-dashboard – styrning",
+    eyebrow: "Skärmstatus",
+    tokenLabel: "Åtkomstnyckel",
+    tokenPlaceholder: "Ange åtkomstnyckel",
+    connect: "Anslut",
+    connecting: "Ansluter...",
+    uptime: "Drifttid",
+    lastUpdated: "Senast uppdaterad",
+    panelFreshness: "Panelernas data",
+    displayControls: "Styr skärmen",
+    turnOn: "Slå på",
+    turnOff: "Stäng av",
+    clearOverride: "Följ schemat",
+    forgetToken: "Glöm nyckeln",
+    ready: "Redo",
+    autoRefresh: "Uppdateras var 5:e sekund",
+    panels: {
+      weather: "Väder",
+      departures: "Avgångar",
+      standings: "Tabeller",
+      calendar: "Kalender",
+      ideas: "Idéer",
+    },
+    states: {
+      normal: "Normal",
+      "scheduled-standby": "Schemalagt viloläge",
+      "manual-override": "Manuellt läge",
+      "touch-wake": "Väckt med tryck",
+    },
+    unknownState: "Okänt",
+    freshness: { fresh: "Aktuell", stale: "Inaktuell", unavailable: "Inte tillgänglig" },
+    day: "d",
+    hour: "h",
+    minute: "min",
+    second: "s",
+    unitGap: " ",
+    tokenRejected: "Nyckeln godkändes inte. Ange den igen.",
+    statusFailed: "Statusen kunde inte hämtas",
+    controlFailed: "Kommandot misslyckades",
+    requestError: "Ingen kontakt med skärmen",
+    sending: { on: "Slår på...", off: "Stänger av...", clear: "Återgår till schemat..." },
+    sendingOther: "Skickar kommando...",
+    appliedAt: "Utfört",
+  },
+  en: {
+    title: "pi-dashboard control",
+    eyebrow: "Display Telemetry",
+    tokenLabel: "Control Bearer Token",
+    tokenPlaceholder: "Enter control token",
+    connect: "Connect",
+    connecting: "Connecting...",
+    uptime: "Uptime",
+    lastUpdated: "Last Updated",
+    panelFreshness: "Panel Freshness",
+    displayControls: "Display Controls",
+    turnOn: "Turn On",
+    turnOff: "Turn Off",
+    clearOverride: "Clear Override",
+    forgetToken: "Forget Token",
+    ready: "Ready",
+    autoRefresh: "Auto-refresh 5s",
+    panels: {
+      weather: "Weather",
+      departures: "Departures",
+      standings: "Standings",
+      calendar: "Calendar",
+      ideas: "Ideas",
+    },
+    states: {
+      normal: "Normal",
+      "scheduled-standby": "Scheduled Standby",
+      "manual-override": "Manual Override",
+      "touch-wake": "Touch Wake",
+    },
+    unknownState: "Unknown",
+    freshness: { fresh: "Fresh", stale: "Stale", unavailable: "Unavailable" },
+    day: "d",
+    hour: "h",
+    minute: "m",
+    second: "s",
+    unitGap: "",
+    tokenRejected: "Token rejected; enter it again.",
+    statusFailed: "Status request failed",
+    controlFailed: "Control request failed",
+    requestError: "No contact with the display",
+    sending: { on: "Sending Turn On...", off: "Sending Turn Off...", clear: "Clearing override..." },
+    sendingOther: "Sending command...",
+    appliedAt: "Applied at",
+  },
+};
+const T = TEXTS[document.documentElement.lang] || TEXTS.sv;
+for (const element of document.querySelectorAll("[data-text]")) {
+  element.textContent = T[element.dataset.text];
+}
+for (const element of document.querySelectorAll("[data-placeholder]")) {
+  element.placeholder = T[element.dataset.placeholder];
+}
 const PANEL_ORDER = [
-  { key: "weather", title: "Weather" },
-  { key: "departures", title: "Departures" },
-  { key: "standings", title: "Standings" },
+  { key: "weather" },
+  { key: "departures" },
+  { key: "standings" },
   // Server only emits "calendar=..." when a calendar is configured
   // (dashboard-pi/src/remote_control.rs's build_status_report); on a board
   // without one this key is simply absent, not "unavailable" -- so its
   // card must be hidden rather than shown as a permanent, misleading
   // outage indicator.
-  { key: "calendar", title: "Calendar", optional: true },
+  { key: "calendar", optional: true },
   // Same for "ideas=...", emitted only when an ideas sheet is configured.
-  { key: "ideas", title: "Ideas", optional: true },
+  { key: "ideas", optional: true },
 ];
-const STATE_LABELS = {
-  normal: "Normal",
-  "scheduled-standby": "Scheduled Standby",
-  "manual-override": "Manual Override",
-  "touch-wake": "Touch Wake",
-};
-const FRESHNESS_LABELS = {
-  fresh: "Fresh",
-  stale: "Stale",
-  unavailable: "Unavailable",
-};
+const STATE_LABELS = T.states;
+const FRESHNESS_LABELS = T.freshness;
 
 const tokenForm = document.getElementById("token-form");
 const tokenInput = document.getElementById("token-input");
@@ -576,16 +668,17 @@ function formatUptime(seconds) {
   const hours = Math.floor((total % 86400) / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const secs = total % 60;
+  const part = (value, unit) => `${value}${T.unitGap}${unit}`;
   if (days > 0) {
-    return `${days}d ${pad2(hours)}h ${pad2(minutes)}m`;
+    return [part(days, T.day), part(pad2(hours), T.hour), part(pad2(minutes), T.minute)].join(" ");
   }
   if (hours > 0) {
-    return `${hours}h ${pad2(minutes)}m ${pad2(secs)}s`;
+    return [part(hours, T.hour), part(pad2(minutes), T.minute), part(pad2(secs), T.second)].join(" ");
   }
   if (minutes > 0) {
-    return `${minutes}m ${pad2(secs)}s`;
+    return [part(minutes, T.minute), part(pad2(secs), T.second)].join(" ");
   }
-  return `${secs}s`;
+  return part(secs, T.second);
 }
 
 function formatVersion(version) {
@@ -599,7 +692,7 @@ function formatVersion(version) {
 function formatStateLabel(rawState) {
   return Object.hasOwn(STATE_LABELS, rawState)
     ? STATE_LABELS[rawState]
-    : String(rawState || "Unknown");
+    : String(rawState || T.unknownState);
 }
 
 function parsePanelFreshness(rawFreshness) {
@@ -633,7 +726,7 @@ function renderFreshnessGrid(panelFreshness) {
   const visiblePanels = PANEL_ORDER.filter(
     ({ key, optional }) => !optional || parsed.has(key)
   );
-  const cards = visiblePanels.map(({ key, title }) => {
+  const cards = visiblePanels.map(({ key }) => {
     const rawStatus = parsed.get(key) || "unavailable";
     const normalized = Object.hasOwn(FRESHNESS_LABELS, rawStatus) ? rawStatus : "unavailable";
 
@@ -642,7 +735,7 @@ function renderFreshnessGrid(panelFreshness) {
 
     const nameEl = document.createElement("span");
     nameEl.className = "freshness-name";
-    nameEl.textContent = title;
+    nameEl.textContent = T.panels[key];
 
     const statusRow = document.createElement("div");
     statusRow.className = "freshness-status";
@@ -718,7 +811,7 @@ function setActionsBusy(activeButton, busyLabel) {
     button.disabled = Boolean(activeButton);
     button.classList.toggle("is-loading", button === activeButton);
   }
-  actionFeedback.textContent = busyLabel || "Ready";
+  actionFeedback.textContent = busyLabel || T.ready;
 }
 
 async function authedFetch(path, options, generation) {
@@ -744,7 +837,7 @@ async function authedFetch(path, options, generation) {
     localStorage.removeItem(STORAGE_KEY);
     tokenInput.value = "";
     showTokenForm();
-    setError("Token rejected; enter it again.");
+    setError(T.tokenRejected);
     throw new Error("unauthorized");
   }
   return response;
@@ -763,7 +856,7 @@ async function refreshStatus() {
       return;
     }
     if (!response.ok) {
-      setError(`Status request failed: ${response.status}`);
+      setError(`${T.statusFailed}: ${response.status}`);
       return;
     }
     const report = await response.json();
@@ -778,7 +871,7 @@ async function refreshStatus() {
       return;
     }
     if (error.message !== "unauthorized" && error.message !== "stale-session") {
-      setError(String(error));
+      setError(`${T.requestError} (${error.message})`);
     }
   } finally {
     if (generation === sessionGeneration) {
@@ -793,13 +886,8 @@ async function sendAction(action, triggerButton) {
   }
   const generation = sessionGeneration;
   const seq = ++requestSeq;
-  const labelMap = {
-    on: "Sending Turn On...",
-    off: "Sending Turn Off...",
-    clear: "Clearing override...",
-  };
-  let nextFeedback = "Ready";
-  const busyLabel = Object.hasOwn(labelMap, action) ? labelMap[action] : "Sending command...";
+  let nextFeedback = T.ready;
+  const busyLabel = Object.hasOwn(T.sending, action) ? T.sending[action] : T.sendingOther;
   setActionsBusy(triggerButton, busyLabel);
   try {
     const response = await authedFetch(
@@ -815,7 +903,7 @@ async function sendAction(action, triggerButton) {
       return;
     }
     if (!response.ok) {
-      setError(`Control request failed: ${response.status}`);
+      setError(`${T.controlFailed}: ${response.status}`);
       return;
     }
     const report = await response.json();
@@ -827,16 +915,16 @@ async function sendAction(action, triggerButton) {
       setError("");
       renderStatusReport(report);
     }
-    nextFeedback = `Applied at ${formatTimestamp(new Date())}`;
+    nextFeedback = `${T.appliedAt} ${formatTimestamp(new Date())}`;
   } catch (error) {
     if (generation !== sessionGeneration) {
       return;
     }
     if (error.message !== "unauthorized" && error.message !== "stale-session") {
-      setError(String(error));
+      setError(`${T.requestError} (${error.message})`);
     }
   } finally {
-    setActionsBusy(null, generation === sessionGeneration ? nextFeedback : "Ready");
+    setActionsBusy(null, generation === sessionGeneration ? nextFeedback : T.ready);
   }
 }
 

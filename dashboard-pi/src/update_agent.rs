@@ -15,6 +15,7 @@
 //! performs the file-system and process effects around them.
 
 use crate::atomic_fs;
+use dashboard_core::lang::Language;
 use dashboard_core::update_agent::{
     ActivationDecision, DigestOutcome, HealthCheckEffect, PollEffect, ReleaseAssets,
     UpdateAgentState, UpdateAgentStatus, apply_health_check_result, begin_activation,
@@ -317,12 +318,12 @@ impl PersistedUpdateState {
 
     /// What the dashboard shows after a rollback: the version that failed
     /// and the one it kept. `None` unless the last activation rolled back.
-    pub fn rollback_notice(&self) -> Option<String> {
+    pub fn rollback_notice(&self, lang: Language) -> Option<String> {
         if parse_status(&self.status) != UpdateAgentStatus::RolledBack {
             return None;
         }
         let failed = self.candidate_version.as_deref()?;
-        Some(format!("{failed} failed, kept {}", self.current_version))
+        Some(lang.update_rolled_back(failed, &self.current_version))
     }
 }
 
@@ -902,8 +903,8 @@ mod tests {
         let state = persisted(&layout);
         assert_eq!(state.status, "rolled_back");
         assert_eq!(
-            state.rollback_notice().as_deref(),
-            Some("v1.1.0 failed, kept v1.0.0")
+            state.rollback_notice(Language::Swedish).as_deref(),
+            Some("v1.1.0 misslyckades, behöll v1.0.0")
         );
 
         // Next tick, same latest release: nothing is downloaded or restarted.
@@ -1068,7 +1069,7 @@ mod tests {
     #[test]
     fn rollback_notice_is_only_shown_after_a_rollback() {
         let idle = PersistedUpdateState::from_core(&UpdateAgentState::starting_at("v1.0.0"), None);
-        assert_eq!(idle.rollback_notice(), None);
+        assert_eq!(idle.rollback_notice(Language::Swedish), None);
         let round_trip = PersistedUpdateState::from_core(&idle.to_core(), None);
         assert_eq!(round_trip, idle);
     }
