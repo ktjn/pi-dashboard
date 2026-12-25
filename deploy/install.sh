@@ -4,15 +4,24 @@
 # it updated. Run on the Pi as the desktop user, not root. Re-running it
 # re-installs the chosen release and refreshes the units.
 #
-#   curl -fsSLO https://raw.githubusercontent.com/ktjn/pi-dashboard/main/deploy/install.sh
+# The repository is private. The first run asks for a fine-grained GitHub
+# token limited to reading this repository and stores it for the update agent,
+# which runs as this same user. Copy this script to the Pi, or with a
+# logged-in GitHub CLI:
+#
+#   gh api -H "Accept: application/vnd.github.raw" \
+#     repos/ktjn/pi-dashboard/contents/deploy/install.sh > install.sh
 #   less install.sh && bash install.sh            # latest release
 #   bash install.sh v0.2.0                        # a specific release
+#   bash install.sh --new-token                   # replace the stored token
 set -euo pipefail
 
 readonly REPO="ktjn/pi-dashboard"
-readonly DOWNLOAD_PREFIX="https://github.com/${REPO}/releases/download/"
+readonly API="https://api.github.com/repos/${REPO}"
+readonly NEW_TOKEN_URL="https://github.com/settings/personal-access-tokens/new?name=pi-dashboard-updates&target_name=${REPO%%/*}&expires_in=366&contents=read"
 readonly ROOT="${HOME}/pi-dashboard"
 readonly CONFIG_DIR="${HOME}/.config/pi-dashboard"
+readonly TOKEN_FILE="${CONFIG_DIR}/github-token"
 readonly UNIT_DIR="${HOME}/.config/systemd/user"
 readonly AUTOSTART_DIR="${HOME}/.config/autostart"
 # The telemetry collector (otelcol-contrib), pinned with the SHA-256 of its
@@ -29,25 +38,67 @@ for cmd in curl tar sha256sum python3 systemctl; do
   command -v "$cmd" >/dev/null || die "missing required command: $cmd"
 done
 
+new_token=""
+if [ "${1:-}" = "--new-token" ]; then new_token=1; shift; fi
 tag_arg="${1:-}"
 if [ -n "$tag_arg" ]; then
   [[ "$tag_arg" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "release tag must look like v1.2.3"
-  api="https://api.github.com/repos/${REPO}/releases/tags/${tag_arg}"
+  release_url="${API}/releases/tags/${tag_arg}"
 else
-  api="https://api.github.com/repos/${REPO}/releases/latest"
+  release_url="${API}/releases/latest"
 fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-curl -fsSL --proto '=https' -H "Accept: application/vnd.github+json" "$api" -o "$work/release.json" \
-  || die "could not read the release from GitHub ($api)"
+# github_get URL ACCEPT OUTPUT: prints the HTTP status. The token goes through
+# a file descriptor, never the command line, where other users could see it;
+# curl drops it when GitHub redirects a download to its storage host.
+github_get() {
+  curl -sSL --proto '=https' -H "Accept: $2" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$token") \
+    -o "$3" -w '%{http_code}' "$1"
+}
+
+if [ -n "$new_token" ] || [ ! -e "$TOKEN_FILE" ]; then
+  echo "$REPO is private, so installing and updating need a read-only token."
+  echo "Create one here, with \"Only select repositories\" set to $REPO:"
+  echo "  $NEW_TOKEN_URL"
+  read -rsp "Paste the token (not shown): " token || die "no token given"
+  echo
+else
+  token="$(cat "$TOKEN_FILE")"
+fi
+# Only fine-grained tokens can be limited to reading one repository.
+[[ "$token" =~ ^github_pat_[A-Za-z0-9_]+$ ]] \
+  || die "not a fine-grained token (github_pat_...); re-run with --new-token"
+status="$(github_get "$API" application/vnd.github+json "$work/repo.json")" \
+  || die "could not reach GitHub"
+case "$status" in
+  200) ;;
+  401) die "GitHub rejected the token: expired, revoked or mistyped; re-run with --new-token" ;;
+  404) die "the token cannot read $REPO; re-run with --new-token and select that repository" ;;
+  *) die "GitHub answered HTTP $status" ;;
+esac
+mkdir -p "$CONFIG_DIR"
+rm -f "$TOKEN_FILE.new"
+(umask 077 && printf '%s\n' "$token" > "$TOKEN_FILE.new")
+mv -f "$TOKEN_FILE.new" "$TOKEN_FILE"
+
+status="$(github_get "$release_url" application/vnd.github+json "$work/release.json")" \
+  || die "could not reach GitHub"
+case "$status" in
+  200) ;;
+  403) die "the token lacks the Contents: read permission; re-run with --new-token" ;;
+  404) die "release ${tag_arg:-latest} not found; publish one with the Release workflow first" ;;
+  *) die "GitHub answered HTTP $status for $release_url" ;;
+esac
 
 # Prints: tag, bundle URL, digest URL (the bundle's .sha256 by exact name).
 release_lines="$(python3 -I -c '
 import json, sys
 release = json.load(open(sys.argv[1]))
-assets = {a["name"]: a["browser_download_url"] for a in release["assets"]}
+assets = {a["name"]: a["url"] for a in release["assets"]}
 bundle = next(name for name in assets if name.endswith(".tar.gz"))
 print(release["tag_name"]); print(assets[bundle]); print(assets[bundle + ".sha256"])
 ' "$work/release.json")" || die "release has no bundle with a .sha256 digest"
@@ -56,12 +107,17 @@ tag="${release[0]}"; bundle_url="${release[1]}"; digest_url="${release[2]}"
 
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "unexpected release tag: $tag"
 for url in "$bundle_url" "$digest_url"; do
-  [[ "$url" == "$DOWNLOAD_PREFIX"* && "$url" != *..* ]] || die "refusing asset URL: $url"
+  [[ "$url" =~ ^"$API"/releases/assets/[0-9]+$ ]] || die "refusing asset URL: $url"
 done
 
 echo "Installing ${tag}…"
-curl -fsSL --proto '=https' "$digest_url" -o "$work/bundle.sha256"
-curl -fsSL --proto '=https' "$bundle_url" -o "$work/bundle.tar.gz"
+download_asset() {
+  local status
+  status="$(github_get "$1" application/octet-stream "$2")" || die "download failed: $1"
+  [ "$status" = 200 ] || die "download failed with HTTP $status: $1"
+}
+download_asset "$digest_url" "$work/bundle.sha256"
+download_asset "$bundle_url" "$work/bundle.tar.gz"
 expected="$(awk 'NR == 1 { print tolower($1) }' "$work/bundle.sha256")"
 actual="$(sha256sum "$work/bundle.tar.gz" | awk '{ print $1 }')"
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "malformed digest file"
