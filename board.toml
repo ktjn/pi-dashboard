@@ -73,7 +73,8 @@ ical_url_ref = "CALENDAR_ICAL_URL"
 
 # Shared Google Sheet with activity ideas ("Idébank – saker att göra"),
 # shown as "Idéer idag" next to the league tables. Share the sheet as
-# "Anyone with the link: Viewer"; it is read without a login.
+# "Anyone with the link: Viewer"; it is read without a login. This is the
+# default: install.sh --ideas-sheet sets another one on a device.
 [ideas]
 spreadsheet_id = "1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w"
 

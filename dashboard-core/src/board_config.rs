@@ -289,6 +289,28 @@ pub struct IdeasConfig {
     pub spreadsheet_id: String,
 }
 
+impl IdeasConfig {
+    /// `field` names the setting in the error: `board.toml`'s, or the
+    /// environment variable that replaces it on one device.
+    pub fn parse(field: &str, spreadsheet_id: &str) -> Result<Self, BoardConfigError> {
+        let spreadsheet_id = spreadsheet_id.trim();
+        // Goes into the sheet's URL path: only the characters Google uses
+        // in ids, so a pasted URL is rejected instead of mangled.
+        if spreadsheet_id.is_empty()
+            || !spreadsheet_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(BoardConfigError::Invalid(format!(
+                "{field}: '{spreadsheet_id}' is not a spreadsheet id (the part of the sheet's URL between /d/ and /edit)"
+            )));
+        }
+        Ok(Self {
+            spreadsheet_id: spreadsheet_id.to_string(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelRotation {
     pub interval_seconds: u32,
@@ -540,23 +562,10 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
     };
 
     let ideas = match raw.ideas {
-        Some(ideas) => {
-            let spreadsheet_id = ideas.spreadsheet_id.trim();
-            // Goes into the sheet's URL path: only the characters Google
-            // uses in ids, so a pasted URL is rejected instead of mangled.
-            if spreadsheet_id.is_empty()
-                || !spreadsheet_id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                return Err(BoardConfigError::Invalid(format!(
-                    "ideas.spreadsheet_id: '{spreadsheet_id}' is not a spreadsheet id (the part of the sheet's URL between /d/ and /edit)"
-                )));
-            }
-            Some(IdeasConfig {
-                spreadsheet_id: spreadsheet_id.to_string(),
-            })
-        }
+        Some(ideas) => Some(IdeasConfig::parse(
+            "ideas.spreadsheet_id",
+            &ideas.spreadsheet_id,
+        )?),
         None => None,
     };
 

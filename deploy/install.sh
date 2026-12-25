@@ -17,12 +17,13 @@
 #
 # Settings: each flag asks for one value (hidden), checks it against its
 # service and saves it in ~/.config/pi-dashboard/env. Nothing is installed.
-# Enter keeps the stored value and checks it again.
+# Enter keeps the current value and checks it again.
 #
 #   bash install.sh --configure                   # all of the ones below
 #   bash install.sh --football-key                # football-data.org: Serie A
 #   bash install.sh --highlightly-key             # Highlightly: Allsvenskan
 #   bash install.sh --calendar-url                # Google Calendar secret iCal address
+#   bash install.sh --ideas-sheet                 # Google Sheet for "Idéer idag"
 #   bash install.sh --control-token               # password for the control page
 set -euo pipefail
 
@@ -56,10 +57,11 @@ for arg in "$@"; do
   case "$arg" in
     --new-token) new_token=1 ;;
     --configure)
-      settings+=(FOOTBALL_DATA_ORG_API_KEY HIGHLIGHTLY_API_KEY CALENDAR_ICAL_URL REMOTE_CONTROL_TOKEN) ;;
+      settings+=(FOOTBALL_DATA_ORG_API_KEY HIGHLIGHTLY_API_KEY CALENDAR_ICAL_URL IDEAS_SHEET_ID REMOTE_CONTROL_TOKEN) ;;
     --football-key) settings+=(FOOTBALL_DATA_ORG_API_KEY) ;;
     --highlightly-key) settings+=(HIGHLIGHTLY_API_KEY) ;;
     --calendar-url) settings+=(CALENDAR_ICAL_URL) ;;
+    --ideas-sheet) settings+=(IDEAS_SHEET_ID) ;;
     --control-token) settings+=(REMOTE_CONTROL_TOKEN) ;;
     --*=*) die "${arg%%=*} takes no value: it asks for it, so it stays out of the shell history" ;;
     -*) die "unknown option: $arg (see the top of this script)" ;;
@@ -194,6 +196,52 @@ check_CALENDAR_ICAL_URL() {
   echo "works, the calendar holds $events events"
 }
 
+# The sheet in the installed board.toml, used while none is set here.
+release_ideas_sheet() {
+  [ -e "$ROOT/current/board.toml" ] || return 0
+  awk -F'"' '/^\[/ { ideas = ($0 ~ /^\[ideas\]/) } ideas && /^spreadsheet_id/ { print $2 }' \
+    "$ROOT/current/board.toml"
+}
+
+check_IDEAS_SHEET_ID() {
+  if ! [[ "$1" =~ ^[A-Za-z0-9_-]{20,}$ ]]; then
+    echo "paste the sheet's address (https://docs.google.com/spreadsheets/d/...) or its id"
+    return 1
+  fi
+  # The same requests as the dashboard: the tabs Idéer and Förhållanden.
+  local url="https://docs.google.com/spreadsheets/d/$1/gviz/tq?tqx=out:csv&headers=1&sheet=" status tab
+  for tab in Id%C3%A9er F%C3%B6rh%C3%A5llanden; do
+    status="$(fetch "$url$tab" "$work/$tab")"
+    # An unshared sheet answers with an error or with Google's sign-in page.
+    if [[ "$status" =~ ^40[13]$ ]] || { [ "$status" = 200 ] && grep -qi '<html' "$work/$tab"; }; then
+      echo 'not readable; in the sheet, choose Share > General access > "Anyone with the link", Viewer'
+      return 1
+    fi
+    http_verdict "$status" "Google Sheets" || return
+  done
+  python3 -I - "$work/Id%C3%A9er" "$work/F%C3%B6rh%C3%A5llanden" <<'PY'
+import csv, sys
+def rows(path):
+    with open(path, encoding="utf-8-sig", errors="replace", newline="") as file:
+        return list(csv.reader(file))
+# Google answers with the first tab when there is none by the name.
+ideas, conditions = map(rows, sys.argv[1:])
+header = [cell.strip().lower() for cell in ideas[0]] if ideas else []
+title = next((i for i, name in enumerate(header) if name in ("idé", "ide", "idea")), None)
+if title is None:
+    print('the tab "Idéer" with a column "Idé" is missing')
+    sys.exit(1)
+count = sum(1 for row in ideas[1:] if len(row) > title and row[title].strip())
+names = [row[0].strip().lower() for row in conditions if row]
+if not count:
+    print('the tab "Idéer" holds no ideas')
+    sys.exit(1)
+missing = "" if any(name.startswith("snö") for name in names) else \
+    '; the tab "Förhållanden" is missing, so snow and ice ideas never show'
+print(f"works, {count} ideas{missing}")
+PY
+}
+
 check_REMOTE_CONTROL_TOKEN() {
   if ! [[ "$1" =~ ^[A-Za-z0-9._~+/=-]{16,}$ ]]; then
     echo "use 16 or more letters, digits or . _ ~ + / = -"
@@ -210,6 +258,8 @@ setting_help() {
       echo "Highlightly key (Allsvenskan). Free: https://highlightly.net/login" ;;
     CALENDAR_ICAL_URL)
       echo 'Google Calendar: Settings > the calendar > Integrate calendar > "Secret address in iCal format".' ;;
+    IDEAS_SHEET_ID)
+      echo 'Ideas sheet: its address in Google Sheets, shared as "Anyone with the link: Viewer".' ;;
     REMOTE_CONTROL_TOKEN)
       echo "Password for the control page on port 8080. Type \"new\" to have one made." ;;
   esac
@@ -219,13 +269,19 @@ setting_help() {
 configure_setting() {
   local name="$1" old value message verdict=0
   old="$(stored_setting "$name")"
+  if [ "$name" = IDEAS_SHEET_ID ] && [ -z "$old" ]; then
+    old="$(release_ideas_sheet)"
+  fi
   echo
   setting_help "$name"
-  read -rsp "$name (not shown; Enter $([ -n "$old" ] && echo "keeps the stored one" || echo skips)): " value || true
+  read -rsp "$name (not shown; Enter $([ -n "$old" ] && echo "keeps the current one" || echo skips)): " value || true
   echo
   value="${value#"${value%%[![:space:]]*}"}"
   value="${value%"${value##*[![:space:]]}"}"
   value="${value#"$name="}"
+  if [ "$name" = IDEAS_SHEET_ID ] && [[ "$value" =~ /spreadsheets/(u/[0-9]+/)?d/([A-Za-z0-9_-]+) ]]; then
+    value="${BASH_REMATCH[2]}"
+  fi
   if [ "$name" = REMOTE_CONTROL_TOKEN ] && [ "$value" = new ]; then
     value="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
     echo "  Made one. Show it with: grep $name $ENV_FILE"
@@ -237,7 +293,7 @@ configure_setting() {
   message="$("check_$name" "${value:-$old}")" || verdict=$?
   if [ "$verdict" -eq 1 ]; then
     if [ -z "$value" ]; then
-      echo "  STORED VALUE IS WRONG: $message"
+      echo "  CURRENT VALUE DOES NOT WORK: $message"
     else
       echo "  NOT SAVED: $message"
     fi
@@ -252,25 +308,11 @@ configure_setting() {
   echo "  Saved: $message"
 }
 
-# The parts of board.toml that decide whether a setting shows up at all.
-check_board() {
-  local board="$ROOT/current/board.toml" id status
-  [ -e "$board" ] || return 0
-  if [ -n "$(stored_setting CALENDAR_ICAL_URL)" ] && ! grep -q '^\[calendar\]' "$board"; then
+note_calendar_switched_off() {
+  local board="$ROOT/current/board.toml"
+  if [ -e "$board" ] && [ -n "$(stored_setting CALENDAR_ICAL_URL)" ] \
+    && ! grep -q '^\[calendar\]' "$board"; then
     echo "Note: the installed release has the calendar panel switched off in board.toml."
-  fi
-  id="$(awk -F'"' '/^\[/ { ideas = ($0 ~ /^\[ideas\]/) } ideas && /^spreadsheet_id/ { print $2 }' "$board")"
-  if ! [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]]; then
-    echo "Note: the installed release has the ideas panel switched off in board.toml."
-    return
-  fi
-  status="$(fetch "https://docs.google.com/spreadsheets/d/$id/gviz/tq?tqx=out:csv" "$work/reply")"
-  if [ "$status" = 200 ] && ! grep -qi '<html' "$work/reply"; then
-    echo "Ideas sheet: works."
-  elif [ "$status" = 000 ]; then
-    echo "Ideas sheet: could not reach Google; not verified."
-  else
-    echo 'Ideas sheet: not readable; share it as "Anyone with the link: Viewer".'
   fi
 }
 
@@ -282,7 +324,7 @@ if [ "${#settings[@]}" -gt 0 ]; then
   done
   [ ! -e "$ENV_FILE" ] || chmod 600 "$ENV_FILE"
   echo
-  check_board
+  note_calendar_switched_off
   if [ -n "$settings_changed" ]; then
     if systemctl --user try-restart pi-dashboard.service; then
       echo "Restarted the dashboard with the new settings."
@@ -393,6 +435,7 @@ if [ ! -e "$ENV_FILE" ]; then
 # HIGHLIGHTLY_API_KEY=
 # REMOTE_CONTROL_TOKEN=
 # CALENDAR_ICAL_URL=
+# IDEAS_SHEET_ID=
 ENV
   )
   echo "Created $ENV_FILE; fill in the keys with: bash $ROOT/current/install.sh --configure"

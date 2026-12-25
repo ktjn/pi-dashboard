@@ -203,6 +203,9 @@ HIGHLIGHTLY_URL = (
 )
 ICAL_URL = "https://calendar.example/ical/a%40b/private-1/basic.ics"
 KEY = "good-key-0123456789"
+SHEET = "1TestSheet_0123456789-abc"
+IDEAS = "Id%C3%A9er"
+CONDITIONS = "F%C3%B6rh%C3%A5llanden"
 
 
 class ConfigureTest(InstallerCase):
@@ -235,7 +238,8 @@ class ConfigureTest(InstallerCase):
             "# mine\n# HIGHLIGHTLY_API_KEY=\nOTHER=1\nCALENDAR_ICAL_URL=old\n"
         )
         secrets = [KEY, f"{KEY}-2", ICAL_URL, "control-password-1"]
-        result = self.install("--configure", typed="\n".join(secrets))
+        typed = [*secrets[:3], "", secrets[3]]
+        result = self.install("--configure", typed="\n".join(typed))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
             self.env_file.read_text(),
@@ -300,18 +304,50 @@ class ConfigureTest(InstallerCase):
         self.assertIn("not verified", result.stdout)
         self.assertIn(KEY, self.env_file.read_text())
 
-    def test_a_wrong_allsvenskan_id_and_unshared_sheet_are_reported(self) -> None:
-        self.write_board(
-            'highlightly_league_id = 113\n[ideas]\nspreadsheet_id = "abc"\n'
-        )
-        self.answer(
-            "https://docs.google.com/spreadsheets/d/abc/gviz/tq?tqx=out:csv",
-            b"<!DOCTYPE html><html>sign in</html>",
-        )
+    def test_a_wrong_allsvenskan_id_is_reported(self) -> None:
+        self.write_board("highlightly_league_id = 113\n")
         result = self.install("--highlightly-key", typed=KEY)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("league 4242 there and board.toml says 113", result.stdout)
-        self.assertIn("Ideas sheet: not readable", result.stdout)
+
+    def sheet_tab(self, tab: str, body: str, sheet: str = SHEET) -> None:
+        url = f"https://docs.google.com/spreadsheets/d/{sheet}/gviz/tq"
+        self.answer(f"{url}?tqx=out:csv&headers=1&sheet={tab}", body.encode())
+
+    def test_an_ideas_sheet_is_set_from_its_address(self) -> None:
+        self.sheet_tab(IDEAS, '"Idé","Aktiv"\n"Bada","Ja"\n"Fika","Ja"\n"",""\n')
+        self.sheet_tab(CONDITIONS, '"Förhållande","Värde"\n"Snö på marken","Ja"\n')
+        address = f"https://docs.google.com/spreadsheets/d/{SHEET}/edit?gid=0#gid=0"
+        for typed in (address, SHEET):
+            with self.subTest(typed=typed):
+                result = self.install("--ideas-sheet", typed=typed)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn("works, 2 ideas\n", result.stdout)
+                self.assertEqual(self.env_file.read_text(), f"IDEAS_SHEET_ID={SHEET}\n")
+
+    def test_an_unusable_ideas_sheet_is_explained_and_not_saved(self) -> None:
+        first_tab = '"Something","Else"\n"a","b"\n'
+        for body, message in (
+            ("<!DOCTYPE html><html>sign in</html>", "Anyone with the link"),
+            (first_tab, 'the tab "Idéer"'),
+            ('"Idé"\n', "holds no ideas"),
+        ):
+            with self.subTest(message=message):
+                self.sheet_tab(IDEAS, body)
+                self.sheet_tab(CONDITIONS, first_tab)
+                result = self.install("--ideas-sheet", typed=SHEET)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stdout)
+                self.assertFalse(self.env_file.exists())
+
+    def test_enter_checks_the_releases_ideas_sheet_without_storing_it(self) -> None:
+        self.write_board(f'[ideas]\nspreadsheet_id = "{SHEET}"\n')
+        self.sheet_tab(IDEAS, '"Idé"\n"Bada"\n')
+        self.sheet_tab(CONDITIONS, '"Idé"\n"Bada"\n')
+        result = self.install("--ideas-sheet", typed="")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('works, 1 ideas; the tab "Förhållanden"', result.stdout)
+        self.assertFalse(self.env_file.exists())
 
     def test_a_control_password_can_be_made(self) -> None:
         result = self.install("--control-token", typed="new")

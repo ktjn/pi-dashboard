@@ -76,6 +76,7 @@ const TOUCH_WAKE_FILE_PATH_ENV_VAR: &str = "TOUCH_WAKE_FILE_PATH";
 const DEFAULT_TOUCH_WAKE_FILE_PATH: &str = "touch-wake-until.txt";
 const DASHBOARD_CACHE_PATH_ENV_VAR: &str = "DASHBOARD_CACHE_PATH";
 const DEFAULT_DASHBOARD_CACHE_PATH: &str = "dashboard-cache.json";
+const IDEAS_SHEET_ID_ENV_VAR: &str = "IDEAS_SHEET_ID";
 const REMOTE_CONTROL_TOKEN_ENV_VAR: &str = "REMOTE_CONTROL_TOKEN";
 const REMOTE_CONTROL_BIND_ADDRESS_ENV_VAR: &str = "REMOTE_CONTROL_BIND_ADDRESS";
 const REMOTE_CONTROL_BIND_ADDRESS_DEFAULT: &str = "0.0.0.0:8080";
@@ -144,6 +145,21 @@ impl CachePersister {
 fn parse_remote_control_token(raw: Option<String>) -> Option<String> {
     raw.map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty())
+}
+
+/// The sheet set on this device, or `board.toml`'s when it is unset, blank or
+/// unusable: a typo there must not take the whole dashboard down.
+fn ideas_config(device_sheet: Option<String>, board: Option<IdeasConfig>) -> Option<IdeasConfig> {
+    let Some(sheet) = device_sheet.filter(|sheet| !sheet.trim().is_empty()) else {
+        return board;
+    };
+    match IdeasConfig::parse(IDEAS_SHEET_ID_ENV_VAR, &sheet) {
+        Ok(ideas) => Some(ideas),
+        Err(error) => {
+            dashboard_pi::log_warn!("{error}; using board.toml's ideas sheet");
+            board
+        }
+    }
 }
 
 fn touch_wake_active(touch_state: &TouchState, now_utc: OffsetDateTime) -> bool {
@@ -812,13 +828,18 @@ async fn main() {
         power::env_path(TOUCH_WAKE_FILE_PATH_ENV_VAR, DEFAULT_TOUCH_WAKE_FILE_PATH);
     let _ = power::clear_touch_wake_file(&touch_wake_path);
 
-    let board_config = match load_board_config(&board_config_path) {
+    let mut board_config = match load_board_config(&board_config_path) {
         Ok(board_config) => board_config,
         Err(error) => {
             dashboard_pi::log_error!("{error}");
             std::process::exit(1);
         }
     };
+
+    board_config.ideas = ideas_config(
+        std::env::var(IDEAS_SHEET_ID_ENV_VAR).ok(),
+        board_config.ideas.take(),
+    );
 
     let touch_config = board_config.touch.unwrap_or(TouchConfig {
         enabled: false,
@@ -1366,6 +1387,20 @@ mod tests {
     use super::*;
     use dashboard_core::schedule::OverridePower;
     use dashboard_core::touch::{TouchEffect, TouchMode, TouchState};
+
+    #[test]
+    fn the_devices_ideas_sheet_replaces_the_boards_unless_it_is_unusable() {
+        let board = || Some(IdeasConfig::parse("test", "board-sheet").unwrap());
+        let sheet = |device: Option<&str>, board| {
+            ideas_config(device.map(str::to_string), board).map(|ideas| ideas.spreadsheet_id)
+        };
+        assert_eq!(sheet(Some(" my_sheet "), board()).unwrap(), "my_sheet");
+        assert_eq!(sheet(Some("my_sheet"), None).unwrap(), "my_sheet");
+        for device in [None, Some(" "), Some("https://docs.google.com/x")] {
+            assert_eq!(sheet(device, board()).unwrap(), "board-sheet");
+        }
+        assert_eq!(sheet(None, None), None);
+    }
 
     #[test]
     fn parse_remote_control_token_treats_empty_and_whitespace_as_unset() {
