@@ -67,7 +67,7 @@ impl fmt::Display for ReleaseCheckError {
 
 impl std::error::Error for ReleaseCheckError {}
 
-/// The bundle and digest download URLs for one GitHub release, resolved
+/// The bundle and digest API URLs for one GitHub release, resolved
 /// from its `tag_name`/`assets` - the only two fields this agent needs out
 /// of GitHub's much larger release object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +80,9 @@ pub struct ReleaseAssets {
 #[derive(Deserialize)]
 struct RawAsset {
     name: String,
-    browser_download_url: String,
+    /// The asset's API URL, the documented way to download a private
+    /// repository's assets with a token.
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -111,11 +113,11 @@ pub fn parse_github_latest_release(json: &str) -> Result<ReleaseAssets, ReleaseC
         .assets
         .iter()
         .find(|asset| asset.name == expected_digest_name)
-        .map(|asset| asset.browser_download_url.clone())
+        .map(|asset| asset.url.clone())
         .ok_or_else(|| {
             ReleaseCheckError::MissingAsset(format!("no {expected_digest_name} digest asset"))
         })?;
-    let bundle_url = bundle.browser_download_url.clone();
+    let bundle_url = bundle.url.clone();
 
     Ok(ReleaseAssets {
         version: release.tag_name,

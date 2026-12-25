@@ -1,5 +1,6 @@
 pub mod atomic_fs;
 pub mod cache;
+pub mod github_token;
 pub mod google_sheets;
 pub mod http;
 pub mod ical;

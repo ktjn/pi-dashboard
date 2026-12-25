@@ -33,9 +33,10 @@ use time::format_description::well_known::Rfc3339;
 pub const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_DIGEST_BYTES: u64 = 4 * 1024;
 
-/// Every release asset must come from this repository's release downloads;
-/// a release object pointing anywhere else is refused before downloading.
-pub const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/ktjn/pi-dashboard/releases/download/";
+/// Every release asset must be one of this repository's; a release object
+/// pointing anywhere else is refused before the token is sent to it.
+pub const RELEASE_ASSET_PREFIX: &str =
+    "https://api.github.com/repos/ktjn/pi-dashboard/releases/assets/";
 
 /// Files a bundle must contain to be activated: a bundle without them could
 /// never start, so it is rejected before the swap rather than after.
@@ -107,8 +108,8 @@ fn is_valid_version_segment(version: &str) -> bool {
 }
 
 pub fn is_expected_asset_url(url: &str) -> bool {
-    url.strip_prefix(RELEASE_DOWNLOAD_PREFIX)
-        .is_some_and(|rest| !rest.is_empty() && !rest.contains(".."))
+    url.strip_prefix(RELEASE_ASSET_PREFIX)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Paths of the install root.
@@ -466,7 +467,7 @@ fn download_and_unpack(
     for url in [bundle_url, digest_url] {
         if !is_expected_asset_url(url) {
             return Err(format!(
-                "refusing asset outside {RELEASE_DOWNLOAD_PREFIX}: {url}"
+                "refusing asset outside {RELEASE_ASSET_PREFIX}: {url}"
             ));
         }
     }
@@ -671,11 +672,10 @@ mod tests {
     }
 
     fn assets(version: &str) -> ReleaseAssets {
-        let base = format!("{RELEASE_DOWNLOAD_PREFIX}{version}/pi-dashboard-{version}.tar.gz");
         ReleaseAssets {
             version: version.to_string(),
-            digest_url: format!("{base}.sha256"),
-            bundle_url: base,
+            bundle_url: format!("{RELEASE_ASSET_PREFIX}1"),
+            digest_url: format!("{RELEASE_ASSET_PREFIX}2"),
         }
     }
 
@@ -721,7 +721,7 @@ mod tests {
         }
         fn download(&mut self, url: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
             self.downloads += 1;
-            if url.ends_with(".sha256") {
+            if url.ends_with("/2") {
                 Ok(format!("{}  bundle.tar.gz\n", self.published_digest).into_bytes())
             } else {
                 Ok(self.bundle.clone())
@@ -829,15 +829,17 @@ mod tests {
     #[test]
     fn asset_urls_outside_this_repository_are_refused() {
         assert!(is_expected_asset_url(&assets("v1.0.0").bundle_url));
-        assert!(!is_expected_asset_url(
-            "https://github.com/someone-else/pi-dashboard/releases/download/v1/x.tar.gz"
-        ));
-        assert!(!is_expected_asset_url(
-            "http://github.com/ktjn/pi-dashboard/releases/download/v1/x"
-        ));
-        assert!(!is_expected_asset_url(&format!(
-            "{RELEASE_DOWNLOAD_PREFIX}../../evil"
-        )));
+        for url in [
+            "https://api.github.com/repos/someone-else/pi-dashboard/releases/assets/1",
+            "http://api.github.com/repos/ktjn/pi-dashboard/releases/assets/1",
+            "https://github.com/ktjn/pi-dashboard/releases/download/v1/x.tar.gz",
+        ] {
+            assert!(!is_expected_asset_url(url), "{url}");
+        }
+        for rest in ["", "../../evil", "1/../2", "1?x=y"] {
+            let url = format!("{RELEASE_ASSET_PREFIX}{rest}");
+            assert!(!is_expected_asset_url(&url), "{url}");
+        }
     }
 
     #[test]

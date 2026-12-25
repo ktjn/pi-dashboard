@@ -21,8 +21,8 @@ fn parses_the_github_latest_release_response_shape() {
     let json = r#"{
         "tag_name": "v1.2.3",
         "assets": [
-            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz", "browser_download_url": "https://example.invalid/bundle.tar.gz" },
-            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz.sha256", "browser_download_url": "https://example.invalid/bundle.tar.gz.sha256" }
+            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz", "url": "https://example.invalid/bundle.tar.gz" },
+            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz.sha256", "url": "https://example.invalid/bundle.tar.gz.sha256" }
         ]
     }"#;
     let release = parse_github_latest_release(json).expect("must parse");
@@ -43,9 +43,9 @@ fn pairs_the_digest_asset_by_exact_bundle_name_not_merely_by_suffix() {
     let json = r#"{
         "tag_name": "v1.2.3",
         "assets": [
-            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu-OLD.tar.gz.sha256", "browser_download_url": "https://example.invalid/wrong-digest.sha256" },
-            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz", "browser_download_url": "https://example.invalid/bundle.tar.gz" },
-            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz.sha256", "browser_download_url": "https://example.invalid/bundle.tar.gz.sha256" }
+            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu-OLD.tar.gz.sha256", "url": "https://example.invalid/wrong-digest.sha256" },
+            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz", "url": "https://example.invalid/bundle.tar.gz" },
+            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz.sha256", "url": "https://example.invalid/bundle.tar.gz.sha256" }
         ]
     }"#;
     let release = parse_github_latest_release(json).expect("must parse");
@@ -61,7 +61,7 @@ fn rejects_a_release_response_missing_the_digest_asset() {
     let json = r#"{
         "tag_name": "v1.2.3",
         "assets": [
-            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz", "browser_download_url": "https://example.invalid/bundle.tar.gz" }
+            { "name": "pi-dashboard-v1.2.3-aarch64-unknown-linux-gnu.tar.gz", "url": "https://example.invalid/bundle.tar.gz" }
         ]
     }"#;
     assert!(parse_github_latest_release(json).is_err());

@@ -4,6 +4,7 @@
 use dashboard_core::board_config::load_board_config;
 use dashboard_core::schedule::is_within_display_window;
 use dashboard_core::update_agent::parse_github_latest_release;
+use dashboard_pi::github_token::{describe_github_status, read_github_token};
 use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, read_bounded_text};
 use dashboard_pi::power::env_path;
 use dashboard_pi::telemetry::in_span;
@@ -29,13 +30,32 @@ const COLLECTOR_UNIT: &str = "pi-dashboard-otelcol.service";
 struct SystemHost {
     client: reqwest::blocking::Client,
     board_config_path: PathBuf,
+    token_path: PathBuf,
 }
 
 impl SystemHost {
-    fn get(&self, url: &str) -> reqwest::blocking::RequestBuilder {
-        self.client
+    /// The token is read for every request, so replacing the file takes
+    /// effect without a restart. reqwest drops the `Authorization` header
+    /// when GitHub redirects a download to its storage host.
+    fn get(&self, url: &str, accept: &str) -> Result<reqwest::blocking::RequestBuilder, String> {
+        let token = read_github_token(&self.token_path)?;
+        Ok(self
+            .client
             .get(url)
             .header("User-Agent", format!("pi-dashboard-update-agent/{VERSION}"))
+            .header("Accept", accept)
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(token))
+    }
+}
+
+fn require_success(
+    response: reqwest::blocking::Response,
+) -> Result<reqwest::blocking::Response, String> {
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(describe_github_status(response.status().as_u16()))
     }
 }
 
@@ -45,10 +65,7 @@ impl UpdateHost for SystemHost {
     }
 
     fn latest_release(&mut self, etag: Option<&str>) -> Result<LatestRelease, String> {
-        let mut request = self
-            .get(LATEST_RELEASE_URL)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
+        let mut request = self.get(LATEST_RELEASE_URL, "application/vnd.github+json")?;
         if let Some(etag) = etag {
             request = request.header("If-None-Match", etag);
         }
@@ -56,9 +73,7 @@ impl UpdateHost for SystemHost {
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(LatestRelease::NotModified);
         }
-        let response = response
-            .error_for_status()
-            .map_err(|error| error.to_string())?;
+        let response = require_success(response)?;
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
@@ -71,12 +86,10 @@ impl UpdateHost for SystemHost {
 
     fn download(&mut self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
         let response = self
-            .get(url)
+            .get(url, "application/octet-stream")?
             .send()
-            .map_err(|error| error.to_string())?
-            .error_for_status()
             .map_err(|error| error.to_string())?;
-        read_bounded_bytes(response, max_bytes).map_err(|error| error.to_string())
+        read_bounded_bytes(require_success(response)?, max_bytes).map_err(|error| error.to_string())
     }
 
     fn schedule_awake(&self) -> bool {
@@ -136,6 +149,7 @@ fn main() {
     let mut host = SystemHost {
         client,
         board_config_path: env_path("BOARD_CONFIG_PATH", "current/board.toml"),
+        token_path: env_path("GITHUB_TOKEN_PATH", "github-token"),
     };
 
     let telemetry = dashboard_pi::telemetry::init("pi-dashboard-update-agent");

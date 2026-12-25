@@ -5,7 +5,9 @@ Description=Pi Dashboard Update Agent (GitHub Releases)
 Type=oneshot
 WorkingDirectory=%h/pi-dashboard
 Environment=BOARD_CONFIG_PATH=%h/pi-dashboard/current/board.toml
-# No EnvironmentFile: the agent needs none of the dashboard's credentials.
+# No EnvironmentFile: the agent needs none of the dashboard's credentials,
+# only the read-only token for this private repository's releases.
+Environment=GITHUB_TOKEN_PATH=%h/.config/pi-dashboard/github-token
 ExecStart=%h/pi-dashboard/current/update_agent
 # Download plus the 90 s health check of a new release, with margin.
 TimeoutStartSec=15min
