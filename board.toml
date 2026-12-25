@@ -67,16 +67,15 @@ end = "23:00"
 # Google calendar, shown as a panel next to the league tables. Read from its
 # secret iCal address (Calendar settings -> Integrate calendar -> "Secret
 # address in iCal format"). The address is a password: put it in
-# ~/.config/pi-dashboard/env as CALENDAR_ICAL_URL=..., never here.
-# Uncomment to enable.
-# [calendar]
-# ical_url_ref = "CALENDAR_ICAL_URL"
+# ~/.config/pi-dashboard/env with install.sh --calendar-url, never here.
+[calendar]
+ical_url_ref = "CALENDAR_ICAL_URL"
 
 # Shared Google Sheet with activity ideas ("Idébank – saker att göra"),
 # shown as "Idéer idag" next to the league tables. Share the sheet as
-# "Anyone with the link: Viewer" and uncomment; it is read without a login.
-# [ideas]
-# spreadsheet_id = "1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w"
+# "Anyone with the link: Viewer"; it is read without a login.
+[ideas]
+spreadsheet_id = "1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w"
 
 [panel_rotation]
 interval_seconds = 15

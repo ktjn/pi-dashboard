@@ -14,6 +14,16 @@
 #   less install.sh && bash install.sh            # latest release
 #   bash install.sh v0.2.0                        # a specific release
 #   bash install.sh --new-token                   # replace the stored token
+#
+# Settings: each flag asks for one value (hidden), checks it against its
+# service and saves it in ~/.config/pi-dashboard/env. Nothing is installed.
+# Enter keeps the stored value and checks it again.
+#
+#   bash install.sh --configure                   # all of the ones below
+#   bash install.sh --football-key                # football-data.org: Serie A
+#   bash install.sh --highlightly-key             # Highlightly: Allsvenskan
+#   bash install.sh --calendar-url                # Google Calendar secret iCal address
+#   bash install.sh --control-token               # password for the control page
 set -euo pipefail
 
 readonly REPO="ktjn/pi-dashboard"
@@ -22,6 +32,7 @@ readonly NEW_TOKEN_URL="https://github.com/settings/personal-access-tokens/new?n
 readonly ROOT="${HOME}/pi-dashboard"
 readonly CONFIG_DIR="${HOME}/.config/pi-dashboard"
 readonly TOKEN_FILE="${CONFIG_DIR}/github-token"
+readonly ENV_FILE="${CONFIG_DIR}/env"
 readonly UNIT_DIR="${HOME}/.config/systemd/user"
 readonly AUTOSTART_DIR="${HOME}/.config/autostart"
 # The telemetry collector (otelcol-contrib), pinned with the SHA-256 of its
@@ -39,8 +50,29 @@ for cmd in curl tar sha256sum python3 systemctl; do
 done
 
 new_token=""
-if [ "${1:-}" = "--new-token" ]; then new_token=1; shift; fi
-tag_arg="${1:-}"
+tag_arg=""
+settings=()
+for arg in "$@"; do
+  case "$arg" in
+    --new-token) new_token=1 ;;
+    --configure)
+      settings+=(FOOTBALL_DATA_ORG_API_KEY HIGHLIGHTLY_API_KEY CALENDAR_ICAL_URL REMOTE_CONTROL_TOKEN) ;;
+    --football-key) settings+=(FOOTBALL_DATA_ORG_API_KEY) ;;
+    --highlightly-key) settings+=(HIGHLIGHTLY_API_KEY) ;;
+    --calendar-url) settings+=(CALENDAR_ICAL_URL) ;;
+    --control-token) settings+=(REMOTE_CONTROL_TOKEN) ;;
+    --*=*) die "${arg%%=*} takes no value: it asks for it, so it stays out of the shell history" ;;
+    -*) die "unknown option: $arg (see the top of this script)" ;;
+    *)
+      # Not echoed: it may be a key pasted after a flag.
+      [ -z "$tag_arg" ] && [ "${#settings[@]}" -eq 0 ] \
+        || die "unexpected argument; setting flags take no value, they ask for it"
+      tag_arg="$arg" ;;
+  esac
+done
+if [ "${#settings[@]}" -gt 0 ] && [ -n "$new_token$tag_arg" ]; then
+  die "setting flags don't install anything; run them separately from --new-token or a release tag"
+fi
 if [ -n "$tag_arg" ]; then
   [[ "$tag_arg" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "release tag must look like v1.2.3"
   release_url="${API}/releases/tags/${tag_arg}"
@@ -50,6 +82,219 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+
+# --- settings ------------------------------------------------------------
+
+# Prints the stored value of $1, without quotes; nothing if unset.
+stored_setting() {
+  [ -e "$ENV_FILE" ] || return 0
+  awk -v name="$1" '
+    { line = $0; sub(/^[ \t]+/, "", line) }
+    index(line, name "=") == 1 { value = substr(line, length(name) + 2) }
+    END { gsub(/^[ \t"\x27]+|[ \t\r"\x27]+$/, "", value); print value }' "$ENV_FILE"
+}
+
+# Replaces $1 in the env file (or its empty template line) and keeps every
+# other line. The old file stays if the new one can't be written in full.
+store_setting() {
+  mkdir -p "$CONFIG_DIR"
+  rm -f "$ENV_FILE.new"
+  (
+    umask 077
+    {
+      if [ -e "$ENV_FILE" ]; then
+        awk -v name="$1" '
+          { line = $0; sub(/^[ \t]+/, "", line) }
+          index(line, name "=") == 1 { next }
+          { sub(/^#[ \t]*/, "", line); sub(/[ \t\r]+$/, "", line) }
+          line == name "=" { next }
+          { print }' "$ENV_FILE" || exit 1
+      fi
+      printf '%s=%s\n' "$1" "$2"
+    } > "$ENV_FILE.new"
+  ) || die "could not write $ENV_FILE"
+  mv -f "$ENV_FILE.new" "$ENV_FILE" || die "could not write $ENV_FILE"
+}
+
+# fetch URL OUTPUT [HEADER]: prints the HTTP status, 000 without an answer.
+# URL and header go through file descriptors: both can hold a secret.
+fetch() {
+  local status
+  rm -f "$2"
+  status="$(curl -sL --proto '=https' --max-time 30 --max-filesize 16777216 \
+    -H @<(printf '%s\n' "${3:-Accept: */*}") -K <(printf 'url = "%s"\n' "$1") \
+    -o "$2" -w '%{http_code}' 2>/dev/null)" || status=000
+  printf '%s' "$status"
+}
+
+# The check_* functions print one line about the value and return 0 if it
+# works, 1 if it is wrong (not saved), 2 if that can't be told now (saved).
+http_verdict() {
+  case "$1" in
+    200) return 0 ;;
+    400|401|403|404) echo "$2 refused it (HTTP $1)"; return 1 ;;
+    429) echo "$2 says too many requests; not verified"; return 2 ;;
+    *) echo "$2 gave no usable answer (HTTP $1); not verified"; return 2 ;;
+  esac
+}
+
+check_api_key_format() {
+  [[ "$1" =~ ^[A-Za-z0-9_-]{16,128}$ ]] && return
+  echo "that doesn't look like an API key (16 or more letters, digits, - or _)"
+  return 1
+}
+
+check_FOOTBALL_DATA_ORG_API_KEY() {
+  check_api_key_format "$1" || return
+  local status
+  status="$(fetch "https://api.football-data.org/v4/competitions/SA/standings" \
+    "$work/reply" "X-Auth-Token: $1")"
+  http_verdict "$status" football-data.org || return
+  echo "works, Serie A table received"
+}
+
+check_HIGHLIGHTLY_API_KEY() {
+  check_api_key_format "$1" || return
+  local status
+  status="$(fetch "https://soccer.highlightly.net/leagues?leagueName=Allsvenskan&countryCode=SE" \
+    "$work/reply" "x-rapidapi-key: $1")"
+  http_verdict "$status" Highlightly || return
+  python3 -I - "$work/reply" "$ROOT/current/board.toml" <<'PY' || { echo "accepted, but the answer was not understood"; return 2; }
+import json, re, sys
+ids = [int(league["id"]) for league in json.load(open(sys.argv[1]))["data"]
+       if league["name"].strip().lower() == "allsvenskan"]
+try:
+    found = re.search(r"^\s*highlightly_league_id\s*=\s*(\d+)", open(sys.argv[2]).read(), re.M)
+except OSError:
+    found = None
+if not ids:
+    print("key accepted, but Highlightly lists no Allsvenskan")
+elif found and int(found[1]) not in ids:
+    print(f"key accepted, but Allsvenskan is league {ids[0]} there and board.toml says {found[1]}:"
+          " the table needs highlightly_league_id corrected in the repository")
+else:
+    print(f"works, Allsvenskan is league {ids[0]}")
+PY
+}
+
+check_CALENDAR_ICAL_URL() {
+  # Only characters that need no quoting in curl's config or the env file.
+  if ! [[ "$1" =~ ^https://[A-Za-z0-9._~:/?\&=@%+,-]+$ ]]; then
+    echo "that is not an https:// address"
+    return 1
+  fi
+  local status events
+  status="$(fetch "$1" "$work/reply")"
+  http_verdict "$status" "the calendar server" || return
+  if ! grep -q '^BEGIN:VCALENDAR' "$work/reply"; then
+    echo 'that address is not an iCal feed; copy "Secret address in iCal format" from the calendar'"'"'s settings'
+    return 1
+  fi
+  events="$(grep -c '^BEGIN:VEVENT' "$work/reply" || true)"
+  echo "works, the calendar holds $events events"
+}
+
+check_REMOTE_CONTROL_TOKEN() {
+  if ! [[ "$1" =~ ^[A-Za-z0-9._~+/=-]{16,}$ ]]; then
+    echo "use 16 or more letters, digits or . _ ~ + / = -"
+    return 1
+  fi
+  echo "looks fine"
+}
+
+setting_help() {
+  case "$1" in
+    FOOTBALL_DATA_ORG_API_KEY)
+      echo "football-data.org key (Serie A). Free: https://www.football-data.org/client/register" ;;
+    HIGHLIGHTLY_API_KEY)
+      echo "Highlightly key (Allsvenskan). Free: https://highlightly.net/login" ;;
+    CALENDAR_ICAL_URL)
+      echo 'Google Calendar: Settings > the calendar > Integrate calendar > "Secret address in iCal format".' ;;
+    REMOTE_CONTROL_TOKEN)
+      echo "Password for the control page on port 8080. Type \"new\" to have one made." ;;
+  esac
+}
+
+# Returns 1 if the setting is left with a value known to be wrong.
+configure_setting() {
+  local name="$1" old value message verdict=0
+  old="$(stored_setting "$name")"
+  echo
+  setting_help "$name"
+  read -rsp "$name (not shown; Enter $([ -n "$old" ] && echo "keeps the stored one" || echo skips)): " value || true
+  echo
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  value="${value#"$name="}"
+  if [ "$name" = REMOTE_CONTROL_TOKEN ] && [ "$value" = new ]; then
+    value="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
+    echo "  Made one. Show it with: grep $name $ENV_FILE"
+  fi
+  if [ -z "${value:-$old}" ]; then
+    echo "  Not set."
+    return
+  fi
+  message="$("check_$name" "${value:-$old}")" || verdict=$?
+  if [ "$verdict" -eq 1 ]; then
+    if [ -z "$value" ]; then
+      echo "  STORED VALUE IS WRONG: $message"
+    else
+      echo "  NOT SAVED: $message"
+    fi
+    return 1
+  fi
+  if [ -z "$value" ] || [ "$value" = "$old" ]; then
+    echo "  Unchanged: $message"
+    return
+  fi
+  store_setting "$name" "$value"
+  settings_changed=1
+  echo "  Saved: $message"
+}
+
+# The parts of board.toml that decide whether a setting shows up at all.
+check_board() {
+  local board="$ROOT/current/board.toml" id status
+  [ -e "$board" ] || return 0
+  if [ -n "$(stored_setting CALENDAR_ICAL_URL)" ] && ! grep -q '^\[calendar\]' "$board"; then
+    echo "Note: the installed release has the calendar panel switched off in board.toml."
+  fi
+  id="$(awk -F'"' '/^\[/ { ideas = ($0 ~ /^\[ideas\]/) } ideas && /^spreadsheet_id/ { print $2 }' "$board")"
+  if ! [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "Note: the installed release has the ideas panel switched off in board.toml."
+    return
+  fi
+  status="$(fetch "https://docs.google.com/spreadsheets/d/$id/gviz/tq?tqx=out:csv" "$work/reply")"
+  if [ "$status" = 200 ] && ! grep -qi '<html' "$work/reply"; then
+    echo "Ideas sheet: works."
+  elif [ "$status" = 000 ]; then
+    echo "Ideas sheet: could not reach Google; not verified."
+  else
+    echo 'Ideas sheet: not readable; share it as "Anyone with the link: Viewer".'
+  fi
+}
+
+if [ "${#settings[@]}" -gt 0 ]; then
+  settings_changed=""
+  failed=""
+  for name in "${settings[@]}"; do
+    configure_setting "$name" || failed=1
+  done
+  [ ! -e "$ENV_FILE" ] || chmod 600 "$ENV_FILE"
+  echo
+  check_board
+  if [ -n "$settings_changed" ]; then
+    if systemctl --user try-restart pi-dashboard.service; then
+      echo "Restarted the dashboard with the new settings."
+    else
+      echo "Restart the dashboard to use them: systemctl --user restart pi-dashboard"
+    fi
+  fi
+  [ -z "$failed" ] || die "some settings are wrong, see above"
+  exit 0
+fi
+
+# --- install -------------------------------------------------------------
 
 # github_get URL ACCEPT OUTPUT: prints the HTTP status. The token goes through
 # a file descriptor, never the command line, where other users could see it;
@@ -141,8 +386,8 @@ mkdir -p "$UNIT_DIR" "$AUTOSTART_DIR" "$CONFIG_DIR"
 install -m 0644 "$ROOT/current/systemd/"* "$UNIT_DIR/"
 install -m 0644 "$ROOT/current/autostart/pi-dashboard.desktop" "$AUTOSTART_DIR/"
 
-if [ ! -e "$CONFIG_DIR/env" ]; then
-  (umask 077 && cat > "$CONFIG_DIR/env" <<'ENV'
+if [ ! -e "$ENV_FILE" ]; then
+  (umask 077 && cat > "$ENV_FILE" <<'ENV'
 # Secrets for the Pi Dashboard; never commit these. One NAME=value per line.
 # FOOTBALL_DATA_ORG_API_KEY=
 # HIGHLIGHTLY_API_KEY=
@@ -150,9 +395,9 @@ if [ ! -e "$CONFIG_DIR/env" ]; then
 # CALENDAR_ICAL_URL=
 ENV
   )
-  echo "Created $CONFIG_DIR/env; fill in the keys, then: systemctl --user restart pi-dashboard"
+  echo "Created $ENV_FILE; fill in the keys with: bash $ROOT/current/install.sh --configure"
 fi
-chmod 600 "$CONFIG_DIR/env"
+chmod 600 "$ENV_FILE"
 
 # The collector lives outside releases/, so updates and rollbacks keep it.
 install_collector() {
