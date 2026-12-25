@@ -1,10 +1,10 @@
 [Unit]
-Description=Check GitHub for a new Pi Dashboard release every 30 minutes
+Description=Check GitHub for a new Pi Dashboard release every 5 minutes
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=30min
-RandomizedDelaySec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
 Unit=pi-dashboard-update.service
 
 [Install]

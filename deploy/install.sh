@@ -210,4 +210,4 @@ fi
 
 echo "Installed ${tag} in $ROOT."
 echo "Logs:    journalctl --user -u pi-dashboard -u pi-dashboard-update -u pi-dashboard-otelcol -f"
-echo "Updates: checked every 30 min; state in $ROOT/update-state.json"
+echo "Updates: checked every 5 min; state in $ROOT/update-state.json"
