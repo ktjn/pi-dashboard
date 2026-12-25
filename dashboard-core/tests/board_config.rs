@@ -1,6 +1,7 @@
 use dashboard_core::board_config::{
     BoardConfigError, SeasonWindow, TransitMode, load_board_config, parse_board_config,
 };
+use dashboard_core::lang::Language;
 use dashboard_core::touch::TouchConfig;
 use std::path::Path;
 
@@ -423,4 +424,22 @@ fn ideas_sheet_is_optional_and_validated() {
         parse_board_config(&pasted_url),
         Err(BoardConfigError::Invalid(message)) if message.contains("ideas.spreadsheet_id")
     ));
+}
+
+#[test]
+fn language_defaults_to_swedish_and_rejects_unsupported_values() {
+    let base = fixture("valid.toml");
+    let language = |line: &str| parse_board_config(&format!("{line}\n{base}"));
+
+    assert_eq!(language("").unwrap().language, Language::Swedish);
+    assert_eq!(
+        language("language = \"sv\"").unwrap().language,
+        Language::Swedish
+    );
+    assert_eq!(
+        language("language = \"en\"").unwrap().language,
+        Language::English
+    );
+    let err = language("language = \"de\"").unwrap_err();
+    assert!(matches!(&err, BoardConfigError::Invalid(message) if message.contains("sv or en")));
 }

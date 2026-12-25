@@ -17,6 +17,7 @@ use dashboard_core::ideas::{
     IDEAS_PANEL_ID, IDEAS_STALE_AFTER, IdeaBank, IdeasPanelState, IdeasStore, daily_picks,
     day_weather, parse_idea_sheets,
 };
+use dashboard_core::lang::Language;
 use dashboard_core::render::{
     StandingsRenderContext, StationHeaderMeta, StationLayoutInput, add_idea_hit_regions,
     compute_dashboard_layout, hit_test,
@@ -484,6 +485,7 @@ async fn main() {
     let theme = Theme {
         sans: &sans_font,
         display: &display_font,
+        lang: Language::default(),
     };
 
     // Real wall-clock start, so dates, daylight and season checks match today.

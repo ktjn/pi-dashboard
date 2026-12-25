@@ -1,3 +1,6 @@
+# Language of the dashboard and its control page: "sv" (default) or "en".
+language = "sv"
+
 [location]
 time_zone = "Europe/Stockholm"
 latitude = 59.3626

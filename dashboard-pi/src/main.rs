@@ -951,6 +951,7 @@ async fn main() {
         Some(expected_token) => {
             spawn_remote_control_server(remote_control::RemoteControlState {
                 expected_token: Arc::new(expected_token),
+                language: board_config.language,
                 override_path: Arc::clone(&override_path),
                 override_cache: Arc::clone(&override_cache),
                 override_write_lock: Arc::new(Mutex::new(())),
@@ -993,6 +994,7 @@ async fn main() {
     let theme = Theme {
         sans: &sans_font,
         display: &display_font,
+        lang: board_config.language,
     };
 
     let mut daylight_date: Option<Date> = None;
@@ -1003,7 +1005,7 @@ async fn main() {
         UPDATE_STATE_PATH_ENV_VAR,
         DEFAULT_UPDATE_STATE_PATH,
     ))
-    .and_then(|state| state.rollback_notice());
+    .and_then(|state| state.rollback_notice(board_config.language));
     let version_text = match &rollback_notice {
         Some(notice) => format!("{VERSION} · {notice}"),
         None => VERSION.to_string(),

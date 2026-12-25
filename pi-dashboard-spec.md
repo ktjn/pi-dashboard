@@ -22,6 +22,7 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 | PI-12 | Departures: tap a row to expand deviations and the next three departures; collapses after the idle timeout. | Tapping a row shows detail; with no input it collapses within the timeout. Header taps do nothing. |
 | PI-13 | Tap a stale panel to force a refetch, rate-limited per provider. | Tapping a stale weather panel triggers one fetch; repeated taps within the rate limit trigger none. |
 | PI-14 | Show three activity ideas for the day, for the household, from a shared Google Sheet ("Idébank") as a panel in the same bottom rotation as the league tables and calendar. Ideas fit the season, the date and today's forecast; tapping one shows its details. | With the sheet shared as "Anyone with the link: Viewer", three ideas appear that are in season, inside their date window, allowed on the weekday and not done in the last 30 days; on a rainy forecast no dry-weather outdoor idea appears and at least one pick is indoor. The same date shows the same picks all day. Snow and ice ideas appear only while the sheet's conditions say so. A tap on a pick shows its details and holds the panel. A Google outage keeps the last ideas and marks the panel stale. |
+| PI-15 | Draw every fixed text of the dashboard and its control page in one configured language: Swedish by default, English on request. Text from the feeds (stop names, SL disruptions, calendar titles, ideas) is shown as received. | Without `language` in `board.toml`, the header reads "Fre 25 dec" and the control page button "Slå på"; with `language = "en"` they read "Fri 25 Dec" and "Turn On". Any value other than `sv` or `en` is refused at startup. |
 
 ## Runtime
 
@@ -66,7 +67,7 @@ DEFAULT_STATIONS = [
 - The app only reads the calendar. Titles are private: they are never logged. An event whose time or rule can't be read is left out and counted in the log.
 - Shown rows: events that have not ended, soonest first, with "Idag" / "Imorgon" / weekday / date, time range (or "Heldag", "till HH:MM" while in progress), in the configured time zone.
 - Part of the same rotation and tap cycling as the league tables; leagues out of season drop out of the rotation, the calendar does not.
-- Failure handling: keep the last events, mark stale, show "calendar unavailable" only if there never was a successful poll.
+- Failure handling: keep the last events, mark stale, show "kalendern är inte tillgänglig" only if there never was a successful poll.
 - Credentials: never commit them.
 
 ## Ideas panel (PI-14)

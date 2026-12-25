@@ -1,7 +1,8 @@
 //! Calendar events, shown as one panel of the football/calendar rotation.
 //! Read-only: the Pi lists upcoming events of one calendar, read from its
 //! secret iCal address (see `dashboard-pi/src/ical.rs`).
-use jiff::civil::{Date, Weekday};
+use crate::lang::Language;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use time::{Duration, OffsetDateTime};
@@ -229,31 +230,13 @@ pub struct CalendarRow {
     pub happening_now: bool,
 }
 
-fn weekday_name(weekday: Weekday) -> &'static str {
-    match weekday {
-        Weekday::Monday => "Måndag",
-        Weekday::Tuesday => "Tisdag",
-        Weekday::Wednesday => "Onsdag",
-        Weekday::Thursday => "Torsdag",
-        Weekday::Friday => "Fredag",
-        Weekday::Saturday => "Lördag",
-        Weekday::Sunday => "Söndag",
-    }
-}
-
-fn month_abbreviation(month: i8) -> &'static str {
-    [
-        "jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
-    ][(month.clamp(1, 12) - 1) as usize]
-}
-
-fn day_label(date: Date, today: Date) -> String {
+fn day_label(date: Date, today: Date, lang: Language) -> String {
     let days = (date - today).get_days();
     match days {
-        0 => "Idag".to_string(),
-        1 => "Imorgon".to_string(),
-        2..=6 => weekday_name(date.weekday()).to_string(),
-        _ => format!("{} {}", date.day(), month_abbreviation(date.month())),
+        0 => lang.today().to_string(),
+        1 => lang.tomorrow().to_string(),
+        2..=6 => lang.weekday(date.weekday()).to_string(),
+        _ => format!("{} {}", date.day(), lang.month_short(date.month())),
     }
 }
 
@@ -273,6 +256,7 @@ pub fn upcoming_calendar_rows(
     now: OffsetDateTime,
     time_zone: &str,
     max: usize,
+    lang: Language,
 ) -> Vec<CalendarRow> {
     let Some(now_local) = local_civil(now, time_zone) else {
         return Vec::new();
@@ -283,7 +267,7 @@ pub fn upcoming_calendar_rows(
         .iter()
         .filter_map(|event| {
             let title = if event.title.trim().is_empty() {
-                "(utan titel)".to_string()
+                lang.untitled().to_string()
             } else {
                 event.title.trim().to_string()
             };
@@ -300,7 +284,7 @@ pub fn upcoming_calendar_rows(
                     }
                     let happening_now = *start <= now;
                     let (day_date, time) = if happening_now {
-                        (today, format!("till {}", hhmm(end_local)))
+                        (today, lang.until(&hhmm(end_local)))
                     } else if end_local.date() == start_local.date() {
                         (
                             start_local.date(),
@@ -312,7 +296,7 @@ pub fn upcoming_calendar_rows(
                     Some((
                         start_local,
                         CalendarRow {
-                            day: day_label(day_date, today),
+                            day: day_label(day_date, today, lang),
                             time,
                             title,
                             happening_now,
@@ -327,8 +311,8 @@ pub fn upcoming_calendar_rows(
                     Some((
                         shown.at(0, 0, 0, 0),
                         CalendarRow {
-                            day: day_label(shown, today),
-                            time: "Heldag".to_string(),
+                            day: day_label(shown, today, lang),
+                            time: lang.all_day().to_string(),
                             title,
                             happening_now: *first <= today,
                         },
@@ -439,7 +423,7 @@ mod tests {
                 },
             },
         ];
-        let rows = upcoming_calendar_rows(&events, now, TZ, 10);
+        let rows = upcoming_calendar_rows(&events, now, TZ, 10, Language::Swedish);
         let shown: Vec<(&str, &str, &str)> = rows
             .iter()
             .map(|r| (r.day.as_str(), r.time.as_str(), r.title.as_str()))
@@ -456,8 +440,11 @@ mod tests {
             ]
         );
         assert!(rows[1].happening_now && !rows[2].happening_now);
-        assert_eq!(upcoming_calendar_rows(&events, now, TZ, 2).len(), 2);
-        assert!(upcoming_calendar_rows(&events, now, "Not/AZone", 5).is_empty());
+        assert_eq!(
+            upcoming_calendar_rows(&events, now, TZ, 2, Language::Swedish).len(),
+            2
+        );
+        assert!(upcoming_calendar_rows(&events, now, "Not/AZone", 5, Language::Swedish).is_empty());
     }
 
     #[test]
@@ -478,7 +465,7 @@ mod tests {
         let now = datetime!(2026-10-25 01:00 UTC);
 
         assert!(
-            upcoming_calendar_rows(&[event], now, TZ, 10).is_empty(),
+            upcoming_calendar_rows(&[event], now, TZ, 10, Language::Swedish).is_empty(),
             "event already ended 30 real minutes ago"
         );
     }

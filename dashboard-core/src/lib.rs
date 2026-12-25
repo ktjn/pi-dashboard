@@ -5,6 +5,7 @@ pub mod daylight;
 pub mod departures;
 pub mod flat;
 pub mod ideas;
+pub mod lang;
 pub mod render;
 pub mod schedule;
 pub mod standings;

@@ -3,6 +3,7 @@
 //! figures, `Inter` for prose), so every panel draws from the same tokens
 //! instead of ad hoc macroquad color constants.
 use crate::board_config::TransitMode;
+use crate::lang::Language;
 use macroquad::color::Color;
 use macroquad::text::Font;
 
@@ -103,20 +104,10 @@ pub fn mode_badge_color(mode: TransitMode) -> Color {
     }
 }
 
-pub fn mode_label(mode: TransitMode) -> &'static str {
-    match mode {
-        TransitMode::Metro => "TUNNELBANA",
-        TransitMode::Train => "PENDEL",
-        TransitMode::Tram => "TVÄRBANA",
-        TransitMode::Bus => "BUS",
-        TransitMode::Ferry => "FERRY",
-        TransitMode::Ship => "SHIP",
-    }
-}
-
 pub struct Theme<'a> {
     pub sans: &'a Font,
     pub display: &'a Font,
+    pub lang: Language,
 }
 
 /// Flat, opaque color tokens for the glanceable main view. Two variants:
@@ -267,15 +258,5 @@ mod tests {
         assert_eq!(mode_badge_color(TransitMode::Bus), palette::MODE_BUS);
         assert_eq!(mode_badge_color(TransitMode::Ferry), palette::MODE_FERRY);
         assert_eq!(mode_badge_color(TransitMode::Ship), palette::MODE_FERRY);
-    }
-
-    #[test]
-    fn mode_label_maps_all_transit_modes_to_uppercase_labels() {
-        assert_eq!(mode_label(TransitMode::Metro), "TUNNELBANA");
-        assert_eq!(mode_label(TransitMode::Train), "PENDEL");
-        assert_eq!(mode_label(TransitMode::Tram), "TVÄRBANA");
-        assert_eq!(mode_label(TransitMode::Bus), "BUS");
-        assert_eq!(mode_label(TransitMode::Ferry), "FERRY");
-        assert_eq!(mode_label(TransitMode::Ship), "SHIP");
     }
 }

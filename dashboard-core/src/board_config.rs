@@ -1,3 +1,4 @@
+use crate::lang::Language;
 use crate::touch::TouchConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -8,6 +9,7 @@ use time::macros::format_description;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBoardConfig {
+    language: Option<String>,
     location: RawLocation,
     #[serde(default)]
     stations: Vec<RawStation>,
@@ -295,6 +297,8 @@ pub struct PanelRotation {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoardConfig {
+    /// Language of the texts the dashboard draws; Swedish when not set.
+    pub language: Language,
     pub time_zone: String,
     pub latitude: f64,
     pub longitude: f64,
@@ -366,6 +370,14 @@ fn validate_env_var_ref(field: &str, value: &str) -> Result<String, BoardConfigE
 }
 
 fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
+    let language = match raw.language.as_deref() {
+        None => Language::default(),
+        Some(value) => Language::parse(value).ok_or_else(|| {
+            BoardConfigError::Invalid(format!(
+                "language: '{value}' is not a supported language (expected sv or en)"
+            ))
+        })?,
+    };
     if raw.location.time_zone.trim().is_empty() {
         return Err(BoardConfigError::Invalid(
             "location.time_zone: must not be blank".to_string(),
@@ -596,6 +608,7 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
     };
 
     Ok(BoardConfig {
+        language,
         time_zone: raw.location.time_zone,
         latitude: raw.location.latitude,
         longitude: raw.location.longitude,
