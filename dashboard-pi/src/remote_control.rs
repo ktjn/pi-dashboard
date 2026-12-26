@@ -182,6 +182,17 @@ const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// or an I/O error message.
 const INTERNAL_ERROR_BODY: &str = "internal error";
 
+/// The runtime `remote_control_router` is served on. Single-threaded: this
+/// is a small LAN control server on its own OS thread already. The router's
+/// request timeout needs the timer: without it every request panics and the
+/// client gets an empty reply.
+pub fn server_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+}
+
 pub fn remote_control_router(state: RemoteControlState) -> Router {
     Router::new()
         .route("/", get(index_handler))
@@ -539,6 +550,16 @@ mod tests {
         std::env::temp_dir().join(format!(
             "pi-dashboard-remote-control-test-{label}-{suffix}.json"
         ))
+    }
+
+    #[test]
+    fn the_control_page_is_served_on_the_runtime_the_app_uses() {
+        let router = remote_control_router(test_state(unique_override_path("runtime"), "secret"));
+        let response = server_runtime()
+            .expect("runtime must build")
+            .block_on(router.oneshot(Request::get("/").body(Body::empty()).unwrap()))
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     fn weekday_windows() -> Vec<dashboard_core::board_config::DisplayWindow> {

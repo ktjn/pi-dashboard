@@ -759,13 +759,7 @@ fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
     let bind_address =
         remote_control_bind_address(std::env::var(REMOTE_CONTROL_BIND_ADDRESS_ENV_VAR).ok());
     std::thread::spawn(move || {
-        // This is a small, bearer-token-gated LAN control server running
-        // on its own dedicated OS thread already - a worker-thread pool
-        // buys it nothing it needs.
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .build()
-        {
+        let runtime = match remote_control::server_runtime() {
             Ok(runtime) => runtime,
             Err(error) => {
                 dashboard_pi::log_error!("remote-control server runtime failed to start: {error}");
