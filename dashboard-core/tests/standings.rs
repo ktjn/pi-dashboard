@@ -1,6 +1,6 @@
 use dashboard_core::standings::{
     FixtureStandingsSource, STANDINGS_STALE_AFTER, StandingsBoard, StandingsCacheSnapshot,
-    StandingsFetchError, StandingsPanelState, StandingsRotation, StandingsSource,
+    StandingsFetchError, StandingsPanelState, StandingsSource,
     parse_football_data_standings_response, parse_highlightly_standings_response,
 };
 use std::collections::HashMap;
@@ -251,50 +251,6 @@ fn fixture_standings_source_is_available_behind_the_fixtures_feature() {
     assert_eq!(source.fetch_standings("serie-a").unwrap(), rows);
     let error = source.fetch_standings("unknown-competition").unwrap_err();
     assert!(matches!(error, StandingsFetchError::MissingData(_)));
-}
-
-#[test]
-fn both_competitions_are_readable_within_one_rotation() {
-    let competitions = vec!["allsvenskan".to_string(), "serie-a".to_string()];
-    let rotation = StandingsRotation::new(competitions.clone(), 15);
-
-    let allsvenskan_turn = datetime!(2026-11-24 20:00:00 UTC);
-    let serie_a_turn = allsvenskan_turn + time::Duration::seconds(15);
-
-    let first = rotation.active_competition(allsvenskan_turn);
-    let second = rotation.active_competition(serie_a_turn);
-
-    assert_ne!(
-        first, second,
-        "rotation must alternate, not get stuck on one competition"
-    );
-    assert!(competitions.contains(&first.to_string()));
-    assert!(competitions.contains(&second.to_string()));
-}
-
-#[test]
-fn rotation_stays_on_the_same_competition_within_one_interval() {
-    let competitions = vec!["allsvenskan".to_string(), "serie-a".to_string()];
-    let rotation = StandingsRotation::new(competitions, 15);
-
-    let now = datetime!(2026-11-24 20:00:00 UTC);
-    let still_same_interval = now + time::Duration::seconds(5);
-
-    assert_eq!(
-        rotation.active_competition(now),
-        rotation.active_competition(still_same_interval)
-    );
-}
-
-#[test]
-fn rotation_with_a_single_competition_always_returns_it() {
-    let rotation = StandingsRotation::new(vec!["serie-a".to_string()], 15);
-    let now = datetime!(2026-11-24 20:00:00 UTC);
-    assert_eq!(rotation.active_competition(now), "serie-a");
-    assert_eq!(
-        rotation.active_competition(now + time::Duration::seconds(100)),
-        "serie-a"
-    );
 }
 
 #[test]

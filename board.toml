@@ -78,10 +78,6 @@ ical_url_ref = "CALENDAR_ICAL_URL"
 [ideas]
 spreadsheet_id = "1R1ZOcCDhs3A3b2urQHbD0O3JLjYmGRG4aQVfSZYEb0w"
 
-[panel_rotation]
-interval_seconds = 15
-panels = ["football"]
-
 [touch]
 enabled = true
 wake_seconds = 120

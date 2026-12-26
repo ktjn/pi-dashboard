@@ -4,7 +4,7 @@ Reference: `pi-dashboard-spec.md`. Requirements PI-01..13, Runtime, Resolved dec
 
 ## Current status
 - Phases 1–7 software implementation (`dashboard-core`, `dashboard-pi`, `reconcile_power`, `dashboard-web`, systemd units, CI/Pages workflows) is complete and verified locally.
-- Default Macroquad presentation: a flat, glanceable main view (`dashboard-core/src/flat.rs`). The screensaver and all 3D scenes were removed 2026-11-29; screen blanking when idle is left to the OS (display windows, PI-05, remain). The Google Calendar client was kept and now feeds a read-only calendar panel (PI-07) in the league-table rotation.
+- Default Macroquad presentation: a flat, glanceable main view (`dashboard-core/src/flat.rs`). The screensaver and all 3D scenes were removed 2026-11-29; screen blanking when idle is left to the OS (display windows, PI-05, remain). The Google Calendar client was kept and now feeds a read-only calendar panel (PI-07) in the bottom area, shown by default.
 - Local preview runner: `uv run scripts/preview.py` (defaults to native release; `--mode web` for the WebGL playground).
 - Phase 0 hardware checks (Macroquad Wayland frame rate, `wlr-randr` from systemd user timer, blanked-panel touch input, on-device first-frame update health check) remain pending Pi 5 + Touch Display 2 hardware verification.
 
@@ -61,16 +61,16 @@ Depends on: Phase 3.
 
 1. Calendar client for the calendar's secret iCal address (provisioned in the Pi's environment file, outside the repo); RFC 5545 parsing and recurrence expansion on the Pi.
 2. Poll loop (~15 min), cache last-known events (persisted with the dashboard cache); on API failure keep the events and mark the panel stale.
-3. Calendar panel in the league-table rotation: upcoming events with day label and time.
+3. Calendar panel in the bottom area, shown by default: upcoming events with day label and time.
 
 Exit criteria: events of a test calendar appear in the panel and in `status`; resetting the secret address leaves the last events visible and marked stale.
 
 ## Phase 4b — Ideas panel (PI-14)
-Depends on: Phase 4 (rotation slot).
+Depends on: Phase 4 (bottom panel).
 
 1. Read the link-shared sheet's `Idéer` and `Förhållanden` tabs through its CSV export, without credentials.
 2. Parse the Idébank tabs by header name, pick three ideas per local date from season, date window, weekday, snow/ice conditions, last-done and the day's rain peak and 10–18 temperature range; cache the last sheet.
-3. Ideas panel in the rotation; tapping a pick shows its details and pauses the rotation.
+3. Ideas panel in the bottom area; tapping a pick shows its details.
 
 Exit criteria: with the sheet shared as "Anyone with the link: Viewer", the panel shows three ideas that match the day's forecast and the same three all day; turning link sharing off leaves them visible and marked stale; `status` reports `ideas=`.
 

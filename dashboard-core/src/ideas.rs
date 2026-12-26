@@ -1,5 +1,5 @@
 //! Daily activity ideas from a shared Google Sheet ("Idébank"), shown as one
-//! panel of the football/calendar rotation. Read-only: the Pi reads the
+//! of the bottom panels. Read-only: the Pi reads the
 //! sheet's `Idéer` and `Förhållanden` tabs and picks [`DAILY_PICKS`] ideas
 //! per local day that fit the season, the date and today's forecast.
 use crate::clock::LocalClock;
@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::fmt;
 use time::{Duration, OffsetDateTime};
 
-/// Id of the ideas panel in the football/calendar rotation.
+/// Id of the ideas panel among the bottom panels.
 pub const IDEAS_PANEL_ID: &str = "ideas";
 /// The poll runs every 30 minutes; this absorbs a few failed polls before
 /// the stale note appears.

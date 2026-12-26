@@ -656,9 +656,30 @@ pub struct StandingsRenderContext<'a> {
     pub competition_label: &'a str,
     pub panel_count: usize,
     pub active_index: usize,
-    pub is_paused: bool,
-    pub rotation_progress: f32,
     pub followed_team: Option<&'a str>,
+}
+
+/// Ids of the bottom panels in tap order. The first one is what the area
+/// shows until someone taps it, so the calendar leads whenever there is one.
+pub fn bottom_panel_ids<'a>(
+    has_calendar: bool,
+    competition_ids: impl IntoIterator<Item = &'a str>,
+    has_ideas: bool,
+) -> Vec<&'a str> {
+    has_calendar
+        .then_some(CALENDAR_PANEL_ID)
+        .into_iter()
+        .chain(competition_ids)
+        .chain(has_ideas.then_some(IDEAS_PANEL_ID))
+        .collect()
+}
+
+/// The panel picked by tapping, or the first one when none is picked or the
+/// picked one is gone (e.g. a league whose season just ended).
+pub fn selected_panel_index(tapped_index: Option<usize>, panel_count: usize) -> usize {
+    tapped_index
+        .filter(|&index| index < panel_count)
+        .unwrap_or(0)
 }
 
 pub const MAX_STANDINGS_ROWS_PER_PANEL: usize = 24;
@@ -991,7 +1012,7 @@ pub fn idea_row_spans(panel_top: f32, titles: &[&str], expanded: Option<&str>) -
 
 /// Makes each pick of the ideas panel its own tap target, ahead of the
 /// panel-wide "next panel" target, so a tap on a pick opens its details and
-/// a tap on the header or below the picks still advances the rotation.
+/// a tap on the header or below the picks still shows the next panel.
 pub fn add_idea_hit_regions(
     layout: &mut DashboardLayout,
     screen_width: f32,
@@ -2453,7 +2474,54 @@ mod tests {
     }
 
     #[test]
-    fn idea_rows_are_tap_targets_and_the_rest_of_the_panel_still_advances_the_rotation() {
+    fn the_calendar_is_the_default_bottom_panel_and_leads_the_tap_order() {
+        let leagues = ["allsvenskan", "serie-a"];
+        let ids = bottom_panel_ids(true, leagues, true);
+        assert_eq!(ids, ["calendar", "allsvenskan", "serie-a", "ideas"]);
+        assert_eq!(ids[selected_panel_index(None, ids.len())], "calendar");
+        assert_eq!(ids[selected_panel_index(Some(2), ids.len())], "serie-a");
+        assert_eq!(ids[selected_panel_index(Some(4), ids.len())], "calendar");
+    }
+
+    #[test]
+    fn without_a_calendar_the_first_available_panel_is_the_default() {
+        assert_eq!(
+            bottom_panel_ids(false, ["serie-a"], true),
+            ["serie-a", "ideas"]
+        );
+        assert_eq!(bottom_panel_ids(false, [], true), ["ideas"]);
+        assert!(bottom_panel_ids(false, [], false).is_empty());
+        assert_eq!(selected_panel_index(None, 0), 0);
+    }
+
+    #[test]
+    fn every_bottom_panel_is_reachable_by_tapping_and_the_last_wraps_to_the_calendar() {
+        use crate::touch::{DisplayContext, TouchConfig, TouchState, apply_touch};
+
+        let ids = bottom_panel_ids(true, ["allsvenskan", "serie-a"], true);
+        let config = TouchConfig {
+            enabled: true,
+            wake_seconds: 120,
+            idle_timeout_seconds: 45,
+        };
+        let now = datetime!(2026-12-26 08:00:00 UTC);
+        let mut state = TouchState::new();
+        let mut seen = Vec::new();
+        for _ in &ids {
+            let current_index = selected_panel_index(state.football_index, ids.len());
+            seen.push(ids[current_index]);
+            let target = TouchTarget::FootballPanel {
+                panel_count: ids.len(),
+                current_index,
+            };
+            state = apply_touch(&state, DisplayContext::Dashboard, target, now, &config).0;
+        }
+        assert_eq!(seen, ids);
+        assert_eq!(selected_panel_index(state.football_index, ids.len()), 0);
+    }
+
+    #[test]
+    fn idea_rows_are_tap_targets_and_the_rest_of_the_panel_still_shows_the_next_one() {
         use crate::touch::TouchTarget;
 
         let (duvbo, sundbyberg) = sample_station_states();

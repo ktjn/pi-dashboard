@@ -1,4 +1,4 @@
-//! Calendar events, shown as one panel of the football/calendar rotation.
+//! Calendar events, shown as one of the bottom panels.
 //! Read-only: the Pi lists upcoming events of one calendar, read from its
 //! secret iCal address (see `dashboard-pi/src/ical.rs`).
 use crate::lang::Language;
@@ -13,7 +13,7 @@ pub const CALENDAR_STALE_AFTER: Duration = Duration::minutes(45);
 /// How far ahead events are fetched.
 pub const CALENDAR_LOOKAHEAD_DAYS: i64 = 14;
 pub const MAX_CALENDAR_ROWS: usize = 12;
-/// Id of the calendar panel in the football/calendar rotation.
+/// Id of the calendar panel among the bottom panels.
 pub const CALENDAR_PANEL_ID: &str = "calendar";
 
 #[derive(Debug, Clone, PartialEq)]

@@ -20,11 +20,11 @@ use dashboard_core::ideas::{
 use dashboard_core::lang::Language;
 use dashboard_core::render::{
     StandingsRenderContext, StationHeaderMeta, StationLayoutInput, add_idea_hit_regions,
-    compute_dashboard_layout, hit_test,
+    bottom_panel_ids, compute_dashboard_layout, hit_test, selected_panel_index,
 };
 use dashboard_core::standings::{
     FixtureStandingsSource, STANDINGS_STALE_AFTER, StandingsBoard, StandingsPanelState,
-    StandingsRotation, StandingsRow, StandingsSource,
+    StandingsRow, StandingsSource,
 };
 use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_sans_font};
 use dashboard_core::touch::{
@@ -49,7 +49,6 @@ const SUNDBYBERG_SITE_ID: u32 = 9325;
 
 const ALLSVENSKAN_ID: &str = "allsvenskan";
 const SERIE_A_ID: &str = "serie-a";
-const STANDINGS_ROTATION_INTERVAL_SECONDS: u32 = 15;
 
 const PLAYGROUND_DEPARTURES_REFRESH_INTERVAL: Duration = Duration::seconds(30);
 const LIVE_DEVIATIONS_INTERVAL: Duration = Duration::minutes(5);
@@ -75,20 +74,6 @@ fn demo_phase(elapsed_since_start: Duration) -> DemoPhase {
         DemoPhase::Stale
     } else {
         DemoPhase::Fresh
-    }
-}
-
-fn resolve_competition_index(
-    ids: &[&str],
-    active_id: &str,
-    override_index: Option<usize>,
-) -> usize {
-    if ids.is_empty() {
-        return 0;
-    }
-    match override_index {
-        Some(index) => index % ids.len(),
-        None => ids.iter().position(|&id| id == active_id).unwrap_or(0),
     }
 }
 
@@ -660,31 +645,22 @@ async fn main() {
         }
         let viewport = Viewport::from_screen();
         let screen_width = DESIGN_WIDTH;
-        let mut competition_ids: Vec<&str> = all_competition_ids
-            .iter()
-            .copied()
-            .filter(|id| playground_season(id).is_none_or(|season| season.is_active_on(today)))
-            .collect();
-        competition_ids.push(CALENDAR_PANEL_ID);
-        competition_ids.push(IDEAS_PANEL_ID);
-        let standings_rotation = StandingsRotation::new(
-            competition_ids.iter().map(|id| id.to_string()).collect(),
-            STANDINGS_ROTATION_INTERVAL_SECONDS,
+        let competition_ids = bottom_panel_ids(
+            true,
+            all_competition_ids
+                .iter()
+                .copied()
+                .filter(|id| playground_season(id).is_none_or(|season| season.is_active_on(today))),
+            true,
         );
-        // competition_ids always has at least the just-pushed
-        // CALENDAR_PANEL_ID, so it's never actually empty here.
-        let auto_competition_id = standings_rotation.active_competition(now_utc);
 
         let mut weather_state = weather_store.state(now_utc);
         let mut station_states: Vec<DeparturesPanelState> = stations
             .iter()
             .map(|station| departures_board.station_state(station, now_utc))
             .collect();
-        let mut active_competition_index = resolve_competition_index(
-            &competition_ids,
-            auto_competition_id,
-            touch_state.football_index,
-        );
+        let mut active_competition_index =
+            selected_panel_index(touch_state.football_index, competition_ids.len());
         let mut active_competition_id = competition_ids
             .get(active_competition_index)
             .copied()
@@ -779,11 +755,8 @@ async fn main() {
                 .iter()
                 .map(|station| departures_board.station_state(station, now_utc))
                 .collect();
-            active_competition_index = resolve_competition_index(
-                &competition_ids,
-                auto_competition_id,
-                touch_state.football_index,
-            );
+            active_competition_index =
+                selected_panel_index(touch_state.football_index, competition_ids.len());
             active_competition_id = competition_ids
                 .get(active_competition_index)
                 .copied()
@@ -847,8 +820,6 @@ async fn main() {
                     competition_label: active_competition_id,
                     panel_count: competition_ids.len(),
                     active_index: active_competition_index,
-                    is_paused: touch_state.football_index.is_some(),
-                    rotation_progress: standings_rotation.rotation_progress(now_utc),
                     followed_team: playground_followed_team(active_competition_id),
                 }),
                 standings_state: &standings_state,
@@ -1114,27 +1085,6 @@ mod tests {
         for site in snapshot.deviations {
             assert_eq!(site.fetched_at_unix, Some(fetched_at.unix_timestamp()));
         }
-    }
-
-    #[test]
-    fn resolve_competition_index_uses_active_id_when_no_override() {
-        let ids = [ALLSVENSKAN_ID, SERIE_A_ID];
-
-        assert_eq!(resolve_competition_index(&ids, ALLSVENSKAN_ID, None), 0);
-        assert_eq!(resolve_competition_index(&ids, SERIE_A_ID, None), 1);
-        assert_eq!(resolve_competition_index(&ids, "unknown", None), 0);
-        assert_eq!(resolve_competition_index(&[], ALLSVENSKAN_ID, None), 0);
-    }
-
-    #[test]
-    fn resolve_competition_index_applies_override_and_wraps_out_of_bounds() {
-        let ids = [ALLSVENSKAN_ID, SERIE_A_ID];
-
-        assert_eq!(resolve_competition_index(&ids, ALLSVENSKAN_ID, Some(1)), 1);
-        assert_eq!(resolve_competition_index(&ids, SERIE_A_ID, Some(0)), 0);
-        assert_eq!(resolve_competition_index(&ids, ALLSVENSKAN_ID, Some(2)), 0);
-        assert_eq!(resolve_competition_index(&ids, ALLSVENSKAN_ID, Some(5)), 1);
-        assert_eq!(resolve_competition_index(&[], ALLSVENSKAN_ID, Some(3)), 0);
     }
 
     #[test]

@@ -85,8 +85,8 @@ pub enum TouchTarget {
     DepartureRow {
         departure_id: String,
     },
-    /// One pick in the ideas panel. Expanding it pauses the rotation on
-    /// that panel, so the details stay put while they are read.
+    /// One pick in the ideas panel. Expanding it also selects that
+    /// panel, so both last until the same idle timeout.
     IdeaRow {
         title: String,
         panel_count: usize,
@@ -140,7 +140,7 @@ fn wake(
     next.wake_until = Some(now + Duration::seconds(i64::from(config.wake_seconds)));
     next.last_input_at = Some(now);
     // A wake tap starts the dashboard from its default view, not whatever
-    // football rotation index or expanded departure happened to be
+    // bottom panel or expanded departure happened to be
     // showing when the display last blanked: that interaction is stale by
     // the time anyone's looking at the screen again, and the data it
     // referenced (e.g. a specific departure_id) may no longer even exist.
