@@ -94,7 +94,7 @@ fn the_wake_window_reverts_to_default_once_the_configured_duration_elapses() {
 }
 
 #[test]
-fn a_tap_on_the_football_panel_advances_the_index_and_pauses_rotation() {
+fn a_tap_on_the_bottom_panel_shows_the_next_one() {
     let now = datetime!(2026-11-26 20:00:00 UTC);
     let (state, effects) = apply_touch(
         &TouchState::new(),
@@ -113,7 +113,7 @@ fn a_tap_on_the_football_panel_advances_the_index_and_pauses_rotation() {
 }
 
 #[test]
-fn tapping_the_football_panel_while_auto_rotated_advances_from_the_displayed_index() {
+fn tapping_the_bottom_panel_advances_from_the_displayed_index() {
     let now = datetime!(2026-11-26 20:00:00 UTC);
     let (state, effects) = apply_touch(
         &TouchState::new(),
@@ -143,14 +143,14 @@ fn tapping_the_football_panel_while_auto_rotated_advances_from_the_displayed_ind
 }
 
 #[test]
-fn a_tap_on_the_football_panel_wraps_back_to_the_first_competition() {
+fn a_tap_on_the_last_bottom_panel_wraps_back_to_the_first() {
     let now = datetime!(2026-11-26 20:00:00 UTC);
-    let paused = TouchState {
+    let on_last = TouchState {
         football_index: Some(2),
         ..TouchState::new()
     };
     let (state, _) = apply_touch(
-        &paused,
+        &on_last,
         DisplayContext::Dashboard,
         TouchTarget::FootballPanel {
             panel_count: 3,
@@ -164,9 +164,9 @@ fn a_tap_on_the_football_panel_wraps_back_to_the_first_competition() {
 }
 
 #[test]
-fn football_rotation_resumes_once_the_idle_timeout_elapses_with_no_further_input() {
+fn the_default_bottom_panel_returns_once_the_idle_timeout_elapses_with_no_further_input() {
     let now = datetime!(2026-11-26 20:00:00 UTC);
-    let (paused, _) = apply_touch(
+    let (tapped, _) = apply_touch(
         &TouchState::new(),
         DisplayContext::Dashboard,
         TouchTarget::FootballPanel {
@@ -177,10 +177,10 @@ fn football_rotation_resumes_once_the_idle_timeout_elapses_with_no_further_input
         &ENABLED,
     );
 
-    let resumed = revert_idle(&paused, now + Duration::seconds(45), &ENABLED);
-    assert_eq!(resumed.football_index, None);
+    let reverted = revert_idle(&tapped, now + Duration::seconds(45), &ENABLED);
+    assert_eq!(reverted.football_index, None);
     assert_eq!(
-        resumed.last_input_at, None,
+        reverted.last_input_at, None,
         "a timestamp with nothing left to describe shouldn't linger"
     );
 }
@@ -500,7 +500,7 @@ fn clear_wake_is_a_no_op_outside_an_active_wake_window() {
 }
 
 #[test]
-fn a_tap_on_an_idea_shows_its_details_and_pauses_the_rotation_on_the_ideas_panel() {
+fn a_tap_on_an_idea_shows_its_details_and_keeps_the_ideas_panel_selected() {
     let now = datetime!(2026-12-20 18:00:00 UTC);
     let (state, effects) = apply_touch(
         &TouchState::new(),

@@ -226,11 +226,7 @@ impl Language {
         }
     }
 
-    // Rotating panel
-
-    pub fn paused(self) -> &'static str {
-        self.pick("pausad", "paused")
-    }
+    // Bottom panel
 
     /// Column headers: team, played, goal difference, points.
     pub fn standings_columns(self) -> [&'static str; 4] {

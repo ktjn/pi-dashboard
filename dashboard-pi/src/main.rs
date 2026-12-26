@@ -18,7 +18,7 @@ use dashboard_core::ideas::{
 };
 use dashboard_core::render::{
     StandingsRenderContext, StationHeaderMeta, StationLayoutInput, add_idea_hit_regions,
-    compute_dashboard_layout, hit_test,
+    bottom_panel_ids, compute_dashboard_layout, hit_test, selected_panel_index,
 };
 use dashboard_core::schedule::{
     DisplayPowerControl, DisplayState, OverrideState, active_override_power,
@@ -26,7 +26,7 @@ use dashboard_core::schedule::{
 };
 use dashboard_core::standings::{
     HighlightlySeasonSource, StandingsBoard, StandingsFetchError, StandingsPanelState,
-    StandingsRotation, StandingsRow, StandingsSource, fetch_highlightly_standings,
+    StandingsRow, StandingsSource, fetch_highlightly_standings,
     parse_football_data_standings_response, parse_highlightly_current_season_response,
     parse_highlightly_standings_response,
 };
@@ -62,7 +62,6 @@ const DEVIATIONS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(120);
 const SL_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const STANDINGS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(60 * 60);
 const STANDINGS_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
-const STANDINGS_ROTATION_DEFAULT_INTERVAL_SECONDS: u32 = 15;
 const DISPLAY_POWER_RECONCILE_INTERVAL: StdDuration = StdDuration::from_secs(60);
 /// Floor for the blanked-screen render loop, independent of vsync: there's
 /// nothing time-critical to redraw while blanked, so this just bounds CPU
@@ -962,12 +961,6 @@ async fn main() {
         cache_persister,
     );
 
-    let rotation_interval_seconds = board_config
-        .panel_rotation
-        .as_ref()
-        .map(|rotation| rotation.interval_seconds)
-        .unwrap_or(STANDINGS_ROTATION_DEFAULT_INTERVAL_SECONDS);
-
     match parse_remote_control_token(std::env::var(REMOTE_CONTROL_TOKEN_ENV_VAR).ok()) {
         Some(expected_token) => {
             spawn_remote_control_server(remote_control::RemoteControlState {
@@ -1159,33 +1152,15 @@ async fn main() {
                     &board_config.competitions,
                     Date::new(clock.year, clock.month as i8, clock.day as i8).ok(),
                 );
-                let mut active_ids: Vec<&str> = active_competitions
-                    .iter()
-                    .map(|&index| board_config.competitions[index].id.as_str())
-                    .collect();
-                if board_config.calendar.is_some() {
-                    active_ids.push(CALENDAR_PANEL_ID);
-                }
-                if board_config.ideas.is_some() {
-                    active_ids.push(IDEAS_PANEL_ID);
-                }
-                let standings_rotation = StandingsRotation::new(
-                    active_ids.iter().map(|id| id.to_string()).collect(),
-                    rotation_interval_seconds,
-                );
-                let rotation_index = if active_ids.is_empty() {
-                    0
-                } else {
-                    let rotation_id = standings_rotation.active_competition(now_utc);
-                    active_ids
+                let active_ids = bottom_panel_ids(
+                    board_config.calendar.is_some(),
+                    active_competitions
                         .iter()
-                        .position(|id| *id == rotation_id)
-                        .unwrap_or(0)
-                };
-                let mut active_index = current_touch
-                    .football_index
-                    .filter(|&index| index < active_ids.len())
-                    .unwrap_or(rotation_index);
+                        .map(|&index| board_config.competitions[index].id.as_str()),
+                    board_config.ideas.is_some(),
+                );
+                let mut active_index =
+                    selected_panel_index(current_touch.football_index, active_ids.len());
                 let mut active_competition_id = active_ids.get(active_index).copied().unwrap_or("");
                 let mut standings_state = standings_board
                     .lock()
@@ -1287,10 +1262,8 @@ async fn main() {
                     if touched {
                         *touch_state.lock().expect("touch state mutex poisoned") =
                             current_touch.clone();
-                        active_index = current_touch
-                            .football_index
-                            .filter(|&index| index < active_ids.len())
-                            .unwrap_or(rotation_index);
+                        active_index =
+                            selected_panel_index(current_touch.football_index, active_ids.len());
                         active_competition_id = active_ids.get(active_index).copied().unwrap_or("");
                         standings_state = standings_board
                             .lock()
@@ -1344,11 +1317,11 @@ async fn main() {
                             competition_label: active_competition_id,
                             panel_count: active_ids.len(),
                             active_index,
-                            is_paused: current_touch.football_index.is_some(),
-                            rotation_progress: standings_rotation.rotation_progress(now_utc),
-                            followed_team: active_competitions.get(active_index).and_then(
-                                |&index| board_config.competitions[index].followed_team.as_deref(),
-                            ),
+                            followed_team: board_config
+                                .competitions
+                                .iter()
+                                .find(|competition| competition.id == active_competition_id)
+                                .and_then(|competition| competition.followed_team.as_deref()),
                         }),
                         standings_state: &standings_state,
                         calendar: (active_competition_id == CALENDAR_PANEL_ID).then_some(

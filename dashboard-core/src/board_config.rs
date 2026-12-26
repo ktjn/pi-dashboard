@@ -19,7 +19,6 @@ struct RawBoardConfig {
     display_windows: Vec<RawDisplayWindow>,
     calendar: Option<RawCalendar>,
     ideas: Option<RawIdeas>,
-    panel_rotation: Option<RawPanelRotation>,
     touch: Option<RawTouch>,
 }
 
@@ -75,14 +74,6 @@ struct RawCalendar {
 #[serde(deny_unknown_fields)]
 struct RawIdeas {
     spreadsheet_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawPanelRotation {
-    interval_seconds: u32,
-    #[serde(default)]
-    panels: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -274,7 +265,7 @@ pub struct DisplayWindow {
 }
 
 /// A calendar read from its secret iCal address, shown as a panel in the
-/// football rotation. The address is a credential (anyone holding it can
+/// bottom panels. The address is a credential (anyone holding it can
 /// read the calendar), so `ical_url_ref` names the environment variable
 /// that holds it rather than the address itself.
 #[derive(Debug, Clone, PartialEq)]
@@ -312,12 +303,6 @@ impl IdeasConfig {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct PanelRotation {
-    pub interval_seconds: u32,
-    pub panels: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct BoardConfig {
     /// Language of the texts the dashboard draws; Swedish when not set.
     pub language: Language,
@@ -329,7 +314,6 @@ pub struct BoardConfig {
     pub display_windows: Vec<DisplayWindow>,
     pub calendar: Option<CalendarConfig>,
     pub ideas: Option<IdeasConfig>,
-    pub panel_rotation: Option<PanelRotation>,
     pub touch: Option<TouchConfig>,
 }
 
@@ -569,26 +553,6 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
         None => None,
     };
 
-    let panel_rotation = match raw.panel_rotation {
-        Some(panel_rotation) => {
-            if panel_rotation.interval_seconds == 0 {
-                return Err(BoardConfigError::Invalid(
-                    "panel_rotation.interval_seconds: must be greater than 0".to_string(),
-                ));
-            }
-            if panel_rotation.panels.is_empty() {
-                return Err(BoardConfigError::Invalid(
-                    "panel_rotation.panels: at least one panel is required".to_string(),
-                ));
-            }
-            Some(PanelRotation {
-                interval_seconds: panel_rotation.interval_seconds,
-                panels: panel_rotation.panels,
-            })
-        }
-        None => None,
-    };
-
     let touch = match raw.touch {
         Some(touch) => {
             let wake_seconds = touch
@@ -626,7 +590,6 @@ fn validate(raw: RawBoardConfig) -> Result<BoardConfig, BoardConfigError> {
         display_windows,
         calendar,
         ideas,
-        panel_rotation,
         touch,
     })
 }

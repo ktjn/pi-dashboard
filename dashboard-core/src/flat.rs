@@ -284,10 +284,10 @@ pub struct FlatDashboardFrame<'a> {
     /// `None` when neither a competition nor the calendar has a panel to show.
     pub standings: Option<StandingsRenderContext<'a>>,
     pub standings_state: &'a StandingsPanelState,
-    /// When set, the rotating bottom panel shows the calendar instead of a
+    /// When set, the bottom panel shows the calendar instead of a
     /// league table; `standings` still supplies the panel dots.
     pub calendar: Option<CalendarPanelView<'a>>,
-    /// When set, the rotating bottom panel shows today's ideas.
+    /// When set, the bottom panel shows today's ideas.
     pub ideas: Option<IdeasPanelView<'a>>,
     pub version: Option<VersionLabel<'a>>,
     pub viewport: Viewport,
@@ -1114,7 +1114,7 @@ fn standings_rows(state: &StandingsPanelState) -> &[StandingsRow] {
     }
 }
 
-/// Title, subtitle, stale note, panel dots and rotation progress shared by
+/// Title, subtitle, stale note and panel dots shared by
 /// the standings and calendar panels.
 #[allow(clippy::too_many_arguments)]
 fn draw_panel_header(
@@ -1150,16 +1150,6 @@ fn draw_panel_header(
     let dot_spacing = 32.0;
     let dots_w = dot_spacing * context.panel_count.saturating_sub(1) as f32;
     let mut dot_x = right - dots_w - 8.0;
-    if context.is_paused {
-        draw_text_right(
-            theme.lang.paused(),
-            dot_x - 24.0,
-            header_baseline - 2.0,
-            theme.sans,
-            28,
-            colors.muted,
-        );
-    }
     for index in 0..context.panel_count {
         let cy = header_baseline - 12.0;
         if index == context.active_index {
@@ -1170,18 +1160,8 @@ fn draw_panel_header(
         dot_x += dot_spacing;
     }
 
-    let progress_y = top + STANDINGS_HEADER_HEIGHT - 6.0;
-    draw_rectangle(left, progress_y, right - left, 2.0, colors.rule);
-    if !context.is_paused && context.panel_count > 1 {
-        let progress = context.rotation_progress.clamp(0.0, 1.0);
-        draw_rectangle(
-            left,
-            progress_y,
-            (right - left) * progress,
-            2.0,
-            colors.muted,
-        );
-    }
+    let rule_y = top + STANDINGS_HEADER_HEIGHT - 6.0;
+    draw_rectangle(left, rule_y, right - left, 2.0, colors.rule);
 }
 
 /// Rows of the calendar list that fit between `top` and the bottom margin.

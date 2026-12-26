@@ -90,12 +90,6 @@ fn rejects_empty_display_windows() {
 }
 
 #[test]
-fn rejects_invalid_panel_rotation() {
-    let err = parse_board_config(&fixture("invalid_panel_rotation.toml")).unwrap_err();
-    assert!(matches!(err, BoardConfigError::Invalid(_)));
-}
-
-#[test]
 fn rejects_a_highlightly_competition_missing_its_numeric_league_id() {
     let err = parse_board_config(&fixture("missing_highlightly_league_id.toml")).unwrap_err();
     assert!(matches!(err, BoardConfigError::Invalid(_)));
@@ -145,10 +139,6 @@ fn load_board_config_loads_the_real_root_board_toml() {
 
     assert_eq!(config.competitions.len(), 2);
     assert_eq!(config.display_windows.len(), 3);
-    let panel_rotation = config
-        .panel_rotation
-        .expect("panel_rotation must be present");
-    assert_eq!(panel_rotation.panels, vec!["football".to_string()]);
     let touch = config.touch.expect("touch must be present");
     assert!(touch.enabled);
 }

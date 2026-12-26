@@ -43,6 +43,3 @@ day_type = "weekend"
 start = "08:00"
 end = "23:00"
 
-[panel_rotation]
-interval_seconds = 15
-panels = ["football"]
