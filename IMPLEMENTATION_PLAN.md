@@ -18,7 +18,7 @@ Depends on: hardware delivery (tomorrow).
 
 1. Flash Raspberry Pi OS Desktop (64-bit) on the Pi 5, attach Touch Display 2 in portrait.
 2. Minimal `macroquad` "hello fullscreen" binary: solid background + moving shape + FPS counter text.
-   - Exit criteria: sustained frame time acceptable for a clock/countdown UI (target ≥50 FPS; if capped ~30 FPS, confirmed GLFW/Wayland bug — try XWayland (`WAYLAND_DISPLAY` unset, run under Xwayland) or a borderless window sized to 1200×1920 instead of true fullscreen; record which works).
+   - Exit criteria: sustained frame time acceptable for a clock/countdown UI (target 10 FPS, the app's own cap since 2026-12-26; if it can't be held or startup panics — try XWayland (`WAYLAND_DISPLAY` unset, run under Xwayland) or a borderless window sized to 1200×1920 instead of true fullscreen; record which works).
 3. Confirm `wlr-randr --output DSI-1 --off` / `--on` actually blanks/restores the panel when run with `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` set to the graphical session's values, invoked from a plain shell *and* from a systemd user service (not just an interactive terminal).
    - Exit criteria: documented exact env vars + invocation that works from systemd; note in spec if different from the `DSI-1` assumption (confirm actual output name via `wlr-randr` with no args).
 4. If either check fails, stop and replan the Runtime section before Phase 1 — do not build further on an unconfirmed rendering/power stack.

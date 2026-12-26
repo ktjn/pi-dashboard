@@ -64,10 +64,13 @@ const STANDINGS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(60 * 60);
 const STANDINGS_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 const STANDINGS_ROTATION_DEFAULT_INTERVAL_SECONDS: u32 = 15;
 const DISPLAY_POWER_RECONCILE_INTERVAL: StdDuration = StdDuration::from_secs(60);
-/// Floor for the blanked-screen render loop, independent of vsync: there's
-/// nothing time-critical to redraw while blanked, so this just bounds CPU
-/// use if vsync isn't actually throttling the frame rate.
-const BLANKED_LOOP_SLEEP: StdDuration = StdDuration::from_millis(50);
+/// Pause between frames. The panel is a clock and countdowns: nothing on it
+/// moves faster than the 2 px rotation line, and every frame costs the
+/// dashboard, Xwayland and the compositor a full redraw.
+const FRAME_PAUSE: StdDuration = StdDuration::from_millis(100);
+/// Pause while the screen is blanked: only a tap or a power change matters,
+/// and PI-09 allows a tap 1 s to light the panel.
+const BLANKED_FRAME_PAUSE: StdDuration = StdDuration::from_millis(200);
 const BOARD_CONFIG_PATH_ENV_VAR: &str = "BOARD_CONFIG_PATH";
 const DEFAULT_BOARD_CONFIG_PATH: &str = "board.toml";
 const OVERRIDE_FILE_PATH_ENV_VAR: &str = "OVERRIDE_FILE_PATH";
@@ -786,6 +789,18 @@ fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
     });
 }
 
+/// How long to wait before presenting the frame just drawn. Presenting is what
+/// the wait delays, so a frame that answers a tap goes out at once.
+fn frame_pause(blanked: bool, tapped: bool) -> StdDuration {
+    if blanked {
+        BLANKED_FRAME_PAUSE
+    } else if tapped {
+        StdDuration::ZERO
+    } else {
+        FRAME_PAUSE
+    }
+}
+
 fn collect_frame_taps() -> Vec<(f32, f32)> {
     let touch_points: Vec<(f32, f32)> = macroquad::input::touches()
         .into_iter()
@@ -1044,6 +1059,7 @@ async fn main() {
         presented_frames = presented_frames.saturating_add(1);
         let now_utc = OffsetDateTime::now_utc();
         let mut frame_taps = collect_frame_taps();
+        let tapped = !frame_taps.is_empty();
 
         let (mut current_touch, previous_mode) = {
             let mut guard = touch_state.lock().expect("touch state mutex poisoned");
@@ -1105,12 +1121,7 @@ async fn main() {
                     health_reported = true;
                 }
                 macroquad::window::clear_background(macroquad::color::BLACK);
-                // next_frame() alone relies on vsync to throttle the loop;
-                // without it (e.g. a software-rendered or headless backend)
-                // this would busy-spin redrawing a black screen as fast as
-                // possible. There's nothing time-critical to redraw while
-                // blanked, so an explicit sleep is a safe floor regardless.
-                std::thread::sleep(BLANKED_LOOP_SLEEP);
+                std::thread::sleep(frame_pause(true, tapped));
                 macroquad::window::next_frame().await;
                 continue;
             }
@@ -1378,6 +1389,9 @@ async fn main() {
             Err(error) => dashboard_pi::log_error!("clock computation failed: {error}"),
         }
 
+        // miniquad swaps buffers after every frame and only vsync limits it,
+        // so an idle dashboard has to wait here rather than skip drawing.
+        std::thread::sleep(frame_pause(false, tapped));
         macroquad::window::next_frame().await;
     }
 }
@@ -1387,6 +1401,17 @@ mod tests {
     use super::*;
     use dashboard_core::schedule::OverridePower;
     use dashboard_core::touch::{TouchEffect, TouchMode, TouchState};
+
+    #[test]
+    fn an_idle_dashboard_draws_at_most_ten_frames_a_second() {
+        assert!(frame_pause(false, false) >= StdDuration::from_millis(100));
+        assert!(frame_pause(true, false) >= StdDuration::from_millis(100));
+    }
+
+    #[test]
+    fn a_frame_that_answers_a_tap_is_presented_at_once() {
+        assert_eq!(frame_pause(false, true), StdDuration::ZERO);
+    }
 
     #[test]
     fn the_devices_ideas_sheet_replaces_the_boards_unless_it_is_unusable() {
