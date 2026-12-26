@@ -2,6 +2,13 @@ use std::collections::BTreeMap;
 use time::{Duration, OffsetDateTime};
 
 pub const REFETCH_RATE_LIMIT_SECONDS: u32 = 30;
+/// Longest pause between two taps of one multi-tap.
+pub const MULTI_TAP_WINDOW: Duration = Duration::milliseconds(500);
+/// How far (logical px) a later tap may land from the first and still belong
+/// to the same multi-tap. Less than the distance between two idea rows.
+pub const MULTI_TAP_RADIUS_PX: f32 = 90.0;
+/// Taps on an idea that replace it with another one.
+pub const REPLACE_IDEA_TAPS: u32 = 3;
 
 /// `[touch]` in `board.toml`. `enabled = false` (or the table absent, see
 /// `board_config.rs`) disables all touch handling per `req-touch-resilience`.
@@ -23,6 +30,29 @@ pub enum TouchMode {
     Wake,
 }
 
+/// Quick successive taps on one idea. Taps are matched by where the first one
+/// landed, not by what is under them now: that first tap opens or closes the
+/// row, which can move another row or the "next panel" area under the finger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdeaTaps {
+    pub title: String,
+    pub count: u32,
+    /// Logical pixels, rounded.
+    pub first_at: (i32, i32),
+    pub last_tap_at: OffsetDateTime,
+}
+
+impl IdeaTaps {
+    fn is_open(&self, now: OffsetDateTime) -> bool {
+        (Duration::ZERO..=MULTI_TAP_WINDOW).contains(&(now - self.last_tap_at))
+    }
+
+    fn continues_at(&self, (x, y): (f32, f32), now: OffsetDateTime) -> bool {
+        let (dx, dy) = (x - self.first_at.0 as f32, y - self.first_at.1 as f32);
+        self.is_open(now) && dx.hypot(dy) <= MULTI_TAP_RADIUS_PX
+    }
+}
+
 /// `spec.yaml`'s `touch-state` data model. `last_input_at` is a single,
 /// global "most recent touch of any kind" timestamp rather than one per
 /// field - `revert_idle` uses it to expire `football_index` and
@@ -39,6 +69,7 @@ pub struct TouchState {
     pub expanded_departure: Option<String>,
     /// Title of the idea whose details are shown in the ideas panel.
     pub expanded_idea: Option<String>,
+    pub idea_taps: Option<IdeaTaps>,
     pub last_input_at: Option<OffsetDateTime>,
     pub last_refetch_at: BTreeMap<String, OffsetDateTime>,
 }
@@ -51,9 +82,18 @@ impl TouchState {
             football_index: None,
             expanded_departure: None,
             expanded_idea: None,
+            idea_taps: None,
             last_input_at: None,
             last_refetch_at: BTreeMap::new(),
         }
+    }
+
+    /// Whether another tap at `now` could still belong to a multi-tap, so the
+    /// caller can poll input often enough not to merge two taps into one.
+    pub fn awaits_multi_tap(&self, now: OffsetDateTime) -> bool {
+        self.idea_taps
+            .as_ref()
+            .is_some_and(|taps| taps.is_open(now))
     }
 }
 
@@ -105,7 +145,13 @@ pub enum TouchTarget {
 pub enum TouchEffect {
     WakeDisplay,
     RefreshDeparturesRequested,
-    RequestPanelRefetch { provider: String },
+    RequestPanelRefetch {
+        provider: String,
+    },
+    /// Show another idea instead of this one for the rest of the day.
+    ReplaceIdea {
+        title: String,
+    },
 }
 
 /// Applies one touch event to `state`. Pure: takes every input it needs as a
@@ -125,6 +171,59 @@ pub fn apply_touch(
         DisplayContext::Blanked => wake(state, now, config),
         DisplayContext::Dashboard => dashboard_tap(state, target, now),
     }
+}
+
+/// Applies one tap on the visible dashboard: `target` is what the current
+/// layout has at `position` (logical pixels).
+///
+/// The first tap on an idea acts at once, like any other tap. Quick further
+/// taps in the same place belong to it and do nothing until the third, which
+/// replaces the idea; any beyond that are ignored until the taps pause.
+pub fn apply_tap(
+    state: &TouchState,
+    target: Option<TouchTarget>,
+    position: (f32, f32),
+    now: OffsetDateTime,
+    config: &TouchConfig,
+) -> (TouchState, Vec<TouchEffect>) {
+    if !config.enabled {
+        return (state.clone(), Vec::new());
+    }
+
+    if let Some(taps) = &state.idea_taps
+        && taps.continues_at(position, now)
+    {
+        let count = taps.count.saturating_add(1);
+        let mut next = state.clone();
+        next.idea_taps = Some(IdeaTaps {
+            count,
+            last_tap_at: now,
+            ..taps.clone()
+        });
+        next.last_input_at = Some(now);
+        if count != REPLACE_IDEA_TAPS {
+            return (next, Vec::new());
+        }
+        next.expanded_idea = None;
+        let title = taps.title.clone();
+        return (next, vec![TouchEffect::ReplaceIdea { title }]);
+    }
+
+    let Some(target) = target else {
+        return (state.clone(), Vec::new());
+    };
+    let idea_taps = match &target {
+        TouchTarget::IdeaRow { title, .. } => Some(IdeaTaps {
+            title: title.clone(),
+            count: 1,
+            first_at: (position.0.round() as i32, position.1.round() as i32),
+            last_tap_at: now,
+        }),
+        _ => None,
+    };
+    let (mut next, effects) = apply_touch(state, DisplayContext::Dashboard, target, now, config);
+    next.idea_taps = idea_taps;
+    (next, effects)
 }
 
 fn wake(
@@ -147,6 +246,7 @@ fn wake(
     next.football_index = None;
     next.expanded_departure = None;
     next.expanded_idea = None;
+    next.idea_taps = None;
     (
         next,
         vec![
@@ -239,6 +339,7 @@ pub fn revert_idle(state: &TouchState, now: OffsetDateTime, config: &TouchConfig
         next.football_index = None;
         next.expanded_departure = None;
         next.expanded_idea = None;
+        next.idea_taps = None;
         // Once idle has fully reverted the state it tracks, there's
         // nothing left for it to describe; leaving the old timestamp in
         // place would make the state look like input is still pending

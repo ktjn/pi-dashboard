@@ -600,6 +600,57 @@ pub fn daily_picks<'a>(bank: &'a IdeaBank, date: Date, weather: &DayWeather) -> 
     picks
 }
 
+/// [`daily_picks`] with the ideas in `replaced` (titles, oldest first)
+/// swapped for others.
+///
+/// Each replacement takes the slot of the idea it replaces and leaves the
+/// other picks alone. It is the eligible idea with the best rank for the date
+/// that is not on show, preferring ideas not replaced today and then keeping
+/// an indoor pick; once every idea has been replaced they come around again.
+/// At most one pick is a dated event here too. An idea with no alternative
+/// stays.
+pub fn picks_with_replacements<'a>(
+    bank: &'a IdeaBank,
+    date: Date,
+    weather: &DayWeather,
+    replaced: &[String],
+) -> Vec<&'a Idea> {
+    let mut picks = daily_picks(bank, date, weather);
+    for (index, title) in replaced.iter().enumerate() {
+        // The forecast or the sheet may have changed the picks since.
+        let Some(slot) = picks.iter().position(|pick| pick.title == *title) else {
+            continue;
+        };
+        let others = || {
+            picks
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != slot)
+                .map(|(_, pick)| *pick)
+        };
+        let has_dated = others().any(|pick| pick.window.is_some());
+        let has_indoor = others().any(|pick| pick.setting != Setting::Outdoor);
+        let replacement = bank
+            .ideas
+            .iter()
+            .filter(|idea| is_eligible(idea, bank.conditions, date, weather))
+            .filter(|idea| !picks.iter().any(|pick| pick.title == idea.title))
+            .filter(|idea| !(has_dated && idea.window.is_some()))
+            .min_by_key(|idea| {
+                (
+                    // `None`, not replaced yet, sorts first.
+                    replaced[..index].iter().rposition(|t| *t == idea.title),
+                    !has_indoor && idea.setting == Setting::Outdoor,
+                    rank(date, &idea.title),
+                )
+            });
+        if let Some(replacement) = replacement {
+            picks[slot] = replacement;
+        }
+    }
+    picks
+}
+
 // --- Store and cache ------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -613,12 +664,24 @@ pub enum IdeasPanelState {
 pub struct IdeasCacheSnapshot {
     pub bank: Option<IdeaBank>,
     pub fetched_at_unix: Option<i64>,
+    /// Absent in caches written before ideas could be replaced.
+    #[serde(default)]
+    pub replaced: ReplacedIdeas,
+}
+
+/// Titles of the ideas replaced on one local date, oldest first.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ReplacedIdeas {
+    /// `YYYY-MM-DD`; blank before the first replacement.
+    pub date: String,
+    pub titles: Vec<String>,
 }
 
 #[derive(Debug, Default)]
 pub struct IdeasStore {
     bank: Option<IdeaBank>,
     fetched_at: Option<OffsetDateTime>,
+    replaced: ReplacedIdeas,
 }
 
 impl IdeasStore {
@@ -629,6 +692,27 @@ impl IdeasStore {
     pub fn record_success(&mut self, bank: IdeaBank, now: OffsetDateTime) {
         self.bank = Some(bank);
         self.fetched_at = Some(now);
+    }
+
+    /// Replaces the pick `title` for the rest of `date`.
+    pub fn replace_pick(&mut self, title: String, date: Date) {
+        let date = date.to_string();
+        if self.replaced.date != date {
+            self.replaced = ReplacedIdeas {
+                date,
+                titles: Vec::new(),
+            };
+        }
+        self.replaced.titles.push(title);
+    }
+
+    /// Ideas replaced on `date`, for [`picks_with_replacements`].
+    pub fn replaced_on(&self, date: Date) -> &[String] {
+        if self.replaced.date == date.to_string() {
+            &self.replaced.titles
+        } else {
+            &[]
+        }
     }
 
     pub fn state(&self, now: OffsetDateTime) -> IdeasPanelState {
@@ -652,10 +736,12 @@ impl IdeasStore {
         IdeasCacheSnapshot {
             bank: self.bank.clone(),
             fetched_at_unix: self.fetched_at.map(OffsetDateTime::unix_timestamp),
+            replaced: self.replaced.clone(),
         }
     }
 
     pub fn restore_snapshot(&mut self, snapshot: IdeasCacheSnapshot) {
+        self.replaced = snapshot.replaced;
         let fetched_at = snapshot
             .fetched_at_unix
             .and_then(|unix| OffsetDateTime::from_unix_timestamp(unix).ok());
@@ -664,6 +750,14 @@ impl IdeasStore {
             self.fetched_at = Some(fetched_at);
         }
     }
+}
+
+pub fn pick_titles<'a>(picks: Option<&[&'a Idea]>) -> Vec<&'a str> {
+    picks
+        .unwrap_or_default()
+        .iter()
+        .map(|idea| idea.title.as_str())
+        .collect()
 }
 
 /// Second line of a pick: duration and setting, e.g. `2 h · ute`.
@@ -970,6 +1064,121 @@ Kort rad
         let mut restored = IdeasStore::new();
         restored.restore_snapshot(store.export_snapshot());
         assert_eq!(restored.state(now), store.state(now));
+    }
+
+    fn replaced(titles: &[&str]) -> Vec<String> {
+        titles.iter().map(|title| title.to_string()).collect()
+    }
+
+    #[test]
+    fn a_replaced_pick_gets_a_new_idea_in_its_slot_and_the_others_stay() {
+        let bank = bank((0..20).map(|n| idea(&format!("idé {n}"))).collect());
+        let day = date(2026, 12, 26);
+        let weather = DayWeather::default();
+        let mut shown = titles(&daily_picks(&bank, day, &weather));
+        let mut seen = shown.clone();
+        let mut dismissed = Vec::new();
+        // 17 replacements use up all 20 ideas without repeating one.
+        for step in 0..17 {
+            let slot = step % DAILY_PICKS;
+            dismissed.push(shown[slot].clone());
+            let next = titles(&picks_with_replacements(&bank, day, &weather, &dismissed));
+            for other in (0..DAILY_PICKS).filter(|other| *other != slot) {
+                assert_eq!(next[other], shown[other]);
+            }
+            assert!(!seen.contains(&next[slot]), "{} came back", next[slot]);
+            seen.push(next[slot].clone());
+            shown = next;
+        }
+        // Then the one replaced longest ago returns.
+        dismissed.push(shown[0].clone());
+        let next = titles(&picks_with_replacements(&bank, day, &weather, &dismissed));
+        assert_eq!(next[0], dismissed[0]);
+    }
+
+    #[test]
+    fn a_replacement_fits_the_day_and_a_pick_without_alternatives_stays() {
+        let day = date(2026, 12, 26);
+        let weather = DayWeather::default();
+        let mut summer = idea("sommar");
+        summer.months = parse_months("jun-aug").unwrap();
+        let mut ideas = vec![idea("a"), idea("b"), idea("c"), summer];
+        let dismissed = replaced(&["a"]);
+        let picks = |ideas: &[Idea], dismissed: &[String]| {
+            titles(&picks_with_replacements(
+                &bank(ideas.to_vec()),
+                day,
+                &weather,
+                dismissed,
+            ))
+        };
+        assert_eq!(picks(&ideas, &dismissed), picks(&ideas, &[]));
+        ideas.push(idea("d"));
+        let before = picks(&ideas, &[]);
+        let after = picks(&ideas, &before[..1]);
+        assert!(!before.contains(&after[0]));
+        assert_ne!(after[0], "sommar");
+        // An idea that is no longer among the picks is not replaced.
+        assert_eq!(picks(&ideas, &replaced(&["borttagen"])), before);
+    }
+
+    #[test]
+    fn replacements_keep_one_indoor_pick_and_at_most_one_dated_event() {
+        let day = date(2026, 12, 26);
+        let weather = DayWeather::default();
+        let mut ideas: Vec<Idea> = (0..12).map(|n| idea(&format!("ute {n}"))).collect();
+        for idea in &mut ideas {
+            idea.setting = Setting::Outdoor;
+        }
+        ideas.push(idea("inne 1"));
+        ideas.push(idea("inne 2"));
+        for n in 0..3 {
+            let mut event = idea(&format!("marknad {n}"));
+            event.setting = Setting::Outdoor;
+            event.window = parse_window("20 dec - 30 dec").unwrap();
+            ideas.push(event);
+        }
+        let bank = bank(ideas);
+        let indoor = |picks: &[&Idea]| {
+            picks
+                .iter()
+                .find(|pick| pick.setting != Setting::Outdoor)
+                .map(|pick| pick.title.clone())
+        };
+        let first = indoor(&daily_picks(&bank, day, &weather)).expect("an indoor pick");
+        let picks = picks_with_replacements(&bank, day, &weather, std::slice::from_ref(&first));
+        let second = indoor(&picks).expect("the other indoor idea");
+        assert_ne!(first, second);
+
+        let mut dismissed = Vec::new();
+        for step in 0..30 {
+            let picks = picks_with_replacements(&bank, day, &weather, &dismissed);
+            assert_eq!(picks.len(), DAILY_PICKS);
+            assert!(picks.iter().filter(|pick| pick.window.is_some()).count() <= 1);
+            dismissed.push(picks[step % DAILY_PICKS].title.clone());
+        }
+    }
+
+    #[test]
+    fn replacements_last_for_their_date_and_survive_a_restart() {
+        let day = date(2026, 12, 26);
+        let mut store = IdeasStore::new();
+        store.replace_pick("bio".to_string(), day);
+        store.replace_pick("museum".to_string(), day);
+        store.record_success(bank(vec![idea("bio")]), OffsetDateTime::UNIX_EPOCH);
+        let mut restored = IdeasStore::new();
+        restored.restore_snapshot(store.export_snapshot());
+        assert_eq!(restored.replaced_on(day), ["bio", "museum"]);
+
+        let tomorrow = date(2026, 12, 27);
+        assert!(restored.replaced_on(tomorrow).is_empty());
+        restored.replace_pick("fika".to_string(), tomorrow);
+        assert_eq!(restored.replaced_on(tomorrow), ["fika"]);
+        assert!(restored.replaced_on(day).is_empty());
+
+        let old: IdeasCacheSnapshot =
+            serde_json::from_str(r#"{"bank":null,"fetched_at_unix":null}"#).expect("old cache");
+        assert_eq!(old.replaced, ReplacedIdeas::default());
     }
 
     #[test]

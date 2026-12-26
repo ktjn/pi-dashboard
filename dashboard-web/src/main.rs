@@ -14,8 +14,8 @@ use dashboard_core::flat::{
     render_flat_dashboard, use_night_palette,
 };
 use dashboard_core::ideas::{
-    IDEAS_PANEL_ID, IDEAS_STALE_AFTER, IdeaBank, IdeasPanelState, IdeasStore, daily_picks,
-    day_weather, parse_idea_sheets,
+    IDEAS_PANEL_ID, IDEAS_STALE_AFTER, IdeaBank, IdeasPanelState, IdeasStore, day_weather,
+    parse_idea_sheets, pick_titles, picks_with_replacements,
 };
 use dashboard_core::lang::Language;
 use dashboard_core::render::{
@@ -27,9 +27,7 @@ use dashboard_core::standings::{
     StandingsRow, StandingsSource,
 };
 use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_sans_font};
-use dashboard_core::touch::{
-    DisplayContext, TouchConfig, TouchEffect, TouchState, apply_touch, revert_idle,
-};
+use dashboard_core::touch::{TouchConfig, TouchEffect, TouchState, apply_tap, revert_idle};
 use dashboard_core::weather::{
     FixtureWeatherSource, WEATHER_STALE_AFTER, WeatherPanelState, WeatherReading,
     WeatherSnapshotStore, WeatherSource, parse_open_meteo_response,
@@ -523,8 +521,10 @@ async fn main() {
     let cycle_length_seconds = DEMO_CYCLE_LENGTH.whole_seconds();
 
     loop {
-        let elapsed_seconds = (macroquad::time::get_time() - start_time).max(0.0) as i64;
-        let now_utc = base_utc + Duration::seconds(elapsed_seconds);
+        let elapsed = (macroquad::time::get_time() - start_time).max(0.0);
+        let elapsed_seconds = elapsed as i64;
+        // Sub-second, so quick taps can be told from slow ones.
+        let now_utc = base_utc + Duration::seconds_f64(elapsed);
         let cycle_index = elapsed_seconds / cycle_length_seconds;
         let elapsed_in_cycle = elapsed_seconds - cycle_index * cycle_length_seconds;
         let elapsed_since_start = Duration::seconds(elapsed_in_cycle);
@@ -674,12 +674,13 @@ async fn main() {
             IdeasPanelState::Unavailable => (None, None),
         };
         let ideas_weather = day_weather(&weather_state, &clock);
-        let ideas_picks = ideas_bank.map(|bank| daily_picks(bank, today, &ideas_weather));
-        let idea_titles: Vec<&str> = ideas_picks
-            .iter()
-            .flatten()
-            .map(|idea| idea.title.as_str())
-            .collect();
+        let current_picks = |store: &IdeasStore| {
+            ideas_bank.map(|bank| {
+                picks_with_replacements(bank, today, &ideas_weather, store.replaced_on(today))
+            })
+        };
+        let mut ideas_picks = current_picks(&ideas_store);
+        let mut idea_titles = pick_titles(ideas_picks.as_deref());
         let bottom_panel_is_stale = |id: &str, standings: &StandingsPanelState| {
             if id == IDEAS_PANEL_ID {
                 ideas_stale_age.is_some()
@@ -721,19 +722,19 @@ async fn main() {
         let mut state_updated = false;
         for (tap_x, tap_y) in taps {
             let (tap_x, tap_y) = viewport.to_logical(tap_x, tap_y);
-            if let Some(target) = hit_test(&layout, tap_x, tap_y) {
-                let (next_state, effects) = apply_touch(
-                    &touch_state,
-                    DisplayContext::Dashboard,
-                    target,
-                    now_utc,
-                    &touch_config,
-                );
-                touch_state = next_state;
-                state_updated = true;
+            let (next_state, effects) = apply_tap(
+                &touch_state,
+                hit_test(&layout, tap_x, tap_y),
+                (tap_x, tap_y),
+                now_utc,
+                &touch_config,
+            );
+            state_updated |= next_state != touch_state;
+            touch_state = next_state;
 
-                for effect in effects {
-                    if let TouchEffect::RequestPanelRefetch { provider } = effect {
+            for effect in effects {
+                match effect {
+                    TouchEffect::RequestPanelRefetch { provider } => {
                         let _ = apply_panel_refetch(
                             &provider,
                             now_utc,
@@ -745,6 +746,12 @@ async fn main() {
                             &mut live_poller,
                         );
                     }
+                    TouchEffect::ReplaceIdea { title } => {
+                        ideas_store.replace_pick(title, today);
+                        ideas_picks = current_picks(&ideas_store);
+                        idea_titles = pick_titles(ideas_picks.as_deref());
+                    }
+                    TouchEffect::WakeDisplay | TouchEffect::RefreshDeparturesRequested => {}
                 }
             }
         }
@@ -1251,7 +1258,7 @@ mod tests {
         assert_eq!(bank.skipped_rows, 0);
         let mut day = Date::new(2026, 1, 1).expect("valid date");
         for _ in 0..365 {
-            let picks = daily_picks(&bank, day, &Default::default());
+            let picks = dashboard_core::ideas::daily_picks(&bank, day, &Default::default());
             assert_eq!(picks.len(), 3, "{day}");
             day = day.tomorrow().expect("next day");
         }

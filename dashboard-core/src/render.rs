@@ -2565,4 +2565,91 @@ mod tests {
         let below = spans[2].0 + spans[2].1 + 10.0;
         assert_eq!(hit_test(&layout, 600.0, below), football);
     }
+
+    /// Taps like a finger would: same spot, while the layout changes under it.
+    fn tap_idea_repeatedly(
+        titles: &[&str],
+        expanded: Option<&str>,
+        tapped: usize,
+        gaps_ms: &[i64],
+    ) -> (crate::touch::TouchState, Vec<crate::touch::TouchEffect>) {
+        use crate::touch::{TouchConfig, TouchState, apply_tap};
+
+        let (duvbo, _) = sample_station_states();
+        let stations = [StationLayoutInput {
+            site_id: 9324,
+            state: &duvbo,
+        }];
+        let config = TouchConfig {
+            enabled: true,
+            wake_seconds: 120,
+            idle_timeout_seconds: 45,
+        };
+        let mut state = TouchState {
+            expanded_idea: expanded.map(str::to_string),
+            football_index: Some(2),
+            ..TouchState::new()
+        };
+        let layout_for = |state: &TouchState| {
+            let mut layout =
+                compute_dashboard_layout(1200.0, false, &stations, None, false, 3, 2, "ideas");
+            let expanded = state.expanded_idea.as_deref();
+            add_idea_hit_regions(&mut layout, 1200.0, titles, expanded, 3, 2);
+            layout
+        };
+        let top = layout_for(&state).standings_top;
+        let (row_top, height) = idea_row_spans(top, titles, expanded)[tapped];
+        // Low in the row, where a layout change is most likely to move it away.
+        let position = (600.0, row_top + height - 10.0);
+        let mut now = datetime!(2026-12-26 12:00:00 UTC);
+        let mut effects = Vec::new();
+        for gap in std::iter::once(&0).chain(gaps_ms) {
+            now += Duration::milliseconds(*gap);
+            let target = hit_test(&layout_for(&state), position.0, position.1);
+            let (next, new_effects) = apply_tap(&state, target, position, now, &config);
+            state = next;
+            effects.extend(new_effects);
+        }
+        (state, effects)
+    }
+
+    #[test]
+    fn three_quick_taps_replace_the_tapped_idea_whatever_row_is_open() {
+        use crate::touch::TouchEffect;
+
+        let titles = ["Bio", "Pulka", "Museum"];
+        for expanded in [None, Some("Bio"), Some("Pulka"), Some("Museum")] {
+            for (tapped, title) in titles.iter().enumerate() {
+                // More taps than three still replace it only once.
+                for gaps in [&[200, 200][..], &[450, 450], &[150, 150, 150, 150, 150]] {
+                    let (state, effects) = tap_idea_repeatedly(&titles, expanded, tapped, gaps);
+                    assert_eq!(
+                        effects,
+                        [TouchEffect::ReplaceIdea {
+                            title: title.to_string()
+                        }],
+                        "{title} with {expanded:?} open"
+                    );
+                    assert_eq!(state.football_index, Some(2), "left the ideas panel");
+                    assert_eq!(state.expanded_idea, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_two_or_slow_taps_on_an_idea_never_replace_it() {
+        let titles = ["Bio", "Pulka", "Museum"];
+        let open = |gaps: &[i64]| {
+            let (state, effects) = tap_idea_repeatedly(&titles, None, 0, gaps);
+            assert!(effects.is_empty());
+            state.expanded_idea
+        };
+        assert_eq!(open(&[]).as_deref(), Some("Bio"));
+        assert_eq!(open(&[200]).as_deref(), Some("Bio"));
+        let (closed, _) = tap_idea_repeatedly(&titles, Some("Bio"), 0, &[]);
+        assert_eq!(closed.expanded_idea, None);
+        let (_, effects) = tap_idea_repeatedly(&titles, Some("Bio"), 0, &[600, 600]);
+        assert!(effects.is_empty());
+    }
 }
