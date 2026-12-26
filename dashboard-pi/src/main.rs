@@ -14,7 +14,8 @@ use dashboard_core::flat::{
     local_civil_now, render_flat_dashboard, use_night_palette,
 };
 use dashboard_core::ideas::{
-    IDEAS_PANEL_ID, IdeasPanelState, IdeasSource, IdeasStore, daily_picks, day_weather,
+    IDEAS_PANEL_ID, IdeasPanelState, IdeasSource, IdeasStore, day_weather, pick_titles,
+    picks_with_replacements,
 };
 use dashboard_core::render::{
     StandingsRenderContext, StationHeaderMeta, StationLayoutInput, add_idea_hit_regions,
@@ -32,8 +33,8 @@ use dashboard_core::standings::{
 };
 use dashboard_core::theme::{Theme, glance_palette, load_display_font, load_sans_font};
 use dashboard_core::touch::{
-    DisplayContext, TouchConfig, TouchEffect, TouchMode, TouchState, TouchTarget, apply_touch,
-    revert_idle,
+    DisplayContext, TouchConfig, TouchEffect, TouchMode, TouchState, TouchTarget, apply_tap,
+    apply_touch, revert_idle,
 };
 use dashboard_core::weather::{
     WeatherFetchError, WeatherPanelState, WeatherReading, WeatherSnapshotStore, WeatherSource,
@@ -70,6 +71,9 @@ const FRAME_PAUSE: StdDuration = StdDuration::from_millis(100);
 /// Pause while the screen is blanked: only a tap or a power change matters,
 /// and PI-09 allows a tap 1 s to light the panel.
 const BLANKED_FRAME_PAUSE: StdDuration = StdDuration::from_millis(200);
+/// Pause while the next tap of a multi-tap may come. Macroquad reports at most
+/// one press per frame, so quick taps would merge at the normal frame rate.
+const MULTI_TAP_FRAME_PAUSE: StdDuration = StdDuration::from_millis(16);
 const BOARD_CONFIG_PATH_ENV_VAR: &str = "BOARD_CONFIG_PATH";
 const DEFAULT_BOARD_CONFIG_PATH: &str = "board.toml";
 const OVERRIDE_FILE_PATH_ENV_VAR: &str = "OVERRIDE_FILE_PATH";
@@ -224,6 +228,9 @@ fn dispatch_touch_effects(
         match effect {
             TouchEffect::WakeDisplay => power_wake.notify(),
             TouchEffect::RefreshDeparturesRequested => notify_all_departures(departures_wakes),
+            // Changes the picks of the frame being drawn, so the main loop
+            // carries it out itself.
+            TouchEffect::ReplaceIdea { .. } => {}
             TouchEffect::RequestPanelRefetch { provider } => {
                 if provider == "weather" {
                     weather_wake.notify();
@@ -784,11 +791,13 @@ fn spawn_remote_control_server(state: remote_control::RemoteControlState) {
 
 /// How long to wait before presenting the frame just drawn. Presenting is what
 /// the wait delays, so a frame that answers a tap goes out at once.
-fn frame_pause(blanked: bool, tapped: bool) -> StdDuration {
+fn frame_pause(blanked: bool, tapped: bool, awaits_multi_tap: bool) -> StdDuration {
     if blanked {
         BLANKED_FRAME_PAUSE
     } else if tapped {
         StdDuration::ZERO
+    } else if awaits_multi_tap {
+        MULTI_TAP_FRAME_PAUSE
     } else {
         FRAME_PAUSE
     }
@@ -967,7 +976,7 @@ async fn main() {
         &board_config,
         Arc::clone(&standings_board),
         &standings_wakes,
-        cache_persister,
+        cache_persister.clone(),
     );
 
     match parse_remote_control_token(std::env::var(REMOTE_CONTROL_TOKEN_ENV_VAR).ok()) {
@@ -1108,7 +1117,7 @@ async fn main() {
                     health_reported = true;
                 }
                 macroquad::window::clear_background(macroquad::color::BLACK);
-                std::thread::sleep(frame_pause(true, tapped));
+                std::thread::sleep(frame_pause(true, tapped, false));
                 macroquad::window::next_frame().await;
                 continue;
             }
@@ -1121,8 +1130,10 @@ async fn main() {
                     .expect("weather store mutex poisoned")
                     .state(now_utc);
 
-                match Date::new(clock.year, clock.month as i8, clock.day as i8) {
+                let local_date = Date::new(clock.year, clock.month as i8, clock.day as i8);
+                match &local_date {
                     Ok(today) => {
+                        let today = *today;
                         if daylight_date != Some(today) {
                             daylight = daylight_window(
                                 &board_config.time_zone,
@@ -1141,6 +1152,7 @@ async fn main() {
                         dashboard_pi::log_error!("local date computation failed: {error}")
                     }
                 }
+                let local_date = local_date.ok();
 
                 let station_states: Vec<DeparturesPanelState> = {
                     let board = departures_board
@@ -1153,10 +1165,8 @@ async fn main() {
                         .collect()
                 };
 
-                let active_competitions = active_competition_indices(
-                    &board_config.competitions,
-                    Date::new(clock.year, clock.month as i8, clock.day as i8).ok(),
-                );
+                let active_competitions =
+                    active_competition_indices(&board_config.competitions, local_date);
                 let active_ids = bottom_panel_ids(
                     board_config.calendar.is_some(),
                     active_competitions
@@ -1191,14 +1201,19 @@ async fn main() {
                     IdeasPanelState::Unavailable => (None, None),
                 };
                 let ideas_weather = day_weather(&weather_state, &clock);
-                let ideas_picks = ideas_bank
-                    .zip(Date::new(clock.year, clock.month as i8, clock.day as i8).ok())
-                    .map(|(bank, date)| daily_picks(bank, date, &ideas_weather));
-                let idea_titles: Vec<&str> = ideas_picks
-                    .iter()
-                    .flatten()
-                    .map(|idea| idea.title.as_str())
-                    .collect();
+                let current_picks = || {
+                    let (bank, date) = ideas_bank.zip(local_date)?;
+                    let store = ideas_store.lock().expect("ideas store mutex poisoned");
+                    let replaced = store.replaced_on(date);
+                    Some(picks_with_replacements(
+                        bank,
+                        date,
+                        &ideas_weather,
+                        replaced,
+                    ))
+                };
+                let mut ideas_picks = current_picks();
+                let mut idea_titles = pick_titles(ideas_picks.as_deref());
                 let bottom_panel_is_stale = |id: &str, standings: &StandingsPanelState| {
                     if id == IDEAS_PANEL_ID {
                         ideas_stale_age.is_some()
@@ -1243,25 +1258,38 @@ async fn main() {
                     let mut touched = false;
                     for (tap_x, tap_y) in frame_taps {
                         let (tap_x, tap_y) = viewport.to_logical(tap_x, tap_y);
-                        if let Some(target) = hit_test(&layout, tap_x, tap_y) {
-                            let (next_touch, effects) = apply_touch(
-                                &current_touch,
-                                DisplayContext::Dashboard,
-                                target,
-                                now_utc,
-                                &touch_config,
-                            );
-                            current_touch = next_touch;
-                            dispatch_touch_effects(
-                                &effects,
-                                &power_wake,
-                                &weather_wake,
-                                &departures_wakes,
-                                &standings_wakes,
-                                &calendar_wake,
-                                &ideas_wake,
-                            );
-                            touched = true;
+                        let (next_touch, effects) = apply_tap(
+                            &current_touch,
+                            hit_test(&layout, tap_x, tap_y),
+                            (tap_x, tap_y),
+                            now_utc,
+                            &touch_config,
+                        );
+                        touched |= next_touch != current_touch;
+                        current_touch = next_touch;
+                        dispatch_touch_effects(
+                            &effects,
+                            &power_wake,
+                            &weather_wake,
+                            &departures_wakes,
+                            &standings_wakes,
+                            &calendar_wake,
+                            &ideas_wake,
+                        );
+                        for effect in effects {
+                            if let (TouchEffect::ReplaceIdea { title }, Some(date)) =
+                                (effect, local_date)
+                            {
+                                ideas_store
+                                    .lock()
+                                    .expect("ideas store mutex poisoned")
+                                    .replace_pick(title, date);
+                                ideas_picks = current_picks();
+                                idea_titles = pick_titles(ideas_picks.as_deref());
+                                // Off the render thread: the write syncs to disk.
+                                let persister = cache_persister.clone();
+                                std::thread::spawn(move || persister.save());
+                            }
                         }
                     }
                     if touched {
@@ -1358,7 +1386,11 @@ async fn main() {
 
         // miniquad swaps buffers after every frame and only vsync limits it,
         // so an idle dashboard has to wait here rather than skip drawing.
-        std::thread::sleep(frame_pause(false, tapped));
+        std::thread::sleep(frame_pause(
+            false,
+            tapped,
+            current_touch.awaits_multi_tap(now_utc),
+        ));
         macroquad::window::next_frame().await;
     }
 }
@@ -1371,13 +1403,19 @@ mod tests {
 
     #[test]
     fn an_idle_dashboard_draws_at_most_ten_frames_a_second() {
-        assert!(frame_pause(false, false) >= StdDuration::from_millis(100));
-        assert!(frame_pause(true, false) >= StdDuration::from_millis(100));
+        assert!(frame_pause(false, false, false) >= StdDuration::from_millis(100));
+        assert!(frame_pause(true, false, false) >= StdDuration::from_millis(100));
     }
 
     #[test]
     fn a_frame_that_answers_a_tap_is_presented_at_once() {
-        assert_eq!(frame_pause(false, true), StdDuration::ZERO);
+        assert_eq!(frame_pause(false, true, false), StdDuration::ZERO);
+        assert_eq!(frame_pause(false, true, true), StdDuration::ZERO);
+    }
+
+    #[test]
+    fn input_is_polled_fast_enough_to_tell_quick_taps_apart() {
+        assert!(frame_pause(false, false, true) <= StdDuration::from_millis(20));
     }
 
     #[test]

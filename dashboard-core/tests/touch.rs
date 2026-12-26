@@ -1,6 +1,6 @@
 use dashboard_core::touch::{
     DisplayContext, REFETCH_RATE_LIMIT_SECONDS, TouchConfig, TouchEffect, TouchMode, TouchState,
-    TouchTarget, apply_touch, clear_wake, revert_idle,
+    TouchTarget, apply_tap, apply_touch, clear_wake, revert_idle,
 };
 use time::Duration;
 use time::macros::datetime;
@@ -565,4 +565,66 @@ fn expanded_idea_details_close_after_the_idle_timeout_and_on_a_wake() {
         &ENABLED,
     );
     assert_eq!(woken.expanded_idea, None);
+}
+
+fn idea_row(title: &str) -> Option<TouchTarget> {
+    Some(TouchTarget::IdeaRow {
+        title: title.to_string(),
+        panel_count: 3,
+        current_index: 2,
+    })
+}
+
+#[test]
+fn quick_taps_on_two_different_ideas_are_separate_taps() {
+    let now = datetime!(2026-12-26 12:00:00 UTC);
+    let mut state = TouchState::new();
+    for (step, (title, y)) in [("Bio", 100.0), ("Pulka", 220.0), ("Bio", 100.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = now + Duration::milliseconds(200 * step as i64);
+        let (next, effects) = apply_tap(&state, idea_row(title), (600.0, y), at, &ENABLED);
+        assert!(effects.is_empty());
+        assert_eq!(next.expanded_idea.as_deref(), Some(title));
+        state = next;
+    }
+}
+
+#[test]
+fn input_is_awaited_only_briefly_after_a_tap_on_an_idea() {
+    let now = datetime!(2026-12-26 12:00:00 UTC);
+    let (state, _) = apply_tap(
+        &TouchState::new(),
+        idea_row("Bio"),
+        (600.0, 100.0),
+        now,
+        &ENABLED,
+    );
+    assert!(state.awaits_multi_tap(now + Duration::milliseconds(500)));
+    assert!(!state.awaits_multi_tap(now + Duration::milliseconds(501)));
+
+    let (other, _) = apply_tap(
+        &state,
+        Some(TouchTarget::Header),
+        (600.0, 900.0),
+        now,
+        &ENABLED,
+    );
+    assert!(!other.awaits_multi_tap(now));
+}
+
+#[test]
+fn a_tap_that_hits_nothing_or_with_touch_disabled_changes_nothing() {
+    let now = datetime!(2026-12-26 12:00:00 UTC);
+    let state = TouchState::new();
+    let position = (600.0, 100.0);
+    assert_eq!(
+        apply_tap(&state, None, position, now, &ENABLED),
+        (state.clone(), vec![])
+    );
+    assert_eq!(
+        apply_tap(&state, idea_row("Bio"), position, now, &DISABLED),
+        (state.clone(), vec![])
+    );
 }
