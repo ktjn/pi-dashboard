@@ -58,9 +58,6 @@ impl IdeaTaps {
 /// field - `revert_idle` uses it to expire `football_index` and
 /// `expanded_departure` together, matching the one-field shape the spec
 /// actually defines instead of inventing a per-widget timer each.
-/// `wake_until` is an absolute
-/// expiry set once at entry, never slid forward by later taps - see
-/// `touch_never_extends_wake_past_configured_duration`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TouchState {
     pub mode: TouchMode,
@@ -169,7 +166,11 @@ pub fn apply_touch(
 
     match context {
         DisplayContext::Blanked => wake(state, now, config),
-        DisplayContext::Dashboard => dashboard_tap(state, target, now),
+        DisplayContext::Dashboard => {
+            let (mut next, effects) = dashboard_tap(state, target, now);
+            extend_wake(&mut next, now, config);
+            (next, effects)
+        }
     }
 }
 
@@ -195,6 +196,7 @@ pub fn apply_tap(
     {
         let count = taps.count.saturating_add(1);
         let mut next = state.clone();
+        extend_wake(&mut next, now, config);
         next.idea_taps = Some(IdeaTaps {
             count,
             last_tap_at: now,
@@ -210,7 +212,9 @@ pub fn apply_tap(
     }
 
     let Some(target) = target else {
-        return (state.clone(), Vec::new());
+        let mut next = state.clone();
+        extend_wake(&mut next, now, config);
+        return (next, Vec::new());
     };
     let idea_taps = match &target {
         TouchTarget::IdeaRow { title, .. } => Some(IdeaTaps {
@@ -226,17 +230,20 @@ pub fn apply_tap(
     (next, effects)
 }
 
+fn extend_wake(state: &mut TouchState, now: OffsetDateTime, config: &TouchConfig) {
+    if state.mode == TouchMode::Wake {
+        state.wake_until = Some(now + Duration::seconds(i64::from(config.wake_seconds)));
+    }
+}
+
 fn wake(
     state: &TouchState,
     now: OffsetDateTime,
     config: &TouchConfig,
 ) -> (TouchState, Vec<TouchEffect>) {
-    if state.mode == TouchMode::Wake && state.wake_until.is_some_and(|until| now < until) {
-        return (state.clone(), Vec::new());
-    }
     let mut next = state.clone();
     next.mode = TouchMode::Wake;
-    next.wake_until = Some(now + Duration::seconds(i64::from(config.wake_seconds)));
+    extend_wake(&mut next, now, config);
     next.last_input_at = Some(now);
     // A wake tap starts the dashboard from its default view, not whatever
     // bottom panel or expanded departure happened to be
@@ -356,11 +363,6 @@ pub fn revert_idle(state: &TouchState, now: OffsetDateTime, config: &TouchConfig
     next
 }
 
-/// Ends an active touch-wake window immediately, e.g. in response to a
-/// manual remote-control "off" override: without this, `effective_display_
-/// power` (`dashboard-pi/src/main.rs`) would keep the screen on until the
-/// wake window's own timeout elapsed, silently overriding the operator's
-/// explicit "off" for up to `wake_seconds`. A no-op outside `TouchMode::Wake`.
 pub fn clear_wake(state: &TouchState) -> TouchState {
     let mut next = state.clone();
     if next.mode == TouchMode::Wake {

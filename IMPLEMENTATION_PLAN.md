@@ -4,7 +4,7 @@ Reference: `pi-dashboard-spec.md`. Requirements PI-01..13, Runtime, Resolved dec
 
 ## Current status
 - Phases 1–7 software implementation (`dashboard-core`, `dashboard-pi`, `reconcile_power`, `dashboard-web`, systemd units, CI/Pages workflows) is complete and verified locally.
-- Default Macroquad presentation: a flat, glanceable main view (`dashboard-core/src/flat.rs`). The screensaver and all 3D scenes were removed 2026-11-29; screen blanking when idle is left to the OS (display windows, PI-05, remain). The Google Calendar client was kept and now feeds a read-only calendar panel (PI-07) in the bottom area, shown by default.
+- Default Macroquad presentation: a flat, glanceable main view (`dashboard-core/src/flat.rs`). The screensaver and all 3D scenes were removed 2026-11-29; staged standby v0.2 adds application-managed blanking after two minutes of inactivity and display cutoff five minutes later (PI-05, PI-09). The Google Calendar client was kept and now feeds a read-only calendar panel (PI-07) in the bottom area, shown by default.
 - Local preview runner: `uv run scripts/preview.py` (defaults to native release; `--mode web` for the WebGL playground).
 - Phase 0 hardware checks (Macroquad Wayland frame rate, `wlr-randr` from systemd user timer, blanked-panel touch input, on-device first-frame update health check) remain pending Pi 5 + Touch Display 2 hardware verification.
 
@@ -51,10 +51,10 @@ Exit criteria per step: unit tests pass against fixture data; manual render chec
 Depends on: Phase 2 (panels exist to show/hide), Phase 0 (`wlr-randr` invocation confirmed).
 
 1. **PI-05** Display-window evaluation in local civil time (weekday/weekend, multiple windows), DST-correct.
-2. Systemd user timer: reconciles screen power once a minute + at startup + after deploy, using the confirmed `wlr-randr` invocation. Waking triggers an immediate departures refresh.
+2. The dashboard and systemd user timer reconcile shared standby deadlines under a file lock. The timer checks once a minute, at startup and after deploy. Waking triggers an immediate departures refresh.
 3. State machine for `normal` / `scheduled-standby` / `manual-override`.
 
-Exit criteria: on device, a short display window (e.g. 2-minute test window) demonstrably wakes/sleeps the panel within a minute, survives a reboot mid-window, and triggers a departures refresh on wake.
+Exit criteria: on the Pi, verify a window start wakes the dashboard and refreshes departures. Verify two minutes of inactivity blanks it during the window, and window end blanks it promptly unless temporarily awake. The output switches off after five continuous minutes of black. Tap once at each stage to restore the default view within one second. Verify the schedule after reboot and deadlines across service restarts.
 
 ## Phase 4 — Calendar panel (PI-07)
 Depends on: Phase 3.
@@ -78,10 +78,10 @@ Exit criteria: with the sheet shared as "Anyone with the link: Viewer", the pane
 Depends on: Phase 3 (state machine + override file already exist), Phase 1 (HTTP server scaffolding can start earlier in parallel if useful, but wiring to real state needs Phase 3).
 
 1. Embedded HTTP server (`axum`) in `dashboard-pi`, bearer-token auth middleware reading the token from the systemd `EnvironmentFile`.
-2. `POST /control` (`{"action":"on"|"off"|"clear"}`) → atomically writes/clears override-state file; `GET /status` → reads live app state (normal, scheduled-standby, manual-override, screensaver, touch-wake; per-panel freshness, uptime, version).
+2. `POST /control` (`{"action":"on"|"off"|"clear"}`) → atomically writes/clears override-state file; `GET /status` → reads live app state (normal, scheduled-standby, manual-override, touch-wake; per-panel freshness, uptime, version).
 3. Static client: embedded HTML/JS/CSS (`dashboard-pi/web/control.html`, compiled in via `include_str!`) served same-origin at `/`. One-time token prompt → `localStorage`.
 
-Exit criteria: from a phone/laptop on the same LAN, hitting `POST /control` with `{"action":"off"}` blanks the screen and it stays off until the next schedule boundary (verified against Phase 3's reconciler); `GET /status` reflects reality; wrong/missing token is rejected.
+Exit criteria: from a phone/laptop on the same LAN, hitting `POST /control` with `{"action":"off"}` blanks the screen and ends any active wake. Verify a tap wakes it during the override, the countdown resumes and the override expires at the next schedule boundary; `GET /status` reflects reality; wrong/missing token is rejected.
 
 ## Phase 6 — Deployment pipeline (PI-06) & touch input (PI-09..13)
 Depends on: Phase 1 skeleton existing (per the "hold off on CI until skeleton exists" decision).

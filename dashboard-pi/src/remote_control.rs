@@ -1,5 +1,5 @@
 use crate::atomic_fs;
-use crate::power::WakeSignal;
+use crate::power::DisplayEvent;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -156,7 +156,7 @@ pub struct RemoteControlState {
     /// power reconciliation thread (`dashboard-pi/src/main.rs`) picks up
     /// the change immediately instead of waiting out its own poll
     /// interval.
-    pub power_wake: WakeSignal,
+    pub power_wake: std::sync::mpsc::Sender<(DisplayEvent, OffsetDateTime)>,
     pub now: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
     pub time_zone: Arc<String>,
     pub display_windows: Arc<Vec<dashboard_core::board_config::DisplayWindow>>,
@@ -284,6 +284,8 @@ async fn control_handler(
     let override_path = Arc::clone(&state.override_path);
     let override_cache = Arc::clone(&state.override_cache);
     let write_lock = Arc::clone(&state.override_write_lock);
+    let power_wake = state.power_wake.clone();
+    let touch_state = Arc::clone(&state.touch_state);
     let updated_override = match action {
         OverrideAction::Clear => {
             let join_result = tokio::task::spawn_blocking(move || {
@@ -294,6 +296,9 @@ async fn control_handler(
                 *override_cache
                     .lock()
                     .expect("override cache mutex poisoned") = None;
+                if power_wake.send((DisplayEvent::Clear, now_utc)).is_err() {
+                    crate::log_error!("display event receiver disconnected");
+                }
                 Ok::<(), OverrideFileError>(())
             })
             .await;
@@ -335,6 +340,16 @@ async fn control_handler(
                 *override_cache
                     .lock()
                     .expect("override cache mutex poisoned") = Some(updated);
+                let event = if action == OverrideAction::Off {
+                    let mut touch = touch_state.lock().expect("touch state mutex poisoned");
+                    *touch = clear_wake(&touch);
+                    DisplayEvent::RemoteOff
+                } else {
+                    DisplayEvent::RemoteOn
+                };
+                if power_wake.send((event, now_utc)).is_err() {
+                    crate::log_error!("display event receiver disconnected");
+                }
                 Ok::<OverrideState, OverrideFileError>(updated)
             })
             .await;
@@ -353,18 +368,6 @@ async fn control_handler(
             }
         }
     };
-
-    // Without this, an active touch-wake window (`TouchMode::Wake`) would
-    // keep the display on despite the operator's explicit "off", until the
-    // wake window's own timeout elapsed.
-    if action == OverrideAction::Off {
-        let mut touch_state = state
-            .touch_state
-            .lock()
-            .expect("touch state mutex poisoned");
-        *touch_state = clear_wake(&touch_state);
-    }
-    state.power_wake.notify();
 
     Json(build_status_report(&state, updated_override, now_utc)).into_response()
 }
@@ -600,7 +603,7 @@ mod tests {
             override_cache: Arc::new(Mutex::new(None)),
             override_write_lock: Arc::new(Mutex::new(())),
             touch_state: Arc::new(Mutex::new(TouchState::new())),
-            power_wake: WakeSignal::new(),
+            power_wake: std::sync::mpsc::channel().0,
             now,
             time_zone: Arc::new("Europe/Stockholm".to_string()),
             display_windows: Arc::new(display_windows),
@@ -750,10 +753,11 @@ mod tests {
             touch.wake_until = Some(OffsetDateTime::now_utc() + time::Duration::seconds(120));
         }
 
-        let power_wake = state.power_wake.clone();
-        let waiter =
-            std::thread::spawn(move || power_wake.wait_timeout(std::time::Duration::from_secs(2)));
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (sender, events) = std::sync::mpsc::channel();
+        let state = RemoteControlState {
+            power_wake: sender,
+            ..state
+        };
 
         let router = remote_control_router(state.clone());
         let request = Request::builder()
@@ -766,10 +770,10 @@ mod tests {
         let response = router.oneshot(request).await.expect("router must respond");
         assert_eq!(response.status(), StatusCode::OK);
 
-        assert!(
-            waiter.join().expect("waiter thread must not panic"),
-            "power_wake must be notified so the reconciler picks up the override immediately"
-        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok((DisplayEvent::RemoteOff, _))
+        ));
 
         let touch = state.touch_state.lock().expect("touch mutex poisoned");
         assert_eq!(touch.mode, TouchMode::Default);
