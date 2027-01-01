@@ -296,6 +296,24 @@ fn daylight_duration_uses_utc_instants_across_dst_transitions() {
 }
 
 #[test]
+fn daylight_changes_split_gains_and_losses_across_clock_changes() {
+    for (day, sign) in [(date(2026, 3, 29), 1), (date(2026, 10, 25), -1)] {
+        let today = daylight_window(STOCKHOLM_TZ, STOCKHOLM_LAT, STOCKHOLM_LON, day).unwrap();
+        let change = today.change_since_yesterday.unwrap();
+        let morning = change.sunrise.as_secs() * sign;
+        let evening = change.sunset.as_secs() * sign;
+        assert!(
+            (90..=240).contains(&morning),
+            "{day} sunrise change {morning}s"
+        );
+        assert!(
+            (90..=240).contains(&evening),
+            "{day} sunset change {evening}s"
+        );
+    }
+}
+
+#[test]
 fn change_since_yesterday_equals_todays_duration_minus_yesterdays() {
     let today = daylight_window(
         STOCKHOLM_TZ,
@@ -314,7 +332,7 @@ fn change_since_yesterday_equals_todays_duration_minus_yesterdays() {
 
     let expected = today.sunset_utc.duration_since(today.sunrise_utc)
         - yesterday.sunset_utc.duration_since(yesterday.sunrise_utc);
-    assert_eq!(today.change_since_yesterday, Some(expected));
+    assert_eq!(today.change_since_yesterday.unwrap().total(), expected);
 }
 
 #[test]
@@ -324,6 +342,7 @@ fn change_since_yesterday_grows_in_spring_shrinks_in_autumn_and_flattens_at_the_
             .expect("must compute")
             .change_since_yesterday
             .expect("yesterday must compute at this latitude")
+            .total()
     };
 
     // Near the equinoxes Stockholm gains/loses roughly 5 minutes a day.

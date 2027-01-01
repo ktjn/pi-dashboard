@@ -113,6 +113,8 @@ pub struct DaylightStripDisplay {
     pub civil_dusk_text: String,
     pub duration_text: String,
     pub trend: Option<DaylightTrend>,
+    pub sunrise_trend: Option<DaylightTrend>,
+    pub sunset_trend: Option<DaylightTrend>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,25 +124,22 @@ pub enum DaylightTrendDirection {
     Unchanged,
 }
 
-/// Day-over-day change in daylight length, e.g. "▲ 2 min 13 s".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaylightTrend {
     pub direction: DaylightTrendDirection,
     pub text: String,
 }
 
-pub fn format_daylight_trend(change: jiff::SignedDuration, lang: Language) -> DaylightTrend {
-    let seconds = change.as_secs_f64().round() as i64;
-    let magnitude = seconds.unsigned_abs();
-    let (direction, arrow) = match seconds.signum() {
-        1 => (DaylightTrendDirection::Longer, "\u{25B2}"),
-        -1 => (DaylightTrendDirection::Shorter, "\u{25BC}"),
-        _ => (DaylightTrendDirection::Unchanged, "\u{00B1}"),
+pub fn format_daylight_trend(change: jiff::SignedDuration) -> DaylightTrend {
+    let minutes = (change.as_secs_f64() / 60.0).round() as i64;
+    let (direction, sign) = match minutes.signum() {
+        1 => (DaylightTrendDirection::Longer, "+"),
+        -1 => (DaylightTrendDirection::Shorter, ""),
+        _ => (DaylightTrendDirection::Unchanged, ""),
     };
-    let amount = lang.minutes_seconds(magnitude);
     DaylightTrend {
         direction,
-        text: format!("{arrow} {amount}"),
+        text: format!("{sign}{minutes} min"),
     }
 }
 
@@ -150,7 +149,7 @@ fn format_hhmm(datetime: jiff::civil::DateTime) -> String {
 
 pub fn format_daylight_strip(window: &DaylightWindow, lang: Language) -> DaylightStripDisplay {
     let duration_text = match window.daylight_duration() {
-        Ok(span) => lang.daylight_duration(span.get_hours(), span.get_minutes()),
+        Ok(span) => lang.daylight_duration(i64::from(span.get_hours()) * 60 + span.get_minutes()),
         Err(_) => lang.daylight_unavailable().to_string(),
     };
 
@@ -162,7 +161,13 @@ pub fn format_daylight_strip(window: &DaylightWindow, lang: Language) -> Dayligh
         duration_text,
         trend: window
             .change_since_yesterday
-            .map(|change| format_daylight_trend(change, lang)),
+            .map(|change| format_daylight_trend(change.total())),
+        sunrise_trend: window
+            .change_since_yesterday
+            .map(|change| format_daylight_trend(change.sunrise)),
+        sunset_trend: window
+            .change_since_yesterday
+            .map(|change| format_daylight_trend(change.sunset)),
     }
 }
 
@@ -1143,33 +1148,35 @@ mod tests {
         assert_eq!(display.sunrise_text, "03:31");
         assert_eq!(display.sunset_text, "22:09");
         assert_eq!(display.civil_dusk_text, "23:41");
-        assert_eq!(display.duration_text, "18 h 38 min dagsljus");
+        assert_eq!(display.duration_text, "1118 min dagsljus");
         assert_eq!(
             format_daylight_strip(&window, Language::English).duration_text,
-            "18h 38m daylight"
+            "1118 min daylight"
         );
     }
 
     #[test]
-    fn formats_daylight_trend_with_direction_and_whole_seconds() {
+    fn formats_daylight_trend_with_signed_rounded_minutes() {
         use jiff::SignedDuration;
 
-        let trend =
-            |millis| format_daylight_trend(SignedDuration::from_millis(millis), Language::Swedish);
+        let trend = |millis| format_daylight_trend(SignedDuration::from_millis(millis));
 
         let longer = trend(133_400);
         assert_eq!(longer.direction, DaylightTrendDirection::Longer);
-        assert_eq!(longer.text, "\u{25B2} 2 min 13 s");
+        assert_eq!(longer.text, "+2 min");
 
         let shorter = trend(-41_400);
         assert_eq!(shorter.direction, DaylightTrendDirection::Shorter);
-        assert_eq!(shorter.text, "\u{25BC} 41 s");
+        assert_eq!(shorter.text, "-1 min");
 
-        assert_eq!(trend(-60_000).text, "\u{25BC} 1 min 00 s");
+        assert_eq!(trend(-60_000).text, "-1 min");
+        assert_eq!(trend(-30_000).text, "-1 min");
+        assert_eq!(trend(30_000).text, "+1 min");
 
         let flat = trend(400);
         assert_eq!(flat.direction, DaylightTrendDirection::Unchanged);
-        assert_eq!(flat.text, "\u{00B1} 0 s");
+        assert_eq!(flat.text, "0 min");
+        assert_eq!(trend(-29_999), flat);
     }
 
     #[test]
@@ -1189,16 +1196,21 @@ mod tests {
             sunset_utc: sunset.in_tz("UTC").unwrap().timestamp(),
             change_since_yesterday: None,
         };
-        assert_eq!(
-            format_daylight_strip(&window, Language::Swedish).trend,
-            None
-        );
+        let unknown = format_daylight_strip(&window, Language::Swedish);
+        assert_eq!(unknown.trend, None);
+        assert_eq!(unknown.sunrise_trend, None);
+        assert_eq!(unknown.sunset_trend, None);
 
-        window.change_since_yesterday = Some(jiff::SignedDuration::from_secs(-41));
-        let trend = format_daylight_strip(&window, Language::Swedish)
-            .trend
-            .expect("trend shown");
-        assert_eq!(trend.text, "\u{25BC} 41 s");
+        window.change_since_yesterday = Some(crate::daylight::DaylightChange {
+            sunrise: jiff::SignedDuration::from_secs(-123),
+            sunset: jiff::SignedDuration::from_secs(82),
+        });
+        for language in [Language::Swedish, Language::English] {
+            let display = format_daylight_strip(&window, language);
+            assert_eq!(display.trend.unwrap().text, "-1 min");
+            assert_eq!(display.sunrise_trend.unwrap().text, "-2 min");
+            assert_eq!(display.sunset_trend.unwrap().text, "+1 min");
+        }
     }
 
     #[test]

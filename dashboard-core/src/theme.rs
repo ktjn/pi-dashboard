@@ -124,6 +124,7 @@ pub struct GlancePalette {
     pub warn: Color,
     pub now_fill: Color,
     pub now_text: Color,
+    pub up: Color,
     pub down: Color,
     pub sun: Color,
     pub twilight: Color,
@@ -148,6 +149,7 @@ pub const GLANCE_DAY: GlancePalette = GlancePalette {
     warn: rgb(0xFF, 0xB5, 0x47),
     now_fill: rgb(0xFF, 0xB5, 0x47),
     now_text: rgb(0x0B, 0x0D, 0x10),
+    up: rgb(0x72, 0xDA, 0x96),
     down: rgb(0xFF, 0x8A, 0x80),
     sun: rgb(0xF5, 0xC4, 0x51),
     twilight: rgb(0x4A, 0x5A, 0x78),
@@ -163,6 +165,7 @@ pub const GLANCE_NIGHT: GlancePalette = GlancePalette {
     warn: rgb(0xF0, 0xA0, 0x50),
     now_fill: rgb(0xF0, 0xA0, 0x50),
     now_text: rgb(0x00, 0x00, 0x00),
+    up: rgb(0x86, 0xB9, 0x79),
     down: rgb(0xE0, 0x80, 0x70),
     sun: rgb(0x7A, 0x55, 0x30),
     twilight: rgb(0x3A, 0x2C, 0x20),
@@ -219,7 +222,13 @@ mod tests {
     #[test]
     fn glance_palettes_meet_wcag_aa_for_every_text_pair() {
         for glance in [&GLANCE_DAY, &GLANCE_NIGHT] {
-            for fg in [glance.text, glance.muted, glance.warn, glance.down] {
+            for fg in [
+                glance.text,
+                glance.muted,
+                glance.warn,
+                glance.up,
+                glance.down,
+            ] {
                 assert!(contrast_ratio(fg, glance.background) >= 4.5);
                 assert!(contrast_ratio(fg, glance.surface) >= 4.5);
             }

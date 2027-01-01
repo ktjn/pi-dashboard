@@ -12,9 +12,19 @@ pub struct DaylightWindow {
     pub civil_dusk: DateTime,
     pub sunrise_utc: Timestamp,
     pub sunset_utc: Timestamp,
-    /// Today's daylight duration minus the previous local day's; `None` when
-    /// the previous day's window can't be computed.
-    pub change_since_yesterday: Option<SignedDuration>,
+    pub change_since_yesterday: Option<DaylightChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaylightChange {
+    pub sunrise: SignedDuration,
+    pub sunset: SignedDuration,
+}
+
+impl DaylightChange {
+    pub fn total(self) -> SignedDuration {
+        self.sunrise + self.sunset
+    }
 }
 
 impl DaylightWindow {
@@ -22,10 +32,6 @@ impl DaylightWindow {
         self.sunset_utc
             .since((jiff::Unit::Hour, self.sunrise_utc))
             .map_err(|error| DaylightError::Computation(error.to_string()))
-    }
-
-    fn daylight_signed_duration(&self) -> SignedDuration {
-        self.sunset_utc.duration_since(self.sunrise_utc)
     }
 }
 
@@ -157,7 +163,13 @@ pub fn daylight_window(
         .yesterday()
         .ok()
         .and_then(|previous| window_for_date(time_zone, latitude, longitude, previous).ok())
-        .map(|previous| window.daylight_signed_duration() - previous.daylight_signed_duration());
+        .map(|previous| {
+            let day = SignedDuration::from_hours(24);
+            DaylightChange {
+                sunrise: day - window.sunrise_utc.duration_since(previous.sunrise_utc),
+                sunset: window.sunset_utc.duration_since(previous.sunset_utc) - day,
+            }
+        });
     Ok(window)
 }
 
