@@ -21,10 +21,7 @@ use dashboard_core::render::{
     StandingsRenderContext, StationHeaderMeta, StationLayoutInput, add_idea_hit_regions,
     bottom_panel_ids, compute_dashboard_layout, hit_test, selected_panel_index,
 };
-use dashboard_core::schedule::{
-    DisplayPowerControl, DisplayState, OverrideState, active_override_power,
-    is_within_display_window, reconcile, resolved_power,
-};
+use dashboard_core::schedule::{is_within_display_window, next_window_boundary};
 use dashboard_core::standings::{
     HighlightlySeasonSource, StandingsBoard, StandingsFetchError, StandingsPanelState,
     StandingsRow, StandingsSource, fetch_highlightly_standings,
@@ -44,7 +41,7 @@ use dashboard_pi::cache::DashboardCache;
 use dashboard_pi::google_sheets::{GoogleSheetsIdeasSource, IDEAS_POLL_INTERVAL};
 use dashboard_pi::http::{MAX_API_RESPONSE_BYTES, percent_encode_path_segment, read_bounded_text};
 use dashboard_pi::ical::{CALENDAR_POLL_INTERVAL, IcalCalendarSource};
-use dashboard_pi::power::WakeSignal;
+use dashboard_pi::power::{DisplayDecision, DisplayEvent, DisplayPolicy, WakeSignal};
 use dashboard_pi::telemetry::{self, observe_poll};
 use dashboard_pi::update_agent::read_persisted_state;
 use dashboard_pi::version::VERSION;
@@ -52,7 +49,7 @@ use dashboard_pi::{atomic_fs, cache, power, remote_control};
 use jiff::civil::Date;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration as StdDuration;
 use time::OffsetDateTime;
 
@@ -168,10 +165,6 @@ fn ideas_config(device_sheet: Option<String>, board: Option<IdeasConfig>) -> Opt
     }
 }
 
-fn touch_wake_active(touch_state: &TouchState, now_utc: OffsetDateTime) -> bool {
-    touch_state.mode == TouchMode::Wake && touch_state.wake_until.is_some_and(|u| now_utc < u)
-}
-
 /// A touch-driven wake already requested its own departures refresh
 /// (`touch::wake()` -> `TouchEffect::RefreshDeparturesRequested`,
 /// dispatched as soon as the tap is handled); only the display-power
@@ -185,27 +178,11 @@ fn should_refresh_departures_on_wake(
     power_was_off && power_on && !touch_wake_active
 }
 
-fn effective_display_power(
-    display_state: DisplayState,
-    touch_state: &TouchState,
-    now_utc: OffsetDateTime,
-) -> bool {
-    resolved_power(display_state) || touch_wake_active(touch_state, now_utc)
-}
-
-fn sync_touch_wake_file(previous_mode: TouchMode, next: &TouchState, touch_wake_path: &Path) {
-    if next.mode == TouchMode::Wake {
-        if previous_mode != TouchMode::Wake
-            && let Some(until) = next.wake_until
-            && let Err(error) = power::write_touch_wake_until_atomic(touch_wake_path, until)
-        {
-            dashboard_pi::log_warn!("touch-wake file write failed: {error}");
-        }
-    } else if previous_mode == TouchMode::Wake
-        && let Err(error) = power::clear_touch_wake_file(touch_wake_path)
-    {
-        dashboard_pi::log_warn!("touch-wake file clear failed: {error}");
-    }
+fn display_wait(now: OffsetDateTime, deadline: Option<OffsetDateTime>) -> StdDuration {
+    deadline
+        .map(|until| StdDuration::try_from(until - now).unwrap_or_default())
+        .unwrap_or(DISPLAY_POWER_RECONCILE_INTERVAL)
+        .min(DISPLAY_POWER_RECONCILE_INTERVAL)
 }
 
 fn notify_all_departures(departures_wakes: &HashMap<u32, WakeSignal>) {
@@ -217,7 +194,7 @@ fn notify_all_departures(departures_wakes: &HashMap<u32, WakeSignal>) {
 #[allow(clippy::too_many_arguments)]
 fn dispatch_touch_effects(
     effects: &[TouchEffect],
-    power_wake: &WakeSignal,
+    power_wake: &mpsc::Sender<(DisplayEvent, OffsetDateTime)>,
     weather_wake: &WakeSignal,
     departures_wakes: &HashMap<u32, WakeSignal>,
     standings_wakes: &HashMap<String, WakeSignal>,
@@ -226,7 +203,14 @@ fn dispatch_touch_effects(
 ) {
     for effect in effects {
         match effect {
-            TouchEffect::WakeDisplay => power_wake.notify(),
+            TouchEffect::WakeDisplay => {
+                if power_wake
+                    .send((DisplayEvent::Tap, OffsetDateTime::now_utc()))
+                    .is_err()
+                {
+                    dashboard_pi::log_error!("display event receiver disconnected");
+                }
+            }
             TouchEffect::RefreshDeparturesRequested => notify_all_departures(departures_wakes),
             // Changes the picks of the frame being drawn, so the main loop
             // carries it out itself.
@@ -700,56 +684,72 @@ fn spawn_standings_refresh_threads(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn sync_display_wake(touch: &mut TouchState, decision: &DisplayDecision) {
+    touch.wake_until = decision.wake_until;
+    touch.mode = if decision.wake_until.is_some() {
+        TouchMode::Wake
+    } else {
+        TouchMode::Default
+    };
+}
+
 fn spawn_display_power_reconciliation_thread(
     board_config: &BoardConfig,
     override_path: Arc<PathBuf>,
-    override_cache: Arc<Mutex<Option<OverrideState>>>,
+    decision: Arc<Mutex<DisplayDecision>>,
     touch_state: Arc<Mutex<TouchState>>,
-    power_wake: WakeSignal,
+    mut policy: DisplayPolicy,
+    events: mpsc::Receiver<(DisplayEvent, OffsetDateTime)>,
     departures_wakes: HashMap<u32, WakeSignal>,
-    mut power_control: Box<dyn DisplayPowerControl + Send>,
 ) {
     let time_zone = board_config.time_zone.clone();
     let display_windows = board_config.display_windows.clone();
     std::thread::spawn(move || {
-        let mut last_power: Option<bool> = None;
+        let mut power_control = power::select_display_power_control();
+        let mut previous = None;
+        let mut event = DisplayEvent::Tick;
+        let mut now = OffsetDateTime::now_utc();
         loop {
-            let now_utc = OffsetDateTime::now_utc();
-            let override_state = remote_control::read_override_state(&override_path);
-            *override_cache
-                .lock()
-                .expect("override cache mutex poisoned") = override_state;
-            let override_active = active_override_power(override_state, now_utc);
-            let touch_snapshot = touch_state
-                .lock()
-                .expect("touch state mutex poisoned")
-                .clone();
-
-            match is_within_display_window(&display_windows, &time_zone, now_utc) {
-                Ok(schedule_says_awake) => {
-                    let state = reconcile(schedule_says_awake, override_active);
-                    let power_on = effective_display_power(state, &touch_snapshot, now_utc);
-                    if last_power != Some(power_on) {
-                        if let Err(error) = power_control.set_power(power_on) {
-                            dashboard_pi::log_error!("display power control failed: {error}");
-                        } else {
-                            if should_refresh_departures_on_wake(
-                                last_power == Some(false),
-                                power_on,
-                                touch_wake_active(&touch_snapshot, now_utc),
-                            ) {
-                                notify_all_departures(&departures_wakes);
-                            }
-                            last_power = Some(power_on);
-                            telemetry::record_display_power(power_on);
-                        }
+            let mut wait = StdDuration::from_secs(1);
+            let result = is_within_display_window(&display_windows, &time_zone, now)
+                .map_err(|error| error.to_string())
+                .and_then(|awake| {
+                    policy.reconcile(&override_path, awake, now, event, power_control.as_mut())
+                });
+            match result {
+                Ok(next) => {
+                    if should_refresh_departures_on_wake(
+                        previous == Some(false),
+                        next.visible,
+                        event == DisplayEvent::Tap,
+                    ) {
+                        notify_all_departures(&departures_wakes);
                     }
+                    previous = Some(next.visible);
+                    if let Some(error) = &next.power_error {
+                        dashboard_pi::log_error!("display power control failed: {error}");
+                    } else {
+                        telemetry::record_display_power(next.powered);
+                        let boundary = next_window_boundary(&display_windows, &time_zone, now).ok();
+                        let deadline = next.next_transition.into_iter().chain(boundary).min();
+                        wait = display_wait(OffsetDateTime::now_utc(), deadline);
+                    }
+                    sync_display_wake(
+                        &mut touch_state.lock().expect("touch state mutex poisoned"),
+                        &next,
+                    );
+                    *decision.lock().expect("display decision mutex poisoned") = next;
+                    event = DisplayEvent::Tick;
                 }
-                Err(error) => dashboard_pi::log_error!("display-window evaluation failed: {error}"),
+                Err(error) => dashboard_pi::log_error!("display reconciliation failed: {error}"),
             }
-
-            power_wake.wait_timeout(DISPLAY_POWER_RECONCILE_INTERVAL);
+            match events.recv_timeout(wait) {
+                Ok(command) => (event, now) = command,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    now = OffsetDateTime::now_utc();
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         }
     });
 }
@@ -843,7 +843,6 @@ async fn main() {
     ));
     let touch_wake_path =
         power::env_path(TOUCH_WAKE_FILE_PATH_ENV_VAR, DEFAULT_TOUCH_WAKE_FILE_PATH);
-    let _ = power::clear_touch_wake_file(&touch_wake_path);
 
     let mut board_config = match load_board_config(&board_config_path) {
         Ok(board_config) => board_config,
@@ -864,9 +863,6 @@ async fn main() {
         idle_timeout_seconds: TouchConfig::DEFAULT_IDLE_TIMEOUT_SECONDS,
     });
     let touch_state = Arc::new(Mutex::new(TouchState::new()));
-    let override_cache = Arc::new(Mutex::new(remote_control::read_override_state(
-        &override_path,
-    )));
 
     let weather_store = Arc::new(Mutex::new(WeatherSnapshotStore::new()));
     let departures_board = Arc::new(Mutex::new(DeparturesBoard::new()));
@@ -910,7 +906,12 @@ async fn main() {
         ideas_store: Arc::clone(&ideas_store),
     };
 
-    let power_wake = WakeSignal::new();
+    let (power_wake, display_events) = mpsc::channel();
+    let display = Arc::new(Mutex::new(DisplayDecision::initial(false)));
+    let policy = DisplayPolicy::new(
+        touch_wake_path,
+        touch_config.enabled.then_some(touch_config.wake_seconds),
+    );
     let weather_wake = WakeSignal::new();
     let departures_wakes: HashMap<u32, WakeSignal> = board_config
         .stations
@@ -950,11 +951,11 @@ async fn main() {
     spawn_display_power_reconciliation_thread(
         &board_config,
         Arc::clone(&override_path),
-        Arc::clone(&override_cache),
+        Arc::clone(&display),
         Arc::clone(&touch_state),
-        power_wake.clone(),
+        policy,
+        display_events,
         departures_wakes.clone(),
-        power::select_display_power_control(),
     );
 
     let weather_source = OpenMeteoWeatherSource::new(board_config.latitude, board_config.longitude);
@@ -985,7 +986,9 @@ async fn main() {
                 expected_token: Arc::new(expected_token),
                 language: board_config.language,
                 override_path: Arc::clone(&override_path),
-                override_cache: Arc::clone(&override_cache),
+                override_cache: Arc::new(Mutex::new(remote_control::read_override_state(
+                    &override_path,
+                ))),
                 override_write_lock: Arc::new(Mutex::new(())),
                 touch_state: Arc::clone(&touch_state),
                 power_wake: power_wake.clone(),
@@ -1042,6 +1045,7 @@ async fn main() {
         Some(notice) => format!("{VERSION} · {notice}"),
         None => VERSION.to_string(),
     };
+    let mut current_touch = TouchState::new();
     let mut presented_frames: u64 = 0;
     let mut health_reported = false;
 
@@ -1057,70 +1061,49 @@ async fn main() {
         let mut frame_taps = collect_frame_taps();
         let tapped = !frame_taps.is_empty();
 
-        let (mut current_touch, previous_mode) = {
-            let mut guard = touch_state.lock().expect("touch state mutex poisoned");
-            let previous_mode = guard.mode;
-            let reverted = revert_idle(&guard, now_utc, &touch_config);
-            *guard = reverted.clone();
-            (reverted, previous_mode)
-        };
-        if previous_mode == TouchMode::Wake && current_touch.mode != TouchMode::Wake {
-            sync_touch_wake_file(previous_mode, &current_touch, &touch_wake_path);
-            power_wake.notify();
-        }
-
-        let schedule_says_awake = is_within_display_window(
-            &board_config.display_windows,
-            &board_config.time_zone,
-            now_utc,
-        )
-        .inspect_err(|error| dashboard_pi::log_error!("display-window evaluation failed: {error}"))
-        .unwrap_or(true);
-        let override_state = *override_cache
+        current_touch = revert_idle(&current_touch, now_utc, &touch_config);
+        let visible = display
             .lock()
-            .expect("override cache mutex poisoned");
-        let override_active = active_override_power(override_state, now_utc);
-        let display_state = reconcile(schedule_says_awake, override_active);
-
-        let mut power_on = effective_display_power(display_state, &current_touch, now_utc);
-        if !power_on {
-            if !frame_taps.is_empty() {
-                frame_taps.clear();
-                let previous_mode = current_touch.mode;
-                let (next_touch, effects) = apply_touch(
-                    &current_touch,
-                    DisplayContext::Blanked,
-                    TouchTarget::Header,
-                    now_utc,
-                    &touch_config,
-                );
-                *touch_state.lock().expect("touch state mutex poisoned") = next_touch.clone();
-                current_touch = next_touch;
-                sync_touch_wake_file(previous_mode, &current_touch, &touch_wake_path);
-                dispatch_touch_effects(
-                    &effects,
-                    &power_wake,
-                    &weather_wake,
-                    &departures_wakes,
-                    &standings_wakes,
-                    &calendar_wake,
-                    &ideas_wake,
-                );
-                power_on = effective_display_power(display_state, &current_touch, now_utc);
+            .expect("display decision mutex poisoned")
+            .visible_at(now_utc);
+        if visible
+            && tapped
+            && touch_config.enabled
+            && power_wake.send((DisplayEvent::Tap, now_utc)).is_err()
+        {
+            dashboard_pi::log_error!("display event receiver disconnected");
+        }
+        if !visible && tapped && touch_config.enabled {
+            frame_taps.clear();
+            let (next_touch, effects) = apply_touch(
+                &current_touch,
+                DisplayContext::Blanked,
+                TouchTarget::Header,
+                now_utc,
+                &touch_config,
+            );
+            current_touch = next_touch;
+            dispatch_touch_effects(
+                &effects,
+                &power_wake,
+                &weather_wake,
+                &departures_wakes,
+                &standings_wakes,
+                &calendar_wake,
+                &ideas_wake,
+            );
+        } else if !visible {
+            // A switched-off output may never present a frame, and a
+            // release activated meanwhile must not be rolled back for
+            // that; reaching this loop is as far as it can be checked.
+            if !health_reported {
+                report_healthy(&health_path);
+                health_reported = true;
             }
-            if !power_on {
-                // A switched-off output may never present a frame, and a
-                // release activated meanwhile must not be rolled back for
-                // that; reaching this loop is as far as it can be checked.
-                if !health_reported {
-                    report_healthy(&health_path);
-                    health_reported = true;
-                }
-                macroquad::window::clear_background(macroquad::color::BLACK);
-                std::thread::sleep(frame_pause(true, tapped, false));
-                macroquad::window::next_frame().await;
-                continue;
-            }
+            macroquad::window::clear_background(macroquad::color::BLACK);
+            std::thread::sleep(frame_pause(true, tapped, false));
+            macroquad::window::next_frame().await;
+            continue;
         }
 
         match local_clock(&board_config.time_zone, now_utc) {
@@ -1293,8 +1276,6 @@ async fn main() {
                         }
                     }
                     if touched {
-                        *touch_state.lock().expect("touch state mutex poisoned") =
-                            current_touch.clone();
                         active_index =
                             selected_panel_index(current_touch.football_index, active_ids.len());
                         active_competition_id = active_ids.get(active_index).copied().unwrap_or("");
@@ -1398,8 +1379,6 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dashboard_core::schedule::OverridePower;
-    use dashboard_core::touch::{TouchEffect, TouchMode, TouchState};
 
     #[test]
     fn an_idle_dashboard_draws_at_most_ten_frames_a_second() {
@@ -1485,39 +1464,50 @@ mod tests {
     }
 
     #[test]
-    fn effective_display_power_honors_touch_wake_until_expiry() {
-        let now = OffsetDateTime::from_unix_timestamp(1_795_600_800).expect("valid timestamp");
-        let idle = TouchState::new();
-        assert!(!effective_display_power(
-            DisplayState::ScheduledStandby,
-            &idle,
-            now
+    fn display_events_restart_visibility_and_preserve_blanking_on_remote_off() {
+        let path = std::env::temp_dir().join(format!(
+            "pi-dashboard-display-events-{}.txt",
+            std::process::id()
         ));
-        assert!(!effective_display_power(
-            DisplayState::ManualOverride(OverridePower::Off),
-            &idle,
-            now
-        ));
-        assert!(effective_display_power(DisplayState::Normal, &idle, now));
+        let override_path = path.with_extension("json");
+        let mut policy = DisplayPolicy::new(path.clone(), Some(120));
+        let mut control = dashboard_core::schedule::NullDisplayPowerControl::new();
+        let now = OffsetDateTime::now_utc();
+        let mut step = |seconds, event| {
+            let at = now + time::Duration::seconds(seconds);
+            policy
+                .reconcile(&override_path, true, at, event, &mut control)
+                .unwrap()
+        };
+        let startup = step(0, DisplayEvent::Tick);
+        assert!(startup.visible_at(now + time::Duration::seconds(119)));
+        assert!(!startup.visible_at(now + time::Duration::seconds(120)));
+        let tapped = step(119, DisplayEvent::Tap);
+        assert!(tapped.visible_at(now + time::Duration::seconds(238)));
+        assert!(!tapped.visible_at(now + time::Duration::seconds(239)));
+        let blank = step(121, DisplayEvent::RemoteOff);
+        assert!(!blank.visible);
+        assert!(blank.powered);
+        assert_eq!(
+            display_wait(now, Some(now + time::Duration::seconds(7))),
+            StdDuration::from_secs(7)
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("txt.lock")).unwrap();
+    }
 
-        let mut awake = TouchState::new();
-        awake.mode = TouchMode::Wake;
-        awake.wake_until = Some(now + time::Duration::seconds(60));
-        assert!(effective_display_power(
-            DisplayState::ScheduledStandby,
-            &awake,
-            now
-        ));
-        assert!(effective_display_power(
-            DisplayState::ManualOverride(OverridePower::Off),
-            &awake,
-            now
-        ));
-        assert!(!effective_display_power(
-            DisplayState::ScheduledStandby,
-            &awake,
-            now + time::Duration::seconds(60)
-        ));
+    #[test]
+    fn restored_temporary_wake_is_reported_until_normal_display_resumes() {
+        let until = OffsetDateTime::now_utc() + time::Duration::seconds(70);
+        let mut touch = TouchState::new();
+        let mut decision = DisplayDecision::initial(true);
+        decision.wake_until = Some(until);
+        sync_display_wake(&mut touch, &decision);
+        assert_eq!(touch.mode, TouchMode::Wake);
+        assert_eq!(touch.wake_until, Some(until));
+        sync_display_wake(&mut touch, &DisplayDecision::initial(true));
+        assert_eq!(touch.mode, TouchMode::Default);
+        assert_eq!(touch.wake_until, None);
     }
 
     #[test]
@@ -1534,7 +1524,7 @@ mod tests {
 
     #[test]
     fn dispatch_touch_effects_notifies_matching_provider_wake_signals() {
-        let power_wake = WakeSignal::new();
+        let (power_wake, events) = mpsc::channel();
         let weather_wake = WakeSignal::new();
         let dep_9324 = WakeSignal::new();
         let dep_9325 = WakeSignal::new();
@@ -1548,14 +1538,12 @@ mod tests {
         let mut standings_wakes = HashMap::new();
         standings_wakes.insert("serie-a".to_string(), standings_sa.clone());
 
-        let pw = power_wake.clone();
         let ww = weather_wake.clone();
         let d1 = dep_9324.clone();
         let d2 = dep_9325.clone();
         let sw = standings_sa.clone();
         let cw = calendar_wake.clone();
 
-        let h_power = std::thread::spawn(move || pw.wait_timeout(StdDuration::from_secs(2)));
         let h_weather = std::thread::spawn(move || ww.wait_timeout(StdDuration::from_secs(2)));
         let h_dep1 = std::thread::spawn(move || d1.wait_timeout(StdDuration::from_secs(2)));
         let h_dep2 = std::thread::spawn(move || d2.wait_timeout(StdDuration::from_millis(80)));
@@ -1594,7 +1582,7 @@ mod tests {
             &ideas_wake,
         );
 
-        assert!(h_power.join().expect("thread must not panic"));
+        assert!(matches!(events.try_recv(), Ok((DisplayEvent::Tap, _))));
         assert!(h_weather.join().expect("thread must not panic"));
         assert!(h_dep1.join().expect("thread must not panic"));
         assert!(h_calendar.join().expect("thread must not panic"));
@@ -1605,7 +1593,7 @@ mod tests {
 
     #[test]
     fn dispatch_touch_effects_refresh_departures_wakes_all_sites() {
-        let power_wake = WakeSignal::new();
+        let (power_wake, _events) = mpsc::channel();
         let weather_wake = WakeSignal::new();
         let dep_9324 = WakeSignal::new();
         let dep_9325 = WakeSignal::new();
@@ -1634,28 +1622,5 @@ mod tests {
 
         assert!(h1.join().expect("thread must not panic"));
         assert!(h2.join().expect("thread must not panic"));
-    }
-
-    #[test]
-    fn sync_touch_wake_file_writes_on_wake_entry_and_clears_on_expiry() {
-        let path = std::env::temp_dir().join(format!(
-            "pi-dashboard-main-touch-wake-{}.txt",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let until = OffsetDateTime::from_unix_timestamp(1_795_600_920).expect("valid timestamp");
-
-        let mut wake_state = TouchState::new();
-        wake_state.mode = TouchMode::Wake;
-        wake_state.wake_until = Some(until);
-
-        sync_touch_wake_file(TouchMode::Default, &wake_state, &path);
-        assert_eq!(power::read_touch_wake_until(&path), Some(until));
-
-        sync_touch_wake_file(TouchMode::Wake, &TouchState::new(), &path);
-        assert_eq!(power::read_touch_wake_until(&path), None);
-
-        sync_touch_wake_file(TouchMode::Default, &wake_state, &path);
-        assert_eq!(power::read_touch_wake_until(&path), Some(until));
     }
 }

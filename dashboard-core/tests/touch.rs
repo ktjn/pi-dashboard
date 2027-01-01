@@ -39,7 +39,7 @@ fn a_tap_while_blanked_wakes_the_display_and_requests_a_departures_refresh() {
 }
 
 #[test]
-fn a_second_tap_during_an_active_wake_window_never_extends_it() {
+fn a_second_tap_during_an_active_wake_window_restarts_inactivity() {
     let now = datetime!(2026-11-26 20:00:00 UTC);
     let (woken, _) = apply_touch(
         &TouchState::new(),
@@ -52,14 +52,73 @@ fn a_second_tap_during_an_active_wake_window_never_extends_it() {
     let later = now + Duration::seconds(60);
     let (state, effects) = apply_touch(
         &woken,
-        DisplayContext::Blanked,
+        DisplayContext::Dashboard,
         TouchTarget::Header,
         later,
         &ENABLED,
     );
 
-    assert_eq!(state.wake_until, Some(now + Duration::seconds(120)));
+    assert_eq!(state.wake_until, Some(later + Duration::seconds(120)));
+    assert_eq!(state.last_input_at, Some(now));
     assert!(effects.is_empty());
+}
+
+#[test]
+fn a_new_blank_consumes_a_wake_tap_even_if_the_previous_wake_is_cached() {
+    let now = datetime!(2026-11-26 20:00:00 UTC);
+    let stale = TouchState {
+        mode: TouchMode::Wake,
+        wake_until: Some(now + Duration::seconds(60)),
+        football_index: Some(1),
+        ..TouchState::new()
+    };
+    let (fresh, effects) = apply_touch(
+        &stale,
+        DisplayContext::Blanked,
+        TouchTarget::FootballPanel {
+            panel_count: 3,
+            current_index: 1,
+        },
+        now,
+        &ENABLED,
+    );
+    assert_eq!(fresh.football_index, None);
+    assert_eq!(fresh.wake_until, Some(now + Duration::seconds(120)));
+    assert_eq!(
+        effects,
+        vec![
+            TouchEffect::WakeDisplay,
+            TouchEffect::RefreshDeparturesRequested
+        ]
+    );
+}
+
+#[test]
+fn taps_without_a_target_and_quick_idea_taps_restart_display_inactivity() {
+    let now = datetime!(2026-11-26 20:00:00 UTC);
+    let (mut state, _) = apply_touch(
+        &TouchState::new(),
+        DisplayContext::Blanked,
+        TouchTarget::Header,
+        now,
+        &ENABLED,
+    );
+    for (i, target) in [None, idea_row("Bio"), None, None].into_iter().enumerate() {
+        let at = now + Duration::milliseconds(100 * (i as i64 + 1));
+        let (next, effects) = apply_tap(&state, target, (10.0, 10.0), at, &ENABLED);
+        assert_eq!(next.wake_until, Some(at + Duration::seconds(120)));
+        if i == 3 {
+            assert_eq!(
+                effects,
+                vec![TouchEffect::ReplaceIdea {
+                    title: "Bio".into()
+                }]
+            );
+        } else {
+            assert!(effects.is_empty());
+        }
+        state = next;
+    }
 }
 
 #[test]

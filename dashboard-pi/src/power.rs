@@ -1,7 +1,11 @@
 use crate::atomic_fs;
+use crate::remote_control::read_override_state;
 use dashboard_core::schedule::{
-    DisplayPowerControl, DisplayPowerError, LoggingDisplayPowerControl,
+    DisplayPowerControl, DisplayPowerError, LoggingDisplayPowerControl, OverridePower,
+    OverrideState, active_override_power, reconcile, resolved_power,
 };
+use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,26 +25,217 @@ pub fn env_path(var_name: &str, default_path: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(default_path))
 }
 
-pub fn write_touch_wake_until_atomic(path: &Path, until: OffsetDateTime) -> io::Result<()> {
-    let formatted = until.format(&Rfc3339).map_err(io::Error::other)?;
-    atomic_fs::write_bytes_atomic(path, formatted.as_bytes())
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayEvent {
+    #[default]
+    Tick,
+    Timer,
+    Tap,
+    RemoteOn,
+    RemoteOff,
+    Clear,
 }
 
-pub fn clear_touch_wake_file(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+#[derive(Clone, Debug)]
+pub struct DisplayDecision {
+    pub visible: bool,
+    pub powered: bool,
+    pub wake_until: Option<OffsetDateTime>,
+    pub next_transition: Option<OffsetDateTime>,
+    pub override_state: Option<OverrideState>,
+    pub power_error: Option<String>,
+}
+
+impl DisplayDecision {
+    pub fn initial(visible: bool) -> Self {
+        Self {
+            visible,
+            powered: true,
+            wake_until: None,
+            next_transition: None,
+            override_state: None,
+            power_error: None,
+        }
+    }
+
+    pub fn visible_at(&self, now: OffsetDateTime) -> bool {
+        self.visible && self.next_transition.is_none_or(|until| now < until)
     }
 }
 
-pub fn read_touch_wake_until(path: &Path) -> Option<OffsetDateTime> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    let trimmed = contents.trim();
-    if trimmed.is_empty() {
-        return None;
+const BLACK_DURATION: time::Duration = time::Duration::minutes(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Standby {
+    scheduled: bool,
+    manual_on: Option<bool>,
+    blank_at: i128,
+    temporary: bool,
+    changed_at: i128,
+    output_on: bool,
+}
+
+impl Standby {
+    fn blank_time(self) -> Result<OffsetDateTime, String> {
+        OffsetDateTime::from_unix_timestamp_nanos(self.blank_at).map_err(|e| e.to_string())
     }
-    OffsetDateTime::parse(trimmed, &Rfc3339).ok()
+
+    fn decision(self, now: OffsetDateTime) -> Result<DisplayDecision, String> {
+        let blank_at = self.blank_time()?;
+        let off_at = blank_at + BLACK_DURATION;
+        let visible = now < blank_at;
+        let powered = now < off_at;
+        Ok(DisplayDecision {
+            visible,
+            powered,
+            wake_until: (visible && self.temporary).then_some(blank_at),
+            next_transition: if visible {
+                Some(blank_at)
+            } else {
+                powered.then_some(off_at)
+            },
+            ..DisplayDecision::initial(visible)
+        })
+    }
+}
+
+pub struct DisplayPolicy {
+    path: PathBuf,
+    wake: Option<time::Duration>,
+    last_power: Option<bool>,
+}
+
+impl DisplayPolicy {
+    pub fn new(path: PathBuf, wake_seconds: Option<u32>) -> Self {
+        Self {
+            path,
+            wake: wake_seconds.map(|s| time::Duration::seconds(i64::from(s))),
+            last_power: None,
+        }
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    pub fn reconcile(
+        &mut self,
+        override_path: &Path,
+        schedule_awake: bool,
+        now: OffsetDateTime,
+        event: DisplayEvent,
+        control: &mut dyn DisplayPowerControl,
+    ) -> Result<DisplayDecision, String> {
+        let _lock = self.lock().map_err(|error| error.to_string())?;
+        let override_state = read_override_state(override_path);
+        let active = active_override_power(override_state, now);
+        let awake = resolved_power(reconcile(schedule_awake, active));
+        let mut decision = if let Some(wake) = self.wake {
+            self.staged(schedule_awake, active, now, event, wake)?
+        } else {
+            DisplayDecision {
+                powered: awake,
+                ..DisplayDecision::initial(awake)
+            }
+        };
+        decision.override_state = override_state;
+        if self.last_power != Some(decision.powered) {
+            match control.set_power(decision.powered) {
+                Ok(()) => self.last_power = Some(decision.powered),
+                Err(error) => {
+                    self.last_power = None;
+                    decision.power_error = Some(error.to_string());
+                }
+            }
+        }
+        Ok(decision)
+    }
+
+    fn staged(
+        &mut self,
+        scheduled: bool,
+        active: Option<OverridePower>,
+        now: OffsetDateTime,
+        event: DisplayEvent,
+        wake: time::Duration,
+    ) -> Result<DisplayDecision, String> {
+        let contents = match std::fs::read_to_string(&self.path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        let previous = serde_json::from_str::<Standby>(&contents)
+            .ok()
+            .filter(|state| {
+                event == DisplayEvent::Timer
+                    || state.changed_at
+                        <= (now + time::Duration::seconds(65)).unix_timestamp_nanos()
+            });
+        let awake = resolved_power(reconcile(scheduled, active));
+        let manual_on = active.map(|power| power == OverridePower::On);
+        let now_ns = now.unix_timestamp_nanos();
+        let mut state = previous.unwrap_or_else(|| {
+            let legacy = OffsetDateTime::parse(contents.trim(), &Rfc3339).ok();
+            let blank = if awake {
+                now + wake
+            } else {
+                legacy.unwrap_or(now)
+            };
+            Standby {
+                scheduled,
+                manual_on,
+                blank_at: blank.unix_timestamp_nanos(),
+                temporary: !awake && legacy.is_some(),
+                changed_at: now_ns,
+                output_on: true,
+            }
+        });
+        if matches!(event, DisplayEvent::Tick | DisplayEvent::Timer) && now_ns < state.changed_at {
+            let changed_at = OffsetDateTime::from_unix_timestamp_nanos(state.changed_at)
+                .map_err(|error| error.to_string())?;
+            return state.decision(changed_at);
+        }
+        let prior = state.decision(now)?;
+        let start = scheduled && !state.scheduled;
+        let changed = state.manual_on != manual_on;
+        if event == DisplayEvent::Tap {
+            state.blank_at = (now + wake).unix_timestamp_nanos();
+            state.temporary = !awake || !prior.visible || state.temporary;
+        } else if event == DisplayEvent::RemoteOn || (awake && (start || changed)) {
+            state.blank_at = (now + wake).unix_timestamp_nanos();
+            state.temporary = false;
+        } else if event == DisplayEvent::RemoteOff
+            || (changed && manual_on == Some(false))
+            || (!awake && !state.temporary)
+        {
+            state.blank_at = state.blank_at.min(now_ns);
+            state.temporary = false;
+        }
+        state.scheduled = scheduled;
+        state.manual_on = manual_on;
+        let decision = state.decision(now)?;
+        if state.output_on != decision.powered {
+            self.last_power = None;
+            state.output_on = decision.powered;
+        }
+        if previous != Some(state) {
+            state.changed_at = now_ns;
+            let data = serde_json::to_vec(&state).map_err(|error| error.to_string())?;
+            atomic_fs::write_bytes_atomic(&self.path, &data).map_err(|error| error.to_string())?;
+        }
+        Ok(decision)
+    }
 }
 
 pub struct WlrRandrDisplayPowerControl {
@@ -191,6 +386,208 @@ impl WakeSignal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dashboard_core::schedule::NullDisplayPowerControl;
+
+    fn paths(label: &str) -> (PathBuf, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "dashboard-standby-{label}-{}-{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        let manual = path.with_extension("json");
+        (path, manual)
+    }
+
+    #[test]
+    fn a_tap_on_black_during_normal_hours_survives_scheduled_standby() {
+        let (path, manual) = paths("temporary");
+        let mut policy = DisplayPolicy::new(path, Some(120));
+        let mut control = NullDisplayPowerControl::new();
+        let mut step = |at, schedule, event| {
+            policy
+                .reconcile(
+                    &manual,
+                    schedule,
+                    OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(at),
+                    event,
+                    &mut control,
+                )
+                .unwrap()
+        };
+        assert!(step(0, true, DisplayEvent::Tick).visible);
+        assert!(!step(120, true, DisplayEvent::Tick).visible);
+        assert!(step(130, true, DisplayEvent::Tap).visible);
+        assert!(step(140, false, DisplayEvent::Tick).visible);
+        assert!(step(249, false, DisplayEvent::Tick).visible);
+        assert!(!step(250, false, DisplayEvent::Tick).visible);
+    }
+
+    #[test]
+    fn scheduled_start_resets_a_custom_wake_while_standby_and_off_do_not_restart_black() {
+        let (path, manual) = paths("schedule");
+        let mut policy = DisplayPolicy::new(path, Some(30));
+        let mut control = NullDisplayPowerControl::new();
+        let mut step = |at, schedule, event| {
+            policy
+                .reconcile(
+                    &manual,
+                    schedule,
+                    OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(at),
+                    event,
+                    &mut control,
+                )
+                .unwrap()
+        };
+        assert!(!step(0, false, DisplayEvent::Tick).visible);
+        assert!(step(300, false, DisplayEvent::Tap).visible);
+        assert!(step(310, true, DisplayEvent::Tick).visible);
+        assert!(step(339, true, DisplayEvent::Tick).visible);
+        assert!(!step(340, true, DisplayEvent::Tick).visible);
+        assert!(!step(350, false, DisplayEvent::Tick).visible);
+        assert!(!step(640, false, DisplayEvent::RemoteOff).powered);
+        assert!(step(650, false, DisplayEvent::Tap).visible);
+        assert!(step(670, false, DisplayEvent::Tap).visible);
+        assert!(step(690, false, DisplayEvent::Tick).visible);
+        assert!(!step(695, false, DisplayEvent::RemoteOff).visible);
+        assert!(!step(995, false, DisplayEvent::Tick).powered);
+        std::fs::write(
+            &manual,
+            r#"{"power":"on","override_until":"1970-01-01T01:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(step(996, false, DisplayEvent::RemoteOn).visible);
+        assert!(step(1025, false, DisplayEvent::Tick).visible);
+    }
+
+    #[test]
+    fn failed_switches_retry_on_the_next_tick_even_after_a_tap() {
+        #[derive(Default)]
+        struct Intermittent(Vec<bool>);
+        impl DisplayPowerControl for Intermittent {
+            fn set_power(&mut self, on: bool) -> Result<(), DisplayPowerError> {
+                self.0.push(on);
+                if self.0.len() % 2 == 1 {
+                    return Err(DisplayPowerError::BacklightControlUnavailable(
+                        "failed switch".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+        let (path, manual) = paths("fail");
+        let mut policy = DisplayPolicy::new(path, Some(120));
+        let mut control = Intermittent::default();
+        let mut step = |at, event| {
+            policy
+                .reconcile(
+                    &manual,
+                    false,
+                    OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(at),
+                    event,
+                    &mut control,
+                )
+                .unwrap()
+        };
+        for (elapsed, event) in [
+            (0, DisplayEvent::Tick),
+            (300, DisplayEvent::Tick),
+            (302, DisplayEvent::Tap),
+        ] {
+            assert!(step(elapsed, event).power_error.is_some());
+            assert!(step(elapsed + 1, DisplayEvent::Tick).power_error.is_none());
+        }
+        assert_eq!(control.0, [true, true, false, false, true, true]);
+    }
+
+    #[test]
+    fn tap_at_exact_output_cutoff_wins_in_both_lock_orders() {
+        for timer_first in [true, false] {
+            let (path, manual) = paths("simultaneous");
+            let mut app = DisplayPolicy::new(path.clone(), Some(120));
+            let mut timer = DisplayPolicy::new(path, Some(120));
+            let mut control = NullDisplayPowerControl::new();
+            let start = OffsetDateTime::UNIX_EPOCH;
+            let cutoff = start + time::Duration::seconds(420);
+            let mut step = |policy: &mut DisplayPolicy, at, event| {
+                policy
+                    .reconcile(&manual, true, at, event, &mut control)
+                    .unwrap()
+            };
+            assert!(step(&mut app, start, DisplayEvent::Tick).visible);
+            if timer_first {
+                assert!(!step(&mut timer, cutoff, DisplayEvent::Timer).powered);
+            }
+            let wake = step(&mut app, cutoff, DisplayEvent::Tap);
+            assert!(wake.powered && wake.visible);
+            if !timer_first {
+                assert!(step(&mut timer, cutoff, DisplayEvent::Timer).visible);
+            }
+            assert!(
+                step(
+                    &mut app,
+                    cutoff + time::Duration::seconds(119),
+                    DisplayEvent::Tick
+                )
+                .visible
+            );
+            assert!(
+                !step(
+                    &mut app,
+                    cutoff + time::Duration::seconds(120),
+                    DisplayEvent::Tick
+                )
+                .visible
+            );
+            assert_eq!(control.calls().last(), Some(&true));
+        }
+    }
+
+    #[test]
+    fn app_and_timer_share_cutoff_and_a_delayed_tick_cannot_undo_a_wake() {
+        let (path, manual) = paths("cutoff");
+        let mut app = DisplayPolicy::new(path.clone(), Some(120));
+        let mut control = NullDisplayPowerControl::new();
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(20000);
+        let tick =
+            |policy: &mut DisplayPolicy, at, event, backend: &mut NullDisplayPowerControl| {
+                policy
+                    .reconcile(
+                        &manual,
+                        true,
+                        now + time::Duration::seconds(at),
+                        event,
+                        backend,
+                    )
+                    .unwrap()
+            };
+        assert!(tick(&mut app, 0, DisplayEvent::Tick, &mut control).visible);
+        assert!(tick(&mut app, 119, DisplayEvent::Tick, &mut control).visible);
+        assert!(!tick(&mut app, 120, DisplayEvent::Tick, &mut control).visible);
+        for (elapsed, on) in [(419, true), (420, false)] {
+            let mut timer = DisplayPolicy::new(path.clone(), Some(120));
+            assert_eq!(
+                tick(&mut timer, elapsed, DisplayEvent::Tick, &mut control).powered,
+                on
+            );
+        }
+        assert!(tick(&mut app, 419, DisplayEvent::Tap, &mut control).visible);
+        let mut stale = DisplayPolicy::new(path.clone(), Some(120));
+        assert!(tick(&mut stale, 420, DisplayEvent::Tick, &mut control).visible);
+        assert_eq!(control.calls(), &[true, true, false, true, true]);
+        let mut delayed = DisplayPolicy::new(path.clone(), Some(120));
+        let restored = delayed
+            .reconcile(
+                &manual,
+                false,
+                now + time::Duration::seconds(300),
+                DisplayEvent::Timer,
+                &mut control,
+            )
+            .unwrap();
+        assert!(restored.visible_at(now + time::Duration::seconds(538)));
+        let corrected = tick(&mut app, -3600, DisplayEvent::Tick, &mut control);
+        assert!(!corrected.visible_at(now - time::Duration::seconds(3480)));
+    }
 
     #[test]
     fn wlr_randr_args_builds_on_and_off_commands() {
@@ -291,25 +688,25 @@ mod tests {
     }
 
     #[test]
-    fn touch_wake_file_round_trips_clears_and_ignores_missing_or_malformed() {
-        let path = std::env::temp_dir().join(format!(
-            "pi-dashboard-touch-wake-test-{}.txt",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-
-        assert_eq!(read_touch_wake_until(&path), None);
-        clear_touch_wake_file(&path).expect("clearing missing file must succeed");
-
-        let until = time::OffsetDateTime::from_unix_timestamp(1_795_600_800).expect("valid ts");
-        write_touch_wake_until_atomic(&path, until).expect("atomic write must succeed");
-        assert_eq!(read_touch_wake_until(&path), Some(until));
-
-        clear_touch_wake_file(&path).expect("clearing existing file must succeed");
-        assert_eq!(read_touch_wake_until(&path), None);
-
-        std::fs::write(&path, "not-a-timestamp").expect("corrupt fixture must write");
-        assert_eq!(read_touch_wake_until(&path), None);
-        let _ = std::fs::remove_file(&path);
+    fn missing_corrupt_and_legacy_deadlines_recover_across_service_restarts() {
+        let (path, manual) = paths("legacy");
+        let tick = |elapsed| {
+            let mut policy = DisplayPolicy::new(path.clone(), Some(120));
+            let mut control = NullDisplayPowerControl::new();
+            let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(elapsed);
+            policy
+                .reconcile(&manual, false, now, DisplayEvent::Tick, &mut control)
+                .unwrap()
+        };
+        assert!(!tick(0).visible);
+        assert!(!tick(300).powered);
+        std::fs::write(&path, "not-a-timestamp").unwrap();
+        assert!(tick(310).powered);
+        assert!(!tick(610).powered);
+        std::fs::write(&path, "1970-01-01T00:12:00Z").unwrap();
+        assert!(tick(619).visible);
+        assert!(tick(719).visible);
+        assert!(!tick(720).visible);
+        assert!(!tick(1020).powered);
     }
 }

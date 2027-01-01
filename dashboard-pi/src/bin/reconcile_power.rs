@@ -1,9 +1,6 @@
 use dashboard_core::board_config::load_board_config;
-use dashboard_core::schedule::{
-    DisplayPowerControl, active_override_power, is_within_display_window, reconcile, resolved_power,
-};
-use dashboard_pi::power::{env_path, read_touch_wake_until, select_display_power_control};
-use dashboard_pi::remote_control::read_override_state;
+use dashboard_core::schedule::{DisplayPowerControl, is_within_display_window};
+use dashboard_pi::power::{DisplayEvent, DisplayPolicy, env_path, select_display_power_control};
 use std::path::Path;
 use time::OffsetDateTime;
 
@@ -22,16 +19,22 @@ fn reconcile_power_once(
     let schedule_says_awake =
         is_within_display_window(&config.display_windows, &config.time_zone, now_utc)
             .map_err(|error| error.to_string())?;
-    let override_state = read_override_state(override_path);
-    let override_active = active_override_power(override_state, now_utc);
-    let state = reconcile(schedule_says_awake, override_active);
-    let touch_wake_active =
-        read_touch_wake_until(touch_wake_path).is_some_and(|until| now_utc < until);
-    let desired_power = resolved_power(state) || touch_wake_active;
-    control
-        .set_power(desired_power)
-        .map_err(|error| error.to_string())?;
-    Ok(desired_power)
+    let wake = config
+        .touch
+        .filter(|touch| touch.enabled)
+        .map(|touch| touch.wake_seconds);
+    let mut policy = DisplayPolicy::new(touch_wake_path.to_path_buf(), wake);
+    let decision = policy.reconcile(
+        override_path,
+        schedule_says_awake,
+        now_utc,
+        DisplayEvent::Timer,
+        control,
+    )?;
+    match decision.power_error {
+        Some(error) => Err(error),
+        None => Ok(decision.powered),
+    }
 }
 
 fn main() {
@@ -57,16 +60,17 @@ fn main() {
 mod tests {
     use super::*;
     use dashboard_core::schedule::NullDisplayPowerControl;
-    use dashboard_pi::power::write_touch_wake_until_atomic;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use time::format_description::well_known::Rfc3339;
 
     static UNIQUE_SUFFIX: AtomicU64 = AtomicU64::new(0);
 
     fn temp_path(label: &str, ext: &str) -> PathBuf {
         let suffix = UNIQUE_SUFFIX.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "pi-dashboard-reconcile-power-{label}-{suffix}.{ext}"
+            "pi-dashboard-reconcile-power-{label}-{}-{suffix}.{ext}",
+            std::process::id()
         ))
     }
 
@@ -126,8 +130,19 @@ mod tests {
         )
         .expect("reconciliation must succeed");
 
-        assert!(!power);
-        assert_eq!(control.calls(), &[false]);
+        assert!(power);
+        for elapsed in [299, 300] {
+            let enabled = reconcile_power_once(
+                &board_path,
+                &override_path,
+                &touch_wake_path,
+                now_utc + time::Duration::seconds(elapsed),
+                &mut control,
+            )
+            .unwrap();
+            assert_eq!(enabled, elapsed == 299);
+        }
+        assert_eq!(control.calls(), &[true, true, false]);
     }
 
     #[test]
@@ -153,8 +168,8 @@ mod tests {
         .expect("reconciliation must succeed");
 
         std::fs::remove_file(&override_path).ok();
-        assert!(!power);
-        assert_eq!(control.calls(), &[false]);
+        assert!(power);
+        assert_eq!(control.calls(), &[true]);
     }
 
     #[test]
@@ -234,6 +249,22 @@ mod tests {
         assert_eq!(control.calls(), &[true]);
     }
 
+    fn verify_cutoff(board: &Path, manual: &Path, wake: &Path, until: OffsetDateTime) {
+        let mut control = NullDisplayPowerControl::new();
+        for elapsed in [299, 300] {
+            let enabled = reconcile_power_once(
+                board,
+                manual,
+                wake,
+                until + time::Duration::seconds(elapsed),
+                &mut control,
+            )
+            .unwrap();
+            assert_eq!(enabled, elapsed == 299);
+        }
+        assert_eq!(control.calls(), &[true, false]);
+    }
+
     #[test]
     fn reconcile_power_honors_active_touch_wake_during_standby_and_reverts_on_expiry() {
         let board_path = root_board_toml();
@@ -241,7 +272,7 @@ mod tests {
         let touch_wake_path = temp_path("standby-touch-wake", "txt");
         let now_utc = utc_datetime(2026, time::Month::November, 25, 11, 0);
         let wake_until = now_utc + time::Duration::seconds(120);
-        write_touch_wake_until_atomic(&touch_wake_path, wake_until)
+        std::fs::write(&touch_wake_path, wake_until.format(&Rfc3339).unwrap())
             .expect("touch wake fixture must write");
 
         let mut control = NullDisplayPowerControl::new();
@@ -262,10 +293,11 @@ mod tests {
         )
         .expect("reconciliation must succeed");
 
+        verify_cutoff(&board_path, &override_path, &touch_wake_path, wake_until);
         std::fs::remove_file(&touch_wake_path).ok();
         assert!(awake_power);
-        assert!(!expired_power);
-        assert_eq!(control.calls(), &[true, false]);
+        assert!(expired_power);
+        assert_eq!(control.calls(), &[true, true]);
     }
 
     #[test]
@@ -280,7 +312,7 @@ mod tests {
         .expect("override fixture must write");
         let now_utc = utc_datetime(2026, time::Month::November, 25, 6, 30);
         let wake_until = now_utc + time::Duration::seconds(120);
-        write_touch_wake_until_atomic(&touch_wake_path, wake_until)
+        std::fs::write(&touch_wake_path, wake_until.format(&Rfc3339).unwrap())
             .expect("touch wake fixture must write");
 
         let mut control = NullDisplayPowerControl::new();
@@ -301,10 +333,11 @@ mod tests {
         )
         .expect("reconciliation must succeed");
 
+        verify_cutoff(&board_path, &override_path, &touch_wake_path, wake_until);
         std::fs::remove_file(&override_path).ok();
         std::fs::remove_file(&touch_wake_path).ok();
         assert!(awake_power);
-        assert!(!expired_power);
-        assert_eq!(control.calls(), &[true, false]);
+        assert!(expired_power);
+        assert_eq!(control.calls(), &[true, true]);
     }
 }
