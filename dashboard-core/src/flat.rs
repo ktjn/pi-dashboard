@@ -9,7 +9,7 @@ use crate::daylight::DaylightWindow;
 use crate::ideas::{Idea, idea_subtitle};
 use crate::lang::Language;
 use crate::render::{
-    CountdownTone, DISRUPTION_LINE_HEIGHT, DashboardLayout, DaylightTrendDirection,
+    CountdownTone, DISRUPTION_LINE_HEIGHT, DashboardLayout, DaylightTrend, DaylightTrendDirection,
     DepartureRowLayout, EmptyDepartures, HEADER_HEIGHT, IDEA_EXPANDED_ROW_HEIGHT, IDEA_ROW_HEIGHT,
     MAX_STANDINGS_ROWS_PER_PANEL, SCREEN_MARGIN_X, STANDINGS_COL_HEADER_HEIGHT,
     STANDINGS_HEADER_HEIGHT, STANDINGS_ROW_HEIGHT, STATION_CARD_PADDING_Y, STATION_HEADER_HEIGHT,
@@ -307,7 +307,7 @@ pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
     for (meta, card) in frame.stations.iter().zip(frame.layout.stations.iter()) {
         draw_station_card(meta, card, screen_w, colors, theme);
     }
-    if let Some(window) = frame.daylight {
+    let version_width = frame.daylight.map_or(screen_w / 2.0, |window| {
         draw_daylight(
             window,
             local_civil_now(frame.clock),
@@ -315,10 +315,17 @@ pub fn render_flat_dashboard(frame: &FlatDashboardFrame<'_>, theme: &Theme) {
             screen_w,
             colors,
             theme,
-        );
-    }
+        )
+    });
     if let Some(version) = frame.version {
-        draw_version_label(version, frame.layout.daylight_top, screen_w, colors, theme);
+        draw_version_label(
+            version,
+            frame.layout.daylight_top,
+            screen_w,
+            version_width,
+            colors,
+            theme,
+        );
     }
     if let Some(standings) = &frame.standings {
         match (&frame.calendar, &frame.ideas) {
@@ -979,11 +986,11 @@ fn draw_version_label(
     version: VersionLabel<'_>,
     daylight_top: f32,
     screen_w: f32,
+    max_width: f32,
     colors: &GlancePalette,
     theme: &Theme,
 ) {
     let size = 22;
-    let max_width = screen_w / 2.0;
     let text = fit_text(version.text, max_width, theme.sans, size);
     let width = text_width(&text, theme.sans, size);
     let color = if version.warn {
@@ -1001,6 +1008,32 @@ fn draw_version_label(
     );
 }
 
+pub fn daylight_trend_color(direction: DaylightTrendDirection, colors: &GlancePalette) -> Color {
+    match direction {
+        DaylightTrendDirection::Longer => colors.up,
+        DaylightTrendDirection::Shorter => colors.down,
+        DaylightTrendDirection::Unchanged => colors.muted,
+    }
+}
+
+pub fn daylight_labels(
+    screen_w: f32,
+    sunrise_width: f32,
+    sunset_width: f32,
+    sunrise_x: f32,
+    sunset_x: f32,
+) -> (f32, f32, f32) {
+    let margin = SCREEN_MARGIN_X + 16.0;
+    let gap = 16.0;
+    let label_limit = screen_w * 0.375 - gap;
+    let rise = sunrise_x.min(label_limit - sunrise_width).max(margin);
+    let set = sunset_x
+        .max(screen_w - label_limit + sunset_width)
+        .min(screen_w - margin);
+    let inset = (rise + sunrise_width).max(screen_w - set + sunset_width) + gap;
+    (rise, set, (screen_w - 2.0 * inset).min(screen_w / 2.0))
+}
+
 fn draw_daylight(
     window: &DaylightWindow,
     now: Option<jiff::civil::DateTime>,
@@ -1008,7 +1041,7 @@ fn draw_daylight(
     screen_w: f32,
     colors: &GlancePalette,
     theme: &Theme,
-) {
+) -> f32 {
     use macroquad::shapes::draw_rectangle;
 
     let left = SCREEN_MARGIN_X + 16.0;
@@ -1019,37 +1052,27 @@ fn draw_daylight(
     let label = |name: &str, value: &str| format!("{name} {value}");
     let sunrise = label(theme.lang.sunrise(), &text.sunrise_text);
     let sunset = label(theme.lang.sunset(), &text.sunset_text);
-    let duration_w = text_width(&text.duration_text, theme.display, 34);
-    let trend = text.trend.as_ref().map(|trend| {
-        let color = match trend.direction {
-            DaylightTrendDirection::Longer => colors.sun,
-            DaylightTrendDirection::Shorter | DaylightTrendDirection::Unchanged => colors.muted,
-        };
-        (trend.text.as_str(), color)
-    });
-    let trend_gap = 24.0;
-    let trend_w = trend.map_or(0.0, |(text, _)| {
-        trend_gap + text_width(text, theme.display, 34)
-    });
-    let duration_x = left + (width - duration_w - trend_w) / 2.0;
-    draw_text(
+    let width_with_trend = |value: &str, trend: Option<&DaylightTrend>, font: &Font, size| {
+        text_width(value, font, size)
+            + trend.map_or(0.0, |trend| 16.0 + text_width(&trend.text, font, size))
+    };
+    let draw_label = |value: &str, trend: Option<&DaylightTrend>, font: &Font, size, x, y| {
+        draw_text(value, x, y, font, size, colors.text);
+        if let Some(trend) = trend {
+            let color = daylight_trend_color(trend.direction, colors);
+            let trend_x = x + text_width(value, font, size) + 16.0;
+            draw_text(&trend.text, trend_x, y, font, size, color);
+        }
+    };
+    let duration_w = width_with_trend(&text.duration_text, text.trend.as_ref(), theme.display, 34);
+    draw_label(
         &text.duration_text,
-        duration_x,
-        top + 40.0,
+        text.trend.as_ref(),
         theme.display,
         34,
-        colors.text,
+        left + (width - duration_w) / 2.0,
+        top + 40.0,
     );
-    if let Some((trend_text, color)) = trend {
-        draw_text(
-            trend_text,
-            duration_x + duration_w + trend_gap,
-            top + 40.0,
-            theme.display,
-            34,
-            color,
-        );
-    }
 
     let bar_y = top + 64.0;
     let bar_h = 20.0;
@@ -1073,21 +1096,30 @@ fn draw_daylight(
                 colors.text,
             );
         }
-        let sunrise_x = (day_x).clamp(left, right - text_width(&sunrise, theme.sans, 30));
-        let sunset_x = (day_x + day_w).clamp(left + text_width(&sunset, theme.sans, 30), right);
-        draw_text(
-            &sunrise,
-            sunrise_x,
-            top + 122.0,
-            theme.sans,
-            30,
-            colors.text,
-        );
-        draw_text_right(&sunset, sunset_x, top + 122.0, theme.sans, 30, colors.text);
-    } else {
-        draw_text(&sunrise, left, top + 122.0, theme.sans, 30, colors.text);
-        draw_text_right(&sunset, right, top + 122.0, theme.sans, 30, colors.text);
     }
+
+    let sunrise_w = width_with_trend(&sunrise, text.sunrise_trend.as_ref(), theme.sans, 30);
+    let sunset_w = width_with_trend(&sunset, text.sunset_trend.as_ref(), theme.sans, 30);
+    let sunrise_x = bar.map_or(left, |bar| left + width * bar.sunrise);
+    let sunset_x = bar.map_or(right, |bar| left + width * bar.sunset);
+    let (rise, set, version_width) =
+        daylight_labels(screen_w, sunrise_w, sunset_w, sunrise_x, sunset_x);
+    draw_label(
+        &sunrise,
+        text.sunrise_trend.as_ref(),
+        theme.sans,
+        30,
+        rise,
+        top + 122.0,
+    );
+    draw_label(
+        &sunset,
+        text.sunset_trend.as_ref(),
+        theme.sans,
+        30,
+        set - sunset_w,
+        top + 122.0,
+    );
 
     draw_text(
         &label(theme.lang.dawn(), &text.civil_dawn_text),
@@ -1105,6 +1137,7 @@ fn draw_daylight(
         28,
         colors.muted,
     );
+    version_width
 }
 
 fn standings_rows(state: &StandingsPanelState) -> &[StandingsRow] {
@@ -1756,6 +1789,33 @@ mod tests {
             sunset_utc: jiff::Timestamp::from_second(57_600).unwrap(),
             change_since_yesterday: None,
         }
+    }
+
+    #[test]
+    fn daylight_trends_use_green_red_and_neutral_in_both_palettes() {
+        use crate::theme::{GLANCE_DAY, GLANCE_NIGHT, contrast_ratio};
+
+        for colors in [&GLANCE_DAY, &GLANCE_NIGHT] {
+            let gain = daylight_trend_color(DaylightTrendDirection::Longer, colors);
+            let loss = daylight_trend_color(DaylightTrendDirection::Shorter, colors);
+            let neutral = daylight_trend_color(DaylightTrendDirection::Unchanged, colors);
+            assert!(gain.g > gain.r && gain.g > gain.b);
+            assert!(loss.r > loss.g && loss.r > loss.b);
+            assert_eq!(neutral, colors.muted);
+            for color in [gain, loss, neutral] {
+                assert!(contrast_ratio(color, colors.background) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn daylight_labels_leave_room_for_the_version() {
+        let (rise, set, version_width) = daylight_labels(DESIGN_WIDTH, 340.0, 350.0, 300.0, 850.0);
+        assert!(rise >= SCREEN_MARGIN_X + 16.0);
+        assert!(set <= DESIGN_WIDTH - SCREEN_MARGIN_X - 16.0);
+        assert!(rise + 340.0 < (DESIGN_WIDTH - version_width) / 2.0);
+        assert!(set - 350.0 > (DESIGN_WIDTH + version_width) / 2.0);
+        assert!(version_width >= 300.0);
     }
 
     #[test]

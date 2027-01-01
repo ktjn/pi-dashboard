@@ -201,10 +201,10 @@ impl Language {
         self.pick("Skymning", "Dusk")
     }
 
-    pub fn daylight_duration(self, hours: i32, minutes: i64) -> String {
+    pub fn daylight_duration(self, minutes: i64) -> String {
         self.pick(
-            format!("{hours} h {minutes:02} min dagsljus"),
-            format!("{hours}h {minutes:02}m daylight"),
+            format!("{minutes} min dagsljus"),
+            format!("{minutes} min daylight"),
         )
     }
 
@@ -213,17 +213,6 @@ impl Language {
             "dagsljusets längd är inte tillgänglig",
             "daylight duration unavailable",
         )
-    }
-
-    /// Length of the day-over-day change, e.g. `2 min 13 s`.
-    pub fn minutes_seconds(self, seconds: u64) -> String {
-        let (minutes, rest) = (seconds / 60, seconds % 60);
-        match (self, minutes) {
-            (Self::Swedish, 0) => format!("{rest} s"),
-            (Self::Swedish, _) => format!("{minutes} min {rest:02} s"),
-            (Self::English, 0) => format!("{rest}s"),
-            (Self::English, _) => format!("{minutes}m {rest:02}s"),
-        }
     }
 
     // Bottom panel
