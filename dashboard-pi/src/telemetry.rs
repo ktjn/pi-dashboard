@@ -29,7 +29,7 @@ pub const OTLP_ENDPOINT_ENV_VAR: &str = "PI_DASHBOARD_OTLP_ENDPOINT";
 /// Set to `off` to export nothing.
 pub const TELEMETRY_ENV_VAR: &str = "PI_DASHBOARD_TELEMETRY";
 /// The Pi collector's receiver (`deploy/telemetry/otelcol.yaml`); not 4318,
-/// which Observable's own ingest publishes on the same Pi.
+/// the default OTLP/HTTP port, to avoid colliding with anything else using it.
 const DEFAULT_OTLP_ENDPOINT: &str = "http://127.0.0.1:14318";
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 const METRIC_INTERVAL: Duration = Duration::from_secs(60);
