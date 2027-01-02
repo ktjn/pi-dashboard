@@ -383,7 +383,7 @@ fn fixture_sources_are_available_behind_the_fixtures_feature() {
     );
     // Unlike departures, an unconfigured site quietly yields no
     // deviations rather than an error: the 120s deviation feed is
-    // best-effort and must not block the 30s departure feed.
+    // best-effort and must not block the 45s departure feed.
     assert_eq!(deviations_source.fetch_deviations(1).unwrap(), Vec::new());
 }
 

@@ -55,7 +55,7 @@ use time::OffsetDateTime;
 
 const WEATHER_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(15 * 60);
 const WEATHER_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(5);
-const DEPARTURES_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(30);
+const DEPARTURES_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(45);
 const DEVIATIONS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(120);
 const SL_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const STANDINGS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(60 * 60);
