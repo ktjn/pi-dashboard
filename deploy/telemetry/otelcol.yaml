@@ -56,12 +56,28 @@ processors:
     detectors: [system]
     system:
       hostname_sources: [os]
+  # Identifies this physical device across the home-infrastructure fleet.
+  resource/device:
+    attributes:
+      - key: home.device.id
+        value: pi-01
+        action: upsert
+  # host_metrics carries no service.name of its own, unlike the dashboard's
+  # and update agent's OTLP signals; match the fleet's other host agents.
+  resource/host_agent:
+    attributes:
+      - key: service.name
+        value: home-pi-agent
+        action: upsert
+      - key: os.type
+        value: linux
+        action: upsert
 
 exporters:
   otlp_http/observable:
     endpoint: ${env:OBSERVABLE_OTLP_ENDPOINT}
     headers:
-      x-api-key: ${env:OBSERVABLE_API_KEY}
+      Authorization: Bearer ${env:OBSERVABLE_API_KEY}
     timeout: 10s
     # Memory only, so no SD-card writes. While Observable is down the queue
     # fills, and then new telemetry is dropped rather than blocking.
@@ -86,15 +102,19 @@ service:
     metrics:
       level: none
   pipelines:
-    metrics:
-      receivers: [host_metrics, otlp]
-      processors: [memory_limiter, resource_detection/system]
+    metrics/host:
+      receivers: [host_metrics]
+      processors: [memory_limiter, resource_detection/system, resource/device, resource/host_agent]
+      exporters: [otlp_http/observable]
+    metrics/dashboard:
+      receivers: [otlp]
+      processors: [memory_limiter, resource_detection/system, resource/device]
       exporters: [otlp_http/observable]
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, resource_detection/system]
+      processors: [memory_limiter, resource_detection/system, resource/device]
       exporters: [otlp_http/observable]
     logs:
       receivers: [journald/dashboard, journald/kernel]
-      processors: [memory_limiter, resource_detection/system]
+      processors: [memory_limiter, resource_detection/system, resource/device]
       exporters: [otlp_http/observable]
