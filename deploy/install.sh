@@ -472,7 +472,7 @@ if [ ! -e "$CONFIG_DIR/telemetry.env" ]; then
 # Telemetry to Observable; never commit this. Copy to telemetry.env, fill in,
 # then: systemctl --user restart pi-dashboard-otelcol
 # Only the collector reads this file; the dashboard never sees the key.
-OBSERVABLE_OTLP_ENDPOINT=http://127.0.0.1:4318
+OBSERVABLE_OTLP_ENDPOINT=http://k3s:4318
 OBSERVABLE_API_KEY=
 ENV
   )

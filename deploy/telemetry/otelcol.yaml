@@ -4,8 +4,8 @@
 # API key come from ~/.config/pi-dashboard/telemetry.env; this file ships in
 # the release bundle and must never hold either.
 receivers:
-  # The dashboard and update agent export here; loopback only. Not 4318:
-  # Observable's own ingest on this Pi publishes that port.
+  # The dashboard and update agent export here; loopback only. Not 4318,
+  # the default OTLP/HTTP port, to avoid colliding with anything else using it.
   otlp:
     protocols:
       http:
@@ -61,7 +61,7 @@ exporters:
   otlp_http/observable:
     endpoint: ${env:OBSERVABLE_OTLP_ENDPOINT}
     headers:
-      authorization: Bearer ${env:OBSERVABLE_API_KEY}
+      x-api-key: ${env:OBSERVABLE_API_KEY}
     timeout: 10s
     # Memory only, so no SD-card writes. While Observable is down the queue
     # fills, and then new telemetry is dropped rather than blocking.
