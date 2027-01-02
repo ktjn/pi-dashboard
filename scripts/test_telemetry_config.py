@@ -47,6 +47,25 @@ class CollectorConfigTest(unittest.TestCase):
         for unit in units:
             self.assertIn(f"_SYSTEMD_USER_UNIT: {unit}", CONFIG)
 
+    def test_workarounds_for_observable_metric_merge_and_log_ttl(self) -> None:
+        self.assertIn("transform/device_id:", CONFIG)
+        self.assertIn('set(datapoint.attributes["home.device.id"], "pi-01")', CONFIG)
+        self.assertIn(
+            "processors: [memory_limiter, resource_detection/system, resource/device, resource/host_agent, transform/device_id]",
+            CONFIG,
+        )
+        self.assertIn(
+            "processors: [memory_limiter, resource_detection/system, resource/device, transform/device_id]",
+            CONFIG,
+        )
+        self.assertIn("transform/log_timestamp:", CONFIG)
+        self.assertIn("observed_time_unix_nano", CONFIG)
+        self.assertIn("set(log.time, Now())", CONFIG)
+        self.assertIn(
+            "processors: [memory_limiter, transform/log_timestamp, resource_detection/system, resource/device]",
+            CONFIG,
+        )
+
 
 class CollectorUnitTest(unittest.TestCase):
     def test_reads_only_the_telemetry_env_file(self) -> None:
@@ -67,6 +86,13 @@ class CollectorUnitTest(unittest.TestCase):
     def test_config_follows_the_active_release(self) -> None:
         self.assertIn("--config %h/pi-dashboard/current/telemetry/otelcol.yaml", UNIT)
         self.assertIn("cp -r deploy/telemetry bundle/telemetry", RELEASE)
+
+    def test_journal_dir_checks_for_journal_files(self) -> None:
+        exec_start = unit_values("ExecStart")[0]
+        self.assertIn("d=/run/log/journal", exec_start)
+        self.assertIn("find /var/log/journal", exec_start)
+        self.assertIn("*.journal", exec_start)
+        self.assertNotIn("[ -d /var/log/journal ]", exec_start)
 
 
 class InstallTest(unittest.TestCase):
