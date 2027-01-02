@@ -2,6 +2,7 @@
 
 The script gets a PATH holding only stubs and wrappers for the tools it may
 use, and a temporary HOME, so nothing on the host is read or changed.
+On Windows the tests run inside WSL.
 """
 
 import hashlib
@@ -363,6 +364,39 @@ class ConfigureTest(InstallerCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn(KEY, result.stdout + result.stderr)
         self.assertFalse(self.env_file.exists())
+
+
+def load_tests(loader, tests, pattern):
+    if os.name != "nt":
+        return tests
+
+    class WslTests(unittest.TestCase):
+        def test_linux_tests_inside_wsl(self):
+            result = subprocess.run(
+                [
+                    "wsl.exe",
+                    "--cd",
+                    str(ROOT),
+                    "--exec",
+                    "python3",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "scripts",
+                    "-p",
+                    Path(__file__).name,
+                ],
+                env={**os.environ, "WSL_UTF8": "1"},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    return loader.loadTestsFromTestCase(WslTests)
 
 
 if __name__ == "__main__":

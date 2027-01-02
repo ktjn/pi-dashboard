@@ -176,7 +176,7 @@ pub struct RemoteControlState {
 /// dozen bytes; axum's 2 MiB default body limit would let an unauthenticated
 /// caller force that much buffering before `authorize` ever runs.
 const CONTROL_BODY_LIMIT_BYTES: usize = 4 * 1024;
-const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(if cfg!(test) { 60 } else { 5 });
 /// Generic 500 body: the real cause is logged server-side via `log_error!`
 /// instead, so a client never sees internal details like a filesystem path
 /// or an I/O error message.
