@@ -33,8 +33,8 @@ class CollectorConfigTest(unittest.TestCase):
 
     def test_backend_endpoint_and_key_come_from_the_environment(self) -> None:
         self.assertIn("endpoint: ${env:OBSERVABLE_OTLP_ENDPOINT}", CONFIG)
-        self.assertIn("x-api-key: ${env:OBSERVABLE_API_KEY}", CONFIG)
-        self.assertNotRegex(CONFIG, r"x-api-key: [^$\s]")
+        self.assertIn("Authorization: Bearer ${env:OBSERVABLE_API_KEY}", CONFIG)
+        self.assertNotRegex(CONFIG, r"Bearer [^$\s]")
 
     def test_queue_is_memory_only_and_drops_when_full(self) -> None:
         self.assertNotIn("storage:", CONFIG)
