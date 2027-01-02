@@ -72,6 +72,19 @@ processors:
       - key: os.type
         value: linux
         action: upsert
+  transform/device_id:
+    error_mode: ignore
+    metric_statements:
+      - context: datapoint
+        statements:
+          - set(datapoint.attributes["home.device.id"], "pi-01")
+  transform/log_timestamp:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(log.time_unix_nano, log.observed_time_unix_nano) where log.time_unix_nano == 0 and log.observed_time_unix_nano != 0
+          - set(log.time, Now()) where log.time_unix_nano == 0
 
 exporters:
   otlp_http/observable:
@@ -104,11 +117,11 @@ service:
   pipelines:
     metrics/host:
       receivers: [host_metrics]
-      processors: [memory_limiter, resource_detection/system, resource/device, resource/host_agent]
+      processors: [memory_limiter, resource_detection/system, resource/device, resource/host_agent, transform/device_id]
       exporters: [otlp_http/observable]
     metrics/dashboard:
       receivers: [otlp]
-      processors: [memory_limiter, resource_detection/system, resource/device]
+      processors: [memory_limiter, resource_detection/system, resource/device, transform/device_id]
       exporters: [otlp_http/observable]
     traces:
       receivers: [otlp]
@@ -116,5 +129,5 @@ service:
       exporters: [otlp_http/observable]
     logs:
       receivers: [journald/dashboard, journald/kernel]
-      processors: [memory_limiter, resource_detection/system, resource/device]
+      processors: [memory_limiter, transform/log_timestamp, resource_detection/system, resource/device]
       exporters: [otlp_http/observable]
