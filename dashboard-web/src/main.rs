@@ -48,7 +48,7 @@ const SUNDBYBERG_SITE_ID: u32 = 9325;
 const ALLSVENSKAN_ID: &str = "allsvenskan";
 const SERIE_A_ID: &str = "serie-a";
 
-const PLAYGROUND_DEPARTURES_REFRESH_INTERVAL: Duration = Duration::seconds(30);
+const PLAYGROUND_DEPARTURES_REFRESH_INTERVAL: Duration = Duration::seconds(45);
 const LIVE_DEVIATIONS_INTERVAL: Duration = Duration::minutes(5);
 const PLAYGROUND_WEATHER_REFRESH_INTERVAL: Duration = Duration::minutes(10);
 const PLAYGROUND_STANDINGS_REFRESH_INTERVAL: Duration = Duration::minutes(5);

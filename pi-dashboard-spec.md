@@ -45,7 +45,7 @@ Wall-mounted dashboard, read from across a room, answering: when should I leave,
 
 | Input | Source and cadence |
 |---|---|
-| Departures and disruptions | SL Transport API. Start with the web app's 30-second departure and 120-second disruption intervals. Fetch once per distinct site, filter locally. |
+| Departures and disruptions | SL Transport API. Poll departures every 45 seconds and disruptions every 120 seconds. Fetch once per distinct site, filter locally. |
 | Weather | Open-Meteo candidate. Refresh every 15 minutes. |
 | Football | Two separate adapters, one per competition, since no single free provider covers both: Serie A via football-data.org (free tier, 10 req/min); Allsvenskan via Highlightly Football API (free tier, 100 req/day) — verify Highlightly's attribution/commercial-use terms before relying on it. Hourly refresh, cache the last successful table per competition and season. |
 | Calendar (PI-07) | The calendar's secret iCal address (Google Calendar: Settings → Integrate calendar → "Secret address in iCal format"), held in an environment variable on the Pi; no Google account, key or OAuth. The feed holds the whole calendar; the Pi parses it (RFC 5545) and expands recurring events (RRULE, RDATE, EXDATE, moved and cancelled occurrences) for the last 12 hours and the next 14 days. Poll every 15 minutes, cache the last result; a failed poll keeps it and marks it stale after 45 minutes. |
